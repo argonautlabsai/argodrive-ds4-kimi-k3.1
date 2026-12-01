@@ -64485,7 +64485,7 @@ static uint32_t qwen4_env_u32(const char *name, uint32_t fallback) {
  * 8 the output head. DS4_QWEN4_TPD_ROWS_PCT (default 60): the share of a product's rows the first card keeps;
  * DS4_QWEN4_TPD_HEAD_PCT (default 50) for the head; DS4_QWEN4_TPD_MOE_SLOTS (default 7): the routed experts the
  * first card keeps (the helper takes the others and the shared expert). */
-enum { QWEN4_TPD_MOE = 1, QWEN4_TPD_GDN = 2, QWEN4_TPD_ATTN = 4, QWEN4_TPD_HEAD = 8 };
+enum { QWEN4_TPD_MOE = 1, QWEN4_TPD_GDN = 2, QWEN4_TPD_ATTN = 4, QWEN4_TPD_HEAD = 8, QWEN4_TPD_ROWS = 16 };
 enum { QWEN4_TPD_MARK_GO = 150, QWEN4_TPD_MARK_BACK = 151 };
 enum {
 #define QWEN4_IDX_FIELD(field_) QWEN4_SET_##field_,
@@ -64495,7 +64495,8 @@ enum {
 
 static bool qwen4_tpd_use(const ds4_qwen4_gpu_graph *g, uint32_t T, uint32_t what) {
     static int mask = -1;
-    if (mask < 0) mask = (int)qwen4_env_u32("DS4_QWEN4_TP_DECODE", QWEN4_TPD_HEAD);   /* measured: only the head pays */
+    /* measured: of the one-token pieces only the head pays; the drafted rows' experts pay with MTP */
+    if (mask < 0) mask = (int)qwen4_env_u32("DS4_QWEN4_TP_DECODE", QWEN4_TPD_HEAD | QWEN4_TPD_ROWS);
     return g_qwen4_tp2 && (mask & (int)what) && g->other_set && g->tier == 0 && !g->tp_active && T == 1u &&
            !g->ssd_streaming;
 }
@@ -64567,6 +64568,70 @@ static bool qwen4_tpd_gemv2(const ds4_model *m, const ds4_gpu_tensor *x, ds4_gpu
     ok = qwen4_tpd_to_first(ok);
     return ok && qwen4_tpd_rows(m, w0, o0, x, 0, c0) && (!w1 || qwen4_tpd_rows(m, w1, o1, x, 0, c1)) &&
            qwen4_tpd_join();
+}
+
+/* A few rows at once (the MTP verify rows: the accepted token and its drafts). The dense matrices of a layer are read
+ * once for all rows, but every row routes to its own ten experts, so each extra row adds a token's worth of expert
+ * reads (measured: a second row costs 2.1 ms on top of 6.6). Those are independent of the first row's: the helper
+ * computes the routed and shared experts of the rows after the first `keep` rows, the first card its own rows, and
+ * the helper's rows of `part` come back before the reduce. Bit 16 of DS4_QWEN4_TP_DECODE; DS4_QWEN4_TPD_KEEP_ROWS
+ * (default 1). Every row is computed whole by one card with the kernel a one-card step uses. */
+static bool qwen4_tpd_rows_use(const ds4_qwen4_gpu_graph *g, uint32_t T) {
+    static int mask = -1;
+    if (mask < 0) mask = (int)qwen4_env_u32("DS4_QWEN4_TP_DECODE", QWEN4_TPD_HEAD | QWEN4_TPD_ROWS);
+    return g_qwen4_tp2 && (mask & QWEN4_TPD_ROWS) && g->other_set && g->tier == 0 && !g->tp_active &&
+           T >= 2u && T <= 8u && !g->ssd_streaming;
+}
+
+static bool qwen4_tpd_moe_rows(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l, uint32_t T) {
+    const uint32_t NS = DS4_N_EXPERT_USED, NO = NS + 1u, E = DS4_N_EMBD, F = DS4_N_FF_EXP;
+    static int keep = -1;
+    if (keep < 0) keep = (int)qwen4_env_u32("DS4_QWEN4_TPD_KEEP_ROWS", 1u);
+    const uint32_t r0 = keep >= 1 && (uint32_t)keep < T ? (uint32_t)keep : 1u, n1 = T - r0;
+    ds4_gpu_tensor *o_mixed = g->other_set[QWEN4_SET_mixed], *o_sel = g->other_set[QWEN4_SET_selected];
+    ds4_gpu_tensor *o_mid = g->other_set[QWEN4_SET_mid], *o_part = g->other_set[QWEN4_SET_part];
+    const uint64_t fs = sizeof(float), is = sizeof(int32_t);
+    const uint64_t x_row = (uint64_t)E * fs, sel_row = (uint64_t)NS * is, mid_row = (uint64_t)NO * F * fs,
+                   part_row = (uint64_t)NO * E * fs;
+    ds4_gpu_tensor *sel0 = ds4_gpu_tensor_view(g->selected, 0, r0 * sel_row);
+    ds4_gpu_tensor *mid0 = ds4_gpu_tensor_view(g->mid, 0, r0 * mid_row);
+    ds4_gpu_tensor *part0 = ds4_gpu_tensor_view(g->part, 0, r0 * part_row);
+    ds4_gpu_tensor *x1 = ds4_gpu_tensor_view(o_mixed, r0 * x_row, n1 * x_row);
+    ds4_gpu_tensor *sel1 = ds4_gpu_tensor_view(o_sel, r0 * sel_row, n1 * sel_row);
+    ds4_gpu_tensor *mid1 = ds4_gpu_tensor_view(o_mid, r0 * mid_row, n1 * mid_row);
+    ds4_gpu_tensor *part1 = ds4_gpu_tensor_view(o_part, r0 * part_row, n1 * part_row);
+    bool ok = sel0 && mid0 && part0 && x1 && sel1 && mid1 && part1 &&
+        ds4_gpu_tp2_push(o_mixed, r0 * x_row, g->mixed, r0 * x_row, n1 * x_row) != 0 &&
+        ds4_gpu_tp2_push(o_sel, r0 * sel_row, g->selected, r0 * sel_row, n1 * sel_row) != 0 && qwen4_tpd_to_helper();
+    ok = ok &&
+        ds4_gpu_qwen4_moe_mid_prefetch_tensor(mid1, x1, sel1, m->map, m->size, l->ffn_gate_exps->abs_offset,
+                                              l->ffn_up_exps->abs_offset, l->ffn_gate_exps->type, DS4_N_EXPERT, n1,
+                                              NS, E, F, l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset,
+                                              l->ffn_gate_shexp->type, l->ffn_down_shexp->abs_offset,
+                                              l->ffn_down_shexp->type) != 0 &&
+        ds4_gpu_qwen4_moe_down_tensor(part1, mid1, sel1, m->map, m->size, l->ffn_down_exps->abs_offset,
+                                      l->ffn_down_exps->type, DS4_N_EXPERT, n1, NS, F, E,
+                                      l->ffn_down_shexp->abs_offset, l->ffn_down_shexp->type) != 0 &&
+        ds4_gpu_tp2_push(g->part, r0 * part_row, o_part, r0 * part_row, n1 * part_row) != 0;
+    ok = qwen4_tpd_to_first(ok);
+    ok = ok &&
+        ds4_gpu_qwen4_moe_mid_prefetch_tensor(mid0, g->mixed, sel0, m->map, m->size, l->ffn_gate_exps->abs_offset,
+                                              l->ffn_up_exps->abs_offset, l->ffn_gate_exps->type, DS4_N_EXPERT, r0,
+                                              NS, E, F, l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset,
+                                              l->ffn_gate_shexp->type, l->ffn_down_shexp->abs_offset,
+                                              l->ffn_down_shexp->type) != 0 &&
+        ds4_gpu_qwen4_moe_down_tensor(part0, mid0, sel0, m->map, m->size, l->ffn_down_exps->abs_offset,
+                                      l->ffn_down_exps->type, DS4_N_EXPERT, r0, NS, F, E,
+                                      l->ffn_down_shexp->abs_offset, l->ffn_down_shexp->type) != 0 &&
+        qwen4_tpd_join();
+    ds4_gpu_tensor_free(part1);
+    ds4_gpu_tensor_free(mid1);
+    ds4_gpu_tensor_free(sel1);
+    ds4_gpu_tensor_free(x1);
+    ds4_gpu_tensor_free(part0);
+    ds4_gpu_tensor_free(mid0);
+    ds4_gpu_tensor_free(sel0);
+    return ok;
 }
 
 /* One token's routed experts after the router: slots 0 .. n0-1 on the first card; the other slots and the shared
@@ -65197,6 +65262,11 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
     /* one token on both cards: the last routed experts and the shared expert on the helper */
     if (ok && !last_only && !shared_dense && qwen4_tpd_use(g, T, QWEN4_TPD_MOE)) {
         ok = qwen4_tpd_moe(g, m, l);
+        helper_done = true;
+    }
+    /* a few rows at once: the experts of the rows after the first on the helper */
+    if (ok && !helper_done && !last_only && !shared_dense && qwen4_tpd_rows_use(g, T)) {
+        ok = qwen4_tpd_moe_rows(g, m, l, T);
         helper_done = true;
     }
 #endif
