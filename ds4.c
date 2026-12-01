@@ -63565,6 +63565,9 @@ typedef struct ds4_qwen4_gpu_graph {
     bool tp_twins, tp_active, tp_second;
     int tp_card;
     struct qwen4_tp_sync *tp_sync;   /* set while two host threads queue the two chunks of a pair */
+    /* The layer split's prompt pipeline: with part_end set a pinned forward (tp_active) runs only the layers
+     * part_begin .. part_end-1 on its card (qwen4_split_pipe_prefill). */
+    uint32_t part_begin, part_end;
 } ds4_qwen4_gpu_graph;
 
 enum { QWEN4_SCRATCH_COUNT = 0
@@ -65834,7 +65837,7 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
     bool ok = true;
 #ifdef QWEN4_SPLIT_BUILD
     /* a pair: the other card reads these rows' rope positions when a block of its chunk starts in this one */
-    if (tp_chunk) ok = qwen4_tp_push(g->pos3_other, g->pos3, (uint64_t)pos0 * 16u, (uint64_t)T * 16u);
+    if (tp_chunk && g->tp_twins) ok = qwen4_tp_push(g->pos3_other, g->pos3, (uint64_t)pos0 * 16u, (uint64_t)T * 16u);
 #endif
     /* DS4_QWEN4_TIMING=2 on prefill batches: sync after each stage group and
      * report GPU ms per group (adds sync overhead; diagnostics only) */
@@ -65857,7 +65860,9 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
             prof_last = now_; \
         } \
     } while (0)
-    for (uint32_t il = 0; il < n_trunk && ok; il++) {
+    /* the layer split's prompt pipeline runs a card's own layers of the chunk; everything else, all of them */
+    const uint32_t il_begin = g->part_end ? g->part_begin : 0u, il_end = g->part_end ? g->part_end : n_trunk;
+    for (uint32_t il = il_begin; il < il_end && ok; il++) {
         const ds4_layer_weights *l = &w->layer[il];
         /* two cards: this layer runs on the other one; the hidden state of the T rows follows */
         if (!tp_chunk && qwen4_layer_tier(il) != g->tier && !qwen4_tier_enter(g, qwen4_layer_tier(il), T)) { ok = false; break; }
@@ -65909,7 +65914,7 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
 #ifdef QWEN4_SPLIT_BUILD
         /* a pair: what this layer keeps for later rows goes to the other card now; the first chunk marks the point
          * the second chunk's same layer waits for */
-        if (ok && tp_chunk) {
+        if (ok && tp_chunk && g->tp_twins) {
             ok = qwen4_tp_layer_mirror(g, il, pos0, T) && (g->tp_second || ds4_gpu_pair_mark(il) != 0);
             if (!g->tp_second) qwen4_tp_sync_post(g->tp_sync, ok ? il + 1u : UINT32_MAX);
         }
@@ -88372,6 +88377,146 @@ int ds4_session_sync_multimodal(
 }
 
 #if defined(DS4_HAS_QWEN4_GPU) && defined(QWEN4_SPLIT_BUILD)
+/* The prompt pass of the LAYER SPLIT as a two-stage pipeline (DS4_CUDA_STREAM_SPLIT without DS4_CUDA_TP2, weights
+ * resident). Each card holds only its own layers, so a chunk has to pass through the first card and then the second;
+ * but while the second card runs chunk c's upper layers the first card can already run chunk c+1's lower layers. A
+ * layer's state lives on the card that runs it and chunks pass each card in order, so nothing is mirrored: the only
+ * thing that crosses is the chunk's hidden state at the cut, as in the unpipelined split. Same chunks, kernels and
+ * shapes: the one-card result. This is the two-card prompt speed-up for a model too large to keep whole on each card.
+ * DS4_QWEN4_SPLIT_PIPE=0 turns it off. */
+typedef struct {
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    ds4_qwen4_gpu_graph view;      /* the second card's view of the graph */
+    const ds4_model *m;
+    const ds4_weights *w;
+    const int *tokens;             /* the chunk handed over */
+    uint32_t T, pos0;
+    float *logits_out;             /* set for the chunk whose logits the caller wants */
+    bool has_job, busy, stop, failed;
+} qwen4_split_pipe;
+
+static void *qwen4_split_pipe_stage2(void *context) {
+    qwen4_split_pipe *p = context;
+    for (;;) {
+        pthread_mutex_lock(&p->lock);
+        while (!p->has_job && !p->stop) pthread_cond_wait(&p->cond, &p->lock);
+        if (!p->has_job) {
+            pthread_mutex_unlock(&p->lock);
+            return NULL;
+        }
+        const int *tokens = p->tokens;
+        const uint32_t T = p->T;
+        float *logits_out = p->logits_out;
+        p->view.pos = p->pos0;
+        p->has_job = false;
+        p->busy = true;
+        pthread_mutex_unlock(&p->lock);
+        bool ok = ds4_gpu_set_current_device(1) == 0 &&
+                  qwen4_graph_forward_tokens_impl(&p->view, p->m, p->w, tokens, T, logits_out, false, true, now_sec()) &&
+                  ds4_gpu_synchronize() != 0;
+        if (ok && logits_out)
+            ok = ds4_gpu_tensor_read(p->view.logits, 0, logits_out, (uint64_t)DS4_N_VOCAB * sizeof(float)) != 0;
+        pthread_mutex_lock(&p->lock);
+        p->busy = false;
+        if (!ok) p->failed = true;
+        pthread_cond_broadcast(&p->cond);
+        pthread_mutex_unlock(&p->lock);
+    }
+}
+
+/* Returns the first token not yet run (all of them unless something failed or the run was cancelled). */
+static int qwen4_split_pipe_prefill(ds4_session *s, const ds4_tokens *prompt, int start, char *err, size_t errlen,
+                                    int *rc) {
+    ds4_engine *e = s->engine;
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    const uint32_t cap = g->cap_tokens, n_trunk = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
+    const uint64_t row_bytes = (uint64_t)DS4_N_EMBD * DS4_N_HC * sizeof(float);
+    static int timing = -1;
+    if (timing < 0) timing = getenv("DS4_QWEN4_TIMING") != NULL;
+    qwen4_split_pipe p = { .lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER,
+                           .m = &e->model, .w = &e->weights };
+    /* the second card's view: its transients under the names a forward uses, pinned to its layers */
+    if (!qwen4_tier_enter(g, 1, 0)) { *rc = 1; return start; }
+    p.view = *g;
+    p.view.tp_active = true;
+    p.view.tp_card = 1;
+    p.view.tp_second = false;
+    p.view.part_begin = (uint32_t)g_qwen4_split_cut;
+    p.view.part_end = n_trunk;
+    if (!qwen4_tier_enter(g, 0, 0) || pthread_create(&p.thread, NULL, qwen4_split_pipe_stage2, &p)) {
+        snprintf(err, errlen, "Qwen3.8 layer-split prompt pipeline could not start");
+        *rc = 1;
+        return start;
+    }
+    int i = start;
+    bool ok = true;
+    const double t_run = now_sec();
+    while (ok && i < prompt->len) {
+        if (ds4_session_cancelled(s)) break;   /* the caller's loop reports it */
+        const uint32_t left = (uint32_t)(prompt->len - i), n = left < cap ? left : cap, pos0 = g->pos;
+        const bool last = (uint32_t)(prompt->len - i) == n;
+        s->checkpoint_valid = false;
+        /* this chunk's lower layers on the first card */
+        g->tp_active = true;
+        g->tp_card = 0;
+        g->tp_second = false;
+        g->part_begin = 0;
+        g->part_end = (uint32_t)g_qwen4_split_cut;
+        ok = qwen4_graph_stage_inputs(g, &e->model, &e->weights, prompt->v + i, n, NULL) &&
+             qwen4_graph_forward_tokens_impl(g, &e->model, &e->weights, prompt->v + i, n, NULL, false, true, now_sec());
+        g->tp_active = false;
+        g->part_end = 0;
+        ok = ok && ds4_gpu_set_current_device(0) == 0 && ds4_gpu_synchronize() != 0;
+        /* hand the chunk over once the second card has finished the one before */
+        pthread_mutex_lock(&p.lock);
+        while (p.busy || p.has_job) pthread_cond_wait(&p.cond, &p.lock);
+        if (p.failed) ok = false;
+        pthread_mutex_unlock(&p.lock);
+        ok = ok && ds4_gpu_tensor_copy_xdev_default(p.view.R, g->R, (uint64_t)n * row_bytes) != 0 &&
+             ds4_gpu_tensor_write(g->pos3_other, (uint64_t)pos0 * 16u, g->host_pos3, (uint64_t)n * 16u) != 0 &&
+             ds4_gpu_set_current_device(0) == 0;
+        if (!ok) break;
+        pthread_mutex_lock(&p.lock);
+        p.tokens = prompt->v + i;
+        p.T = n;
+        p.pos0 = pos0;
+        (void)last;
+        p.logits_out = s->logits;   /* every chunk: a cancelled run then stops on a frontier that has its logits */
+        p.has_job = true;
+        pthread_cond_broadcast(&p.cond);
+        pthread_mutex_unlock(&p.lock);
+        for (uint32_t j = 0; j < n; j++) token_vec_push(&s->checkpoint, prompt->v[i + (int)j]);
+        i += (int)n;
+        if (s->progress) s->progress(s->progress_ud, "prefill_chunk", i, prompt->len);
+    }
+    /* the second card finishes what it was handed; then the worker ends */
+    pthread_mutex_lock(&p.lock);
+    while (p.busy || p.has_job) pthread_cond_wait(&p.cond, &p.lock);
+    if (p.failed) ok = false;
+    p.stop = true;
+    pthread_cond_broadcast(&p.cond);
+    pthread_mutex_unlock(&p.lock);
+    if (pthread_join(p.thread, NULL)) ds4_die("cannot join the layer split's second-card thread");
+    pthread_mutex_destroy(&p.lock);
+    pthread_cond_destroy(&p.cond);
+    if (ds4_gpu_set_current_device(0) != 0) ok = false;
+    if (timing) fprintf(stderr, "ds4: Qwen3.8 layer-split pipeline: %d rows in %.1f ms\n", i - start, 1e3 * (now_sec() - t_run));
+    if (!ok) {
+        snprintf(err, errlen, "Qwen3.8 layer-split prompt pipeline failed near token %d", i);
+        s->checkpoint_valid = false;
+        *rc = 1;
+        return i;
+    }
+    if (i > start) {
+        s->checkpoint_valid = true;
+        s->qwen4_rewound = false;
+        s->mtp_draft_valid = false;
+    }
+    return i;
+}
+
 /* The prompt pass on both cards (DS4_CUDA_TP2): while more than one chunk is left, two chunks at a time, one per card
  * (qwen4_tp_pair_issue). Returns the first token not yet run; a single last chunk, and everything after the prompt
  * pass, runs on the first card as with one card. *rc is set on failure.
@@ -88570,6 +88715,11 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
         if (s->qwen4_graph.tp_twins && prompt->len - start > 1 &&
             (!s->sync_image_count || !getenv("DS4_QWEN4_TP_NO_IMAGES")))
             start = qwen4_tp_prefill(s, prompt, start, prepare_mtp > 0, err, errlen, &prefill_rc);
+        /* the layer split: a two-stage pipeline over the chunks when there are at least two */
+        if (prefill_rc == 0 && g_qwen4_split_cut && !g_qwen4_tp2 && s->qwen4_graph.other_set &&
+            !s->qwen4_graph.mtp_R && !s->qwen4_graph.ssd_streaming &&
+            prompt->len - start > (int)s->qwen4_graph.cap_tokens && qwen4_env_u32("DS4_QWEN4_SPLIT_PIPE", 1u) != 0u)
+            start = qwen4_split_pipe_prefill(s, prompt, start, err, errlen, &prefill_rc);
 #endif
         for (int i = start; prefill_rc == 0 && i < prompt->len;) {
             if (ds4_session_cancelled(s)) {
