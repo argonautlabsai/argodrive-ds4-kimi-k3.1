@@ -64108,7 +64108,7 @@ private_state:;
     }
     g->tier = 0;
 #ifdef QWEN4_SPLIT_BUILD
-    if (ok && g_qwen4_tp2 && g->other_set && !state_pool && !hist_pool && !mtp) {
+    if (ok && g_qwen4_tp2 && g->other_set && !state_pool && !hist_pool) {
         /* both cards on a prompt pass: the second card's copy of everything a chunk reads from the chunks before it */
         qwen4_alloc_on(1);
         g->tw_ple_hist = qwen4_graph_alloc_f32((uint64_t)(DS4_N_PLE_CONV - 1u) * DS4_N_PLE_NGRAM * hc_dim);
@@ -65322,6 +65322,8 @@ static void *qwen4_ple_prefetch_run(void *context) {
 static bool qwen4_graph_mtp_cache_steps(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                         const ds4_weights *w, uint32_t row,
                                         const int *next_tokens, uint32_t T, uint32_t idx);
+static bool qwen4_graph_mtp_cache_cold(ds4_qwen4_gpu_graph *g, const ds4_model *m,
+                                      const ds4_weights *w, uint32_t idx, uint32_t T);
 static bool qwen4_graph_mtp_boundary(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                      const ds4_weights *w, int next_token) {
     if (!g->mtp_R || !g->pos) return true;
@@ -65368,7 +65370,7 @@ static bool qwen4_graph_stage_embeddings(ds4_qwen4_gpu_graph *g, const ds4_model
         }
     }
     /* Repair the predictor tail before either staging path reuses scratch. */
-    if (!qwen4_graph_mtp_boundary(g, m, w, tokens[0])) return false;
+    if (!g->tp_active && !qwen4_graph_mtp_boundary(g, m, w, tokens[0])) return false;   /* a pair does its own */
     if (!qwen4_tier_enter(g, 0, 0)) return false;   /* two cards: a forward starts on the first */
     const uint32_t E = DS4_N_EMBD, hc = DS4_N_HC, hc_dim = E * hc;
     float *row = g->host_row;
@@ -65577,6 +65579,8 @@ static void *qwen4_tp_job_run(void *context) {
 static bool qwen4_tp_pair_issue_threads(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
                                         const int *tokens, uint32_t n0, uint32_t n1, float *logits_out,
                                         const float *ple0, const float *ple1) {
+    /* the predictor's row for the token before this pair, as a one-card chunk does it when it stages */
+    if (!qwen4_tier_enter(g, 0, 0) || !qwen4_graph_mtp_boundary(g, m, w, tokens[0])) return false;
     g->tp_active = true;
     g->tp_card = 0;
     g->tp_second = false;
@@ -65622,7 +65626,7 @@ static bool qwen4_tp_pair_issue_threads(ds4_qwen4_gpu_graph *g, const ds4_model 
  * ple0/ple1: the chunks' n-gram rows when a reader already fetched them. */
 static bool qwen4_tp_pair_issue(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w, const int *tokens,
                                 uint32_t n0, uint32_t n1, float *logits_out, const float *ple0, const float *ple1) {
-    bool ok = true;
+    bool ok = qwen4_tier_enter(g, 0, 0) && qwen4_graph_mtp_boundary(g, m, w, tokens[0]);
     for (int k = 0; k < 2 && ok; k++) {
         g->tp_active = true;
         g->tp_card = k;
@@ -65633,6 +65637,30 @@ static bool qwen4_tp_pair_issue(ds4_qwen4_gpu_graph *g, const ds4_model *m, cons
                                              k ? logits_out : NULL, false, true, now_sec());
     }
     g->tp_active = false;
+    return ok;
+}
+
+/* The MTP predictor after a pair, for the cold prompt preparation (the default with resident weights): what a
+ * one-card pass does chunk by chunk, done here in the same order once both cards have finished. The predictor and its
+ * caches are the first card's. Rows of the first chunk but its last are cold; its last row is prepared with the
+ * second chunk's first token (a one-card pass does that when it stages the next chunk, from the saved tail row);
+ * rows of the second chunk but its last are cold; its last row stays pending as the tail, copied over from the
+ * second card. g is the second card's view on entry and the first card's on return. */
+static bool qwen4_tp_pair_mtp_cold(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                                   const int *tokens, uint32_t idx, uint32_t n0, uint32_t n1) {
+    if (!g->mtp_R) return true;
+    const uint64_t row_bytes = (uint64_t)DS4_N_EMBD * DS4_N_HC * sizeof(float);
+    bool ok = g->tier == 1 && ds4_gpu_set_current_device(1) == 0 &&
+              ds4_gpu_tp2_push(g->mtp_tail_R, 0, g->R, (uint64_t)(n1 - 1u) * row_bytes, row_bytes) != 0 &&
+              ds4_gpu_synchronize() != 0 && qwen4_tier_enter(g, 0, 0);
+    if (ok && n0 > 1u) ok = qwen4_graph_mtp_cache_cold(g, m, w, idx, n0 - 1u);
+    if (ok) ok = qwen4_graph_mtp_cache_steps(g, m, w, n0 - 1u, tokens + n0, 1u, idx + n0 - 1u);
+    if (ok && n1 > 1u) ok = qwen4_graph_mtp_cache_cold(g, m, w, idx + n0, n1 - 1u);
+    if (ok) {
+        g->mtp_tail_pos = g->pos - 1u;
+        g->mtp_tail_valid = true;
+        g->mtp_tail_cached = false;
+    }
     return ok;
 }
 
@@ -65909,7 +65937,7 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
 #endif
         if (ok) ok = qwen4_gemv(g->logits, m, w->output, g->mixed, 1);
     }
-    if (ok && g->mtp_R) {
+    if (ok && g->mtp_R && !tp_chunk) {   /* a pair's chunk: qwen4_tp_pair_mtp_cold moves the tail when both are done */
         const uint64_t row_bytes = (uint64_t)hc_dim * sizeof(float);
         ok = ds4_gpu_tensor_copy(g->mtp_tail_R, 0, g->R, (uint64_t)(T - 1u) * row_bytes, row_bytes) != 0;
         if (ok && g->snap_after_first)
@@ -88284,7 +88312,8 @@ int ds4_session_sync_multimodal(
  * last pair is not lopsided; the chunk boundaries then differ from the one-card pass's (the same difference
  * as another --prefill-chunk). DS4_QWEN4_TP_SERIAL=1 runs the same chunks one after another on the first card: the
  * reference a two-card run is compared with. */
-static int qwen4_tp_prefill(ds4_session *s, const ds4_tokens *prompt, int start, char *err, size_t errlen, int *rc) {
+static int qwen4_tp_prefill(ds4_session *s, const ds4_tokens *prompt, int start, bool mtp_full,
+                            char *err, size_t errlen, int *rc) {
     ds4_engine *e = s->engine;
     ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
     const uint32_t cap = g->cap_tokens;
@@ -88300,6 +88329,9 @@ static int qwen4_tp_prefill(ds4_session *s, const ds4_tokens *prompt, int start,
     }
     const uint32_t min_rows = balance ? qwen4_env_u32("DS4_QWEN4_TP_MIN_ROWS", 512u) : cap + 1u;
     if ((uint32_t)(prompt->len - start) <= per || (uint32_t)(prompt->len - start) < min_rows) return start;   /* no pair */
+    /* MTP: pairs carry the cold preparation of the predictor (the default with resident weights); the full one
+     * (DS4_QWEN4_MTP_PREFILL=on) walks every row's stream in order and stays on the first card */
+    if (g->mtp_R && (mtp_full || serial)) return start;
     if (!qwen4_tier_enter(g, 0, 0) || (!serial && !qwen4_tp_sync_twins(g))) {
         snprintf(err, errlen, "Qwen3.8 two-card prompt pass: copying the state to the second card failed");
         *rc = 1;
@@ -88350,6 +88382,7 @@ static int qwen4_tp_prefill(ds4_session *s, const ds4_tokens *prompt, int start,
             reading = pthread_create(&prefetch.thread, NULL, qwen4_ple_prefetch_run, &prefetch) == 0;
         }
         if (!serial) ok = qwen4_tp_pair_finish(g, s->logits) && ok;
+        if (ok && !serial) ok = qwen4_tp_pair_mtp_cold(g, &e->model, &e->weights, prompt->v + i, (uint32_t)i, n0, n1);
         if (reading) {
             if (pthread_join(prefetch.thread, NULL)) ds4_die("cannot join Qwen PLE prefetch");
             ready = prefetch.ok;
@@ -88464,9 +88497,9 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
 #ifdef QWEN4_SPLIT_BUILD
         /* both cards on the prompt pass; image rows are staged per chunk like text rows (DS4_QWEN4_TP_NO_IMAGES=1
          * keeps prompts with images on the first card) */
-        if (s->qwen4_graph.tp_twins && !s->qwen4_graph.mtp_R && prompt->len - start > 1 &&
+        if (s->qwen4_graph.tp_twins && prompt->len - start > 1 &&
             (!s->sync_image_count || !getenv("DS4_QWEN4_TP_NO_IMAGES")))
-            start = qwen4_tp_prefill(s, prompt, start, err, errlen, &prefill_rc);
+            start = qwen4_tp_prefill(s, prompt, start, prepare_mtp > 0, err, errlen, &prefill_rc);
 #endif
         for (int i = start; prefill_rc == 0 && i < prompt->len;) {
             if (ds4_session_cancelled(s)) {
