@@ -39,6 +39,22 @@ CUDA_HOME ?= $(shell if [ -x /usr/local/cuda/bin/nvcc ]; then \
 	fi)
 NVCC ?= $(CUDA_HOME)/bin/nvcc
 CUDA_ARCH ?=
+# With no arch nvcc builds for its pre-sm_80 default, where the tensor-core
+# kernels compile empty, yet the host still selects them on an sm_80+ GPU.
+# Default to the local GPU, and refuse to build CUDA if that is ambiguous.
+ifeq ($(strip $(CUDA_ARCH)),)
+CUDA_ARCH_DEFAULTED := 1
+override CUDA_ARCH := native
+endif
+# nvcc -arch=native picks plain sm_120/sm_121 on Blackwell, which lacks the
+# block-scaled MMA the vendored MMQ uses. Resolve native to the local compute
+# capability (when all GPUs agree) so it gets the same mapping as sm_120.
+ifeq ($(strip $(CUDA_ARCH)),native)
+CUDA_NATIVE_CC := $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | tr -d ' .' | sort -u)
+ifeq ($(words $(CUDA_NATIVE_CC)),1)
+override CUDA_ARCH := sm_$(CUDA_NATIVE_CC)
+endif
+endif
 ifneq ($(strip $(CUDA_ARCH)),)
 ifneq ($(filter sm_120 sm_120a,$(strip $(CUDA_ARCH))),)
 NVCC_ARCH_FLAGS := -gencode arch=compute_120a,code=sm_120a -DDS4_CUDA_HAVE_MXF4=1
@@ -48,6 +64,10 @@ else
 NVCC_ARCH_FLAGS := -arch=$(CUDA_ARCH)
 endif
 
+endif
+# Recursive, so only CUDA recipes trip it; CPU and ROCm builds never expand it.
+ifeq ($(CUDA_ARCH_DEFAULTED)$(CUDA_ARCH),1native)
+NVCC_ARCH_FLAGS = $(error CUDA_ARCH is not set and nvidia-smi reports no single local GPU type; set it, for example CUDA_ARCH=sm_120)
 endif
 NVCCFLAGS ?= -O3 -g -lineinfo --use_fast_math $(NVCC_ARCH_FLAGS) -Xcompiler $(NATIVE_CPU_FLAG) -Xcompiler -pthread
 # Vendored llama.cpp mmq prefill tier (cuda/mmq/, see cuda/mmq/VENDOR.md).
@@ -419,7 +439,7 @@ cuda-generic:
 	$(MAKE) -B ds4 ds4-server ds4-bench ds4-eval ds4-agent CUDA_ARCH=native
 
 cuda:
-	@if [ -z "$(strip $(CUDA_ARCH))" ]; then \
+	@if [ -n "$(CUDA_ARCH_DEFAULTED)" ]; then \
 		echo "error: specify CUDA_ARCH, for example: make cuda CUDA_ARCH=sm_120"; \
 		echo "       or use make cuda-spark / make cuda-generic"; \
 		exit 2; \
@@ -853,6 +873,16 @@ tests/test_qwen4_cuda: tests/test_qwen4_cuda.o ds4_cuda.o ds4_image.o ds4_kimi_k
 .PHONY: test-qwen4-cuda
 test-qwen4-cuda: tests/test_qwen4_cuda
 	./tests/test_qwen4_cuda
+
+tests/test_qwen4_host_path.o: tests/test_qwen4_host_path.c ds4.h
+	$(CC) $(CFLAGS) -I. -c -o $@ $<
+
+tests/test_qwen4_host_path: tests/test_qwen4_host_path.o $(CORE_OBJS)
+	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
+
+.PHONY: test-qwen4-host-path
+test-qwen4-host-path: tests/test_qwen4_host_path
+	./tests/test_qwen4_host_path && ./tests/test_qwen4_host_path --mtp
 endif
 
 ds4.o: ds4.c ds4_k3_copy.h ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu.h ds4_gpu_copy.h ds4_gpu_tp.h ds4_deepseek41_gpu.h ds4_deepseek41_dspark.h ds4_linux_memory.h ds4_engram.h
@@ -1015,6 +1045,16 @@ tests/test_qwen4_vision.o: tests/test_qwen4_vision.c ds4.h
 	$(CC) $(CFLAGS) -I. -c -o $@ tests/test_qwen4_vision.c
 
 tests/test_qwen4_vision: tests/test_qwen4_vision.o $(CORE_OBJS)
+ifeq ($(UNAME_S),Darwin)
+	$(CC) $(CFLAGS) -o $@ $^ $(METAL_LDLIBS)
+else
+	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
+endif
+
+speed-bench/qwen_vision_bench.o: speed-bench/qwen_vision_bench.c ds4.h
+	$(CC) $(CFLAGS) -I. -c -o $@ $<
+
+speed-bench/qwen_vision_bench: speed-bench/qwen_vision_bench.o $(CORE_OBJS)
 ifeq ($(UNAME_S),Darwin)
 	$(CC) $(CFLAGS) -o $@ $^ $(METAL_LDLIBS)
 else
@@ -1604,10 +1644,10 @@ clean:
 	rm -f tests/test_tp_rdma tests/test_tp_link tests/test_tp_tcp tests/test_cuda_tp_link
 	rm -f tests/test_metal_tp_spec
 	rm -f tests/test_metal_tp_cancel
-	rm -f ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_cpu ds4_native ds4_server_test ds4_test ds4_agent_test gguf-tools/quality-testing/score_official gguf-tools/quality-testing/score_official.o speed-bench/metal_decode_schedule_bench speed-bench/metal_prefill_variant_bench speed-bench/*.o tests/test_q4k_dot tests/test_mxfp4_dot tests/test_mxfp4_metal tests/test_mxfp4_rocm tests/test_mxfp4_cuda tests/test_metal_session_batch tests/test_metal_moe_prefill tests/test_qwen4_moe_mm_specialize tests/test_qwen4_conv_parallel tests/test_q8_prefill_variants tests/test_metal_dense_mpp tests/test_glm53_kda tests/test_glm53_kda_rocm tests/test_glm53_vision_engine tests/test_glm53_vision_prompt tests/test_deepseek4_vision_image tests/test_prompt_prefix tests/test_gpu_xdev tests/test_gpu_model_cache tests/test_gpu_lookup_cache_strict tests/test_engine_mgpu_refusal tests/test_engine_mgpu_runtime tests/test_engine_correctness tests/test_sampling tests/test_cuda_session_batch tests/test_cuda_mixed_batch tests/*.o *.o tests/cuda_long_context_smoke tests/cuda_long_context_smoke.o
+	rm -f ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_cpu ds4_native ds4_server_test ds4_test ds4_agent_test gguf-tools/quality-testing/score_official gguf-tools/quality-testing/score_official.o speed-bench/metal_decode_schedule_bench speed-bench/metal_prefill_variant_bench speed-bench/*.o tests/test_q4k_dot tests/test_mxfp4_dot tests/test_mxfp4_metal tests/test_mxfp4_rocm tests/test_mxfp4_cuda tests/test_metal_session_batch tests/test_metal_moe_prefill tests/test_qwen4_moe_mm_specialize tests/test_qwen4_conv_parallel tests/test_q8_prefill_variants tests/test_metal_dense_mpp tests/test_glm53_kda tests/test_glm53_kda_rocm tests/test_glm53_vision_engine tests/test_glm53_vision_prompt tests/test_deepseek4_vision_image tests/test_prompt_prefix tests/test_gpu_xdev tests/test_gpu_model_cache tests/test_gpu_lookup_cache_strict tests/test_engine_mgpu_refusal tests/test_engine_mgpu_runtime tests/test_engine_correctness tests/test_sampling tests/test_cuda_session_batch tests/test_qwen4_host_path tests/test_cuda_mixed_batch tests/*.o *.o tests/cuda_long_context_smoke tests/cuda_long_context_smoke.o
 	rm -f tests/test_image_decode
 	rm -f tests/test_qwen4_kernels tests/test_qwen4_cuda tests/test_qwen4_vision tests/test_qwen4_prefill
-	rm -f speed-bench/session_concurrency_bench
+	rm -f speed-bench/session_concurrency_bench speed-bench/qwen_vision_bench
 	rm -f tests/test_metal_q8_reduction
 	rm -f tests/test_metal_q8_gemv_reference
 	rm -f tests/test_metal_qwen4_moe_half

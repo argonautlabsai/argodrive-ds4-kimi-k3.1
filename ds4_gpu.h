@@ -487,6 +487,8 @@ int ds4_gpu_stream_expert_cache_prefetch(
         const ds4_gpu_stream_expert_table *current,
         const ds4_gpu_stream_expert_table *next);
 void ds4_gpu_stream_expert_cache_prefetch_finish(bool cancel);
+/* True when the CUDA device has its own memory rather than sharing host RAM. */
+bool ds4_gpu_discrete_memory(void);
 #endif
 /* Reset only the prompt-local eviction heuristic.  The resident SSD expert
  * cache itself is intentionally kept warm across sessions. */
@@ -3790,6 +3792,38 @@ int ds4_gpu_qwen4_matmul_q8_0_weights_tensor(ds4_gpu_tensor *out, const ds4_gpu_
                                              uint32_t in_dim, uint32_t out_dim, const ds4_gpu_tensor *x);
 int ds4_gpu_qwen4_argmax_tensor(ds4_gpu_tensor *out_idx, ds4_gpu_tensor *scratch,
                                const ds4_gpu_tensor *logits, uint32_t n_vocab);
+/* CUDA batched greedy reduction: row t of logits (n_rows x n_vocab) to
+ * out_idx[t], same ties and NaN handling. Scratch needs T*ceil(V/4096)*8 bytes. */
+int ds4_gpu_qwen4_argmax_rows_tensor(ds4_gpu_tensor *out_idx, ds4_gpu_tensor *scratch,
+                                    const ds4_gpu_tensor *logits, uint32_t n_vocab, uint32_t n_rows);
+/* CUDA only.  Mapped page-locked host memory that kernels access through the
+ * host pointer.  The host writes it only while no enqueued kernel uses it
+ * (after end_commands) and reads what kernels stored after end_commands. */
+void *ds4_gpu_host_alloc(uint64_t bytes);
+void ds4_gpu_host_free(void *p);
+/* The argmax forms above that also store the row ids into mapped host memory. */
+int ds4_gpu_qwen4_argmax_host_tensor(ds4_gpu_tensor *out_idx, ds4_gpu_tensor *scratch,
+                                    const ds4_gpu_tensor *logits, uint32_t n_vocab, int32_t *host_out);
+int ds4_gpu_qwen4_argmax_rows_host_tensor(ds4_gpu_tensor *out_idx, ds4_gpu_tensor *scratch,
+                                         const ds4_gpu_tensor *logits, uint32_t n_vocab, uint32_t n_rows,
+                                         int32_t *host_out);
+/* Kernel copy of a span the host staged in mapped memory (bytes, offset and
+ * source 16-byte aligned).  It loads the host data before its dependency
+ * wait, hiding the transfer. */
+int ds4_gpu_qwen4_stage_host_tensor(ds4_gpu_tensor *dst, uint64_t off, const void *src, uint64_t bytes);
+/* R[t][s] = embedding row ids[t] (int32, in vocabulary) for each of the hc
+ * streams, widened as the host widens it; 0 before any launch unless the
+ * table is BF16 (type 30). */
+int ds4_gpu_qwen4_embed_rows_tensor(ds4_gpu_tensor *R, const ds4_gpu_tensor *ids,
+                                    const void *map, uint64_t size, uint64_t off, uint32_t type,
+                                    uint32_t vocab, uint32_t T, uint32_t E, uint32_t hc);
+/* H2D copy from page-locked memory queued on the decode stream; the wait
+ * returns once the last such copy has read its source. */
+int ds4_gpu_qwen4_upload_tensor(ds4_gpu_tensor *dst, uint64_t off, const void *src, uint64_t bytes);
+int ds4_gpu_qwen4_upload_wait(void);
+/* D2D copy queued on the decode stream without a host wait. */
+int ds4_gpu_tensor_copy_queued(ds4_gpu_tensor *dst, uint64_t dst_offset,
+                               const ds4_gpu_tensor *src, uint64_t src_offset, uint64_t bytes);
 /* M3 Ultra decode defaults; DS4_QWEN4_DECODE_FUSIONS=0 restores old paths. */
 int ds4_gpu_qwen4_decode_fusions_enabled(void);
 /* Single-token F16 injection: old_R/old_inj and next_R/inj_part must be distinct. */
@@ -3832,6 +3866,10 @@ int ds4_gpu_qwen4_gdn_prep_tensor(
 /* snap_state/snap2_state (optional) receive the state right after tokens
  * snap_tok/snap2_tok; two points serve the 3-row MTP verifier */
 void ds4_gpu_qwen4_set_verify_rows_exact(bool on);
+/* CUDA: make every width-dependent kernel choice for `rows` rows until reset
+ * with 0.  A speculative session batch sets its session count, so each of
+ * its rows, drafts included, rounds as in the plain batch of those sessions. */
+void ds4_gpu_qwen4_set_select_rows(uint32_t rows);
 int ds4_gpu_qwen4_gdn_scan_tensor(
         ds4_gpu_tensor *out, ds4_gpu_tensor *state, const ds4_gpu_tensor *qkv,
         const ds4_gpu_tensor *a, const ds4_gpu_tensor *b,
@@ -3898,6 +3936,15 @@ int ds4_gpu_qwen4_idx_score_tensor(
         ds4_gpu_tensor *score, ds4_gpu_tensor *tile_max, const ds4_gpu_tensor *iq, const ds4_gpu_tensor *block_key,
         uint32_t n_tokens, uint32_t n_blocks, uint32_t n_idx_head, uint32_t idx_dim,
         uint32_t pos0, uint32_t ratio);
+/* CUDA: the scores as the top_k selection over them sees them.  Prefill
+ * launches of long rows keep approximate scores wherever they stay below
+ * the row's top_k-th largest exact key, and exact ones elsewhere, so
+ * ds4_gpu_qwen4_idx_select_tensor selects the same blocks as from
+ * ds4_gpu_qwen4_idx_score_tensor; top_k 0 gives that function's scores. */
+int ds4_gpu_qwen4_idx_score_topk_tensor(
+        ds4_gpu_tensor *score, ds4_gpu_tensor *tile_max, const ds4_gpu_tensor *iq, const ds4_gpu_tensor *block_key,
+        uint32_t n_tokens, uint32_t n_blocks, uint32_t n_idx_head, uint32_t idx_dim,
+        uint32_t pos0, uint32_t ratio, uint32_t top_k);
 int ds4_gpu_qwen4_idx_select_tensor(
         ds4_gpu_tensor *sel, const ds4_gpu_tensor *score, const ds4_gpu_tensor *tile_max,
         uint32_t n_blocks, uint32_t n_tokens, uint32_t top_k);
@@ -3932,6 +3979,16 @@ int ds4_gpu_qwen4_moe_mid_tensor(
         uint32_t weight_type, uint32_t n_total_expert, uint32_t n_tokens, uint32_t n_slots,
         uint32_t in_dim, uint32_t ff_dim,
         uint64_t shared_gate_offset, uint64_t shared_up_offset, uint32_t shared_type);
+/* CUDA only: as ds4_gpu_qwen4_moe_mid_tensor, and the shared-expert blocks
+ * prefetch the shared down matrix (in_dim rows of ff_dim, type
+ * shared_down_type; UINT32_MAX for none) into L2 for the down launch. */
+int ds4_gpu_qwen4_moe_mid_prefetch_tensor(
+        ds4_gpu_tensor *mid, const ds4_gpu_tensor *x, const ds4_gpu_tensor *selected,
+        const void *model_map, uint64_t model_size, uint64_t gate_offset, uint64_t up_offset,
+        uint32_t weight_type, uint32_t n_total_expert, uint32_t n_tokens, uint32_t n_slots,
+        uint32_t in_dim, uint32_t ff_dim,
+        uint64_t shared_gate_offset, uint64_t shared_up_offset, uint32_t shared_type,
+        uint64_t shared_down_offset, uint32_t shared_down_type);
 int ds4_gpu_qwen4_moe_down_tensor(
         ds4_gpu_tensor *part, const ds4_gpu_tensor *mid, const ds4_gpu_tensor *selected,
         const void *model_map, uint64_t model_size, uint64_t down_offset,
@@ -4005,9 +4062,23 @@ int ds4_gpu_qwen4_gdn_front_tensor(
         uint32_t weight_type, uint32_t n_tokens, uint32_t n_k_head, uint32_t n_v_head, uint32_t head_dim,
         uint32_t conv_kernel, uint32_t in_dim, ds4_gpu_tensor *snap_state, uint32_t snap_tok,
         ds4_gpu_tensor *snap2_state, uint32_t snap2_tok);
+/* CUDA only.  Decode (n_tokens <= 3) GDN front: the qkv/gate Q8 projections
+ * with alpha/beta and the causal conv folded into their launch, then the
+ * q/k norm, in place of the qkv/gate pair plus gdn_front_tensor.  Returns 0
+ * when it does not apply (nothing launched), 1 when the front ran, -1 on
+ * error. */
+int ds4_gpu_qwen4_gdn_proj_tensor(
+        ds4_gpu_tensor *qkv, ds4_gpu_tensor *z, ds4_gpu_tensor *conv_state, const ds4_gpu_tensor *mixed,
+        ds4_gpu_tensor *ga, ds4_gpu_tensor *gb, const void *model_map, uint64_t model_size,
+        uint64_t qkv_offset, uint64_t gate_offset, uint64_t conv_offset, uint64_t alpha_offset,
+        uint64_t beta_offset, uint64_t ssm_a_offset, uint64_t dt_bias_offset, uint32_t alpha_type,
+        uint32_t n_tokens, uint32_t n_k_head, uint32_t n_v_head, uint32_t head_dim,
+        uint32_t conv_kernel, uint32_t in_dim, ds4_gpu_tensor *snap_state, uint32_t snap_tok,
+        ds4_gpu_tensor *snap2_state, uint32_t snap2_tok);
 /* Encode one image: patches [n_patches][3*P*P] in 2x2 window order plus the
- * resampled position embedding [n_patches][n_embd]; out receives
- * [n_patches/4][n_out].  Weights are read from the mapped mmproj GGUF. */
+ * resampled position embedding [n_patches][n_embd] (Metal; CUDA resamples
+ * the table on the device and takes NULL); out receives [n_patches/4][n_out].
+ * Weights are read from the mapped mmproj GGUF. */
 int ds4_gpu_qwen4_vision_encode(float *out, const float *patches, const float *pos_embed, uint32_t n_patches,
                                 uint32_t grid_w, const void *model_map, uint64_t model_size,
                                 const ds4_qwen4_vision_weights *w);
@@ -4016,10 +4087,33 @@ int ds4_gpu_qwen4_dense_mm_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t weight_offset, uint32_t weight_type,
         uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows);
+/* CUDA: out_rows rows of a product of whole_rows rows (weight_offset names the first row wanted, out is a view of
+ * those rows), computed with the kernel the whole product takes, so they equal the same rows of the whole product.
+ * For the two-card decode step, where each card computes a range of rows. */
+int ds4_gpu_qwen4_dense_mm_rows_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const void *model_map, uint64_t model_size, uint64_t weight_offset, uint32_t weight_type,
+        uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows, uint32_t whole_rows);
 int ds4_gpu_qwen4_hc_lo_act_tensor(ds4_gpu_tensor *lo_act, const ds4_gpu_tensor *lo,
                                    uint32_t n_tokens, uint32_t n_hc, uint32_t n_rank);
 int ds4_gpu_qwen4_hc_mix_rows_tensor(ds4_gpu_tensor *mixed, const ds4_gpu_tensor *u, const ds4_gpu_tensor *xn,
                                      uint32_t n_tokens, uint32_t n_embd, uint32_t n_hc);
+/* CUDA: the prefill HC up projection (F16 weights) and hc_mix_rows in one
+ * kernel; 0 where it does not apply (then run the two). */
+int ds4_gpu_qwen4_hc_up_rows_tensor(ds4_gpu_tensor *mixed, const ds4_gpu_tensor *act, const ds4_gpu_tensor *xn,
+                                    const void *model_map, uint64_t model_size, uint64_t up_offset, uint32_t up_type,
+                                    uint32_t n_tokens, uint32_t n_embd, uint32_t n_hc, uint32_t n_rank);
+/* CUDA: a prefill HC mix (norm, down, activation, up, mix) of F16 down and
+ * up weights in four launches, xn not kept (hilo and scales are scratch);
+ * with comb, hc_combine_tensor(R, comb, inj) first in the norm's launch.
+ * 0 before any launch where it does not apply. */
+int ds4_gpu_qwen4_hc_mix_prefill_tensor(ds4_gpu_tensor *mixed, ds4_gpu_tensor *inj, ds4_gpu_tensor *lo,
+                                        ds4_gpu_tensor *lo_act, ds4_gpu_tensor *hilo, ds4_gpu_tensor *scales,
+                                        ds4_gpu_tensor *R, const void *model_map, uint64_t model_size,
+                                        uint64_t norm_offset, uint64_t inject_offset, uint32_t inject_type,
+                                        uint64_t down_offset, uint64_t up_offset, uint32_t n_tokens, uint32_t n_embd,
+                                        uint32_t n_hc, uint32_t n_inject, uint32_t n_rank, float eps,
+                                        const ds4_gpu_tensor *comb);
 int ds4_gpu_qwen4_mtp_stage_tensor(
         ds4_gpu_tensor *cat, const ds4_gpu_tensor *e, const ds4_gpu_tensor *R,
         const void *model_map, uint64_t model_size, uint64_t g_e_offset, uint64_t g_h_offset,
@@ -4031,6 +4125,12 @@ int ds4_gpu_qwen4_mtp_project_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *cat,
         const void *model_map, uint64_t model_size, uint64_t weight_offset,
         uint32_t n_embd, uint32_t n_hc, uint32_t n_tokens);
+/* CUDA only: mtp_stage for n_tokens consecutive (e, R, cat) rows in one
+ * dispatch, byte-identical to one mtp_stage per row. */
+int ds4_gpu_qwen4_mtp_stage_rows_tensor(
+        ds4_gpu_tensor *cat, const ds4_gpu_tensor *e, const ds4_gpu_tensor *R,
+        const void *model_map, uint64_t model_size, uint64_t g_e_offset, uint64_t g_h_offset,
+        uint32_t n_tokens, uint32_t n_embd, uint32_t n_hc, float eps);
 int ds4_gpu_qwen4_mtp_combine_tensor(
         ds4_gpu_tensor *R_out, const ds4_gpu_tensor *proj, uint32_t n_embd, uint32_t n_hc);
 
