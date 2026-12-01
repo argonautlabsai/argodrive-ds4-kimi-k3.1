@@ -62928,6 +62928,104 @@ static void *qwen4_ngram_thread(void *context) {
 }
 #endif
 
+#ifndef __APPLE__
+/* A decode step reads the n-gram rows of one token (two per head, sixteen for Qwen3.8). Cold, each is one page from
+ * the drive: about 60 us on NVMe, a millisecond for the token when read one after another, and the card waits for
+ * them. A small standing pool reads them side by side; the caller reads too, so a pool that is slow to wake costs
+ * nothing. One batch at a time: a second caller reads its rows itself. DS4_QWEN4_NO_NGRAM_POOL=1 turns it off. */
+enum { QWEN4_NGRAM_POOL_THREADS = 15 };
+typedef struct {
+    pthread_mutex_t lock;
+    pthread_cond_t wake, done;
+    int n_threads;
+    bool started, busy;
+    uint64_t generation;
+    const ds4_model *model;
+    const uint32_t *rows;
+    float *out;
+    size_t count, width, next, finished;
+    int error;
+} qwen4_ngram_pool;
+static qwen4_ngram_pool g_qwen4_ngram_pool = {
+    .lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER,
+};
+
+/* Rows of the current batch until none is left. A row is held only between taking it and counting it finished, and
+ * the batch is replaced only when every row is finished, so its fields stay valid for whoever holds one. */
+static void qwen4_ngram_pool_work(qwen4_ngram_pool *p) {
+    for (;;) {
+        pthread_mutex_lock(&p->lock);
+        if (p->next >= p->count) {
+            pthread_mutex_unlock(&p->lock);
+            return;
+        }
+        const size_t i = p->next++;
+        pthread_mutex_unlock(&p->lock);
+        const bool ok = qwen4_ngram_row(p->model, p->rows[i], p->out + i * p->width);
+        const int error = ok ? 0 : (errno ? errno : EIO);
+        pthread_mutex_lock(&p->lock);
+        if (error && !p->error) p->error = error;
+        if (++p->finished == p->count) pthread_cond_signal(&p->done);
+        pthread_mutex_unlock(&p->lock);
+    }
+}
+
+static void *qwen4_ngram_pool_thread(void *context) {
+    qwen4_ngram_pool *p = context;
+    uint64_t seen = 0;
+    for (;;) {
+        pthread_mutex_lock(&p->lock);
+        while (p->generation == seen) pthread_cond_wait(&p->wake, &p->lock);
+        seen = p->generation;
+        pthread_mutex_unlock(&p->lock);
+        qwen4_ngram_pool_work(p);
+    }
+    return NULL;
+}
+
+/* false with errno == EBUSY: the pool is not available (off, no threads, or another batch): read the rows serially */
+static bool qwen4_ngram_read_pooled(const ds4_model *m, const uint32_t *rows, size_t count, float *out) {
+    static int off = -1;
+    if (off < 0) off = getenv("DS4_QWEN4_NO_NGRAM_POOL") != NULL;
+    qwen4_ngram_pool *p = &g_qwen4_ngram_pool;
+    if (off) { errno = EBUSY; return false; }
+    pthread_mutex_lock(&p->lock);
+    if (!p->started) {
+        p->started = true;
+        for (int i = 0; i < QWEN4_NGRAM_POOL_THREADS; i++) {
+            pthread_t thread;
+            if (pthread_create(&thread, NULL, qwen4_ngram_pool_thread, p)) break;
+            pthread_detach(thread);
+            p->n_threads++;
+        }
+    }
+    if (!p->n_threads || p->busy) {
+        pthread_mutex_unlock(&p->lock);
+        errno = EBUSY;
+        return false;
+    }
+    p->busy = true;
+    p->model = m;
+    p->rows = rows;
+    p->out = out;
+    p->count = count;
+    p->width = m->ngram_tensor->dim[0];
+    p->next = p->finished = 0;
+    p->error = 0;
+    p->generation++;
+    pthread_cond_broadcast(&p->wake);
+    pthread_mutex_unlock(&p->lock);
+    qwen4_ngram_pool_work(p);
+    pthread_mutex_lock(&p->lock);
+    while (p->finished < p->count) pthread_cond_wait(&p->done, &p->lock);
+    const int error = p->error;
+    p->busy = false;
+    pthread_mutex_unlock(&p->lock);
+    errno = error;
+    return error == 0;
+}
+#endif
+
 /* Bound sorting memory and I/O concurrency independently of context size.
  * Metal also overlaps the uncached rows of a single decode token. */
 static bool qwen4_ngram_read(const ds4_model *m, const uint32_t *rows, size_t count, float *out) {
@@ -62943,6 +63041,10 @@ static bool qwen4_ngram_read(const ds4_model *m, const uint32_t *rows, size_t co
     if (count < 2) return count == 0 || qwen4_ngram_row(m, rows[0], out);
 #else
     if (count < 256) {
+        if (count >= 4) {   /* a decode step's rows: side by side */
+            if (qwen4_ngram_read_pooled(m, rows, count, out)) return true;
+            if (errno != EBUSY) return false;
+        }
         for (size_t i = 0; i < count; i++)
             if (!qwen4_ngram_row(m, rows[i], out + i * m->ngram_tensor->dim[0])) return false;
         return true;
@@ -64796,7 +64898,9 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
         }
     }
     const double t0 = timing ? (inputs_staged ? stage_start : now_sec()) : 0.0;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(QWEN4_SPLIT_BUILD)
+    /* CUDA (1 Dec 2026): kernels start as they are launched, so the layers before the n-gram layer run while the
+     * host reads the rows; no flush is needed for that (see the n-gram layer below) */
     const bool ple_overlap = !inputs_staged && T == 1 && !getenv("DS4_QWEN4_NO_PLE_OVERLAP");
 #else
     const bool ple_overlap = false;
@@ -64835,7 +64939,9 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
 #endif
         if (ds4_qwen4_layer_is_ple(il)) {
             if (ple_overlap) {
+#ifdef __APPLE__
                 if (il > 0u) ok = ds4_gpu_flush_commands() != 0;
+#endif
                 ok = ok && qwen4_graph_stage_ple(g, m, tokens, T, NULL);
             }
             ok = ok &&
@@ -64900,7 +65006,12 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
          * end_commands below waits for both batches before inputs are reused. */
         /* The PLE flush leaves the GPU only layer 1 while the host encodes
          * the rest; a second flush hands it the next layers as well. */
-        if (ok && flush_layer && (il + 1u == flush_layer || (ple_overlap && il + 1u == 2u * flush_layer)))
+#ifdef __APPLE__
+        const bool second_flush = ple_overlap && il + 1u == 2u * flush_layer;
+#else
+        const bool second_flush = false;   /* CUDA: a flush is a device drain; the n-gram overlap must not add one */
+#endif
+        if (ok && flush_layer && (il + 1u == flush_layer || second_flush))
             ok = ds4_gpu_flush_commands() != 0;
     }
     if (prof_on) {
