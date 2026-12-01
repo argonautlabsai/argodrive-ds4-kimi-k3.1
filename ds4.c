@@ -63586,6 +63586,9 @@ static int g_qwen4_alloc_tier;   /* the card graph tensors are allocated on whil
 /* DS4_CUDA_TP2=1 on top of the cut: every weight is on both cards and nothing is divided by layer. A prompt pass gives
  * the cards alternate chunks (qwen4_tp_pair); everything else runs on the first card as with one card. */
 static int g_qwen4_tp2;
+/* The engine a one-shot command-line run streams experts for: its start-up preload of hot experts (rankings into
+ * VRAM and the RAM tier) runs once the run's graph exists, as the bench and the server do after their sessions. */
+static struct ds4_engine *g_qwen4_preload_engine;
 #endif
 
 /* Two cards are in use for Qwen3.8 (the cut, with or without DS4_CUDA_TP2). The session-batch driver and the shared
@@ -66648,6 +66651,9 @@ static int generate_qwen4_metal_argmax(
         return 1;
     }
     g->ssd_streaming = ssd_streaming;
+#ifdef QWEN4_SPLIT_BUILD
+    if (ssd_streaming && g_qwen4_preload_engine) ds4_engine_streaming_preload(g_qwen4_preload_engine);
+#endif
     if (!qwen4_graph_load_steering(g, directional_steering_file,
                                   directional_steering_attn, directional_steering_ffn)) {
         qwen4_graph_free(g);
@@ -77111,11 +77117,13 @@ int ds4_engine_generate_argmax(
         if ((e->multi_tier && !ds4_model_is_kimi_k3()) || DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41) {   /* step 146: Kimi keeps its own path on two cards */
             ds4_session *s = NULL;
             char err[256] = {0};
-            const double t_prefill0 = now_sec();
+            double t_prefill0 = now_sec();
             if (ds4_session_create(&s, e, ctx_size) != 0) {
                 fprintf(stderr, "ds4: failed to create multi-tier graph session\n");
                 return 1;
             }
+            ds4_engine_streaming_preload(e);   /* hot experts into VRAM and the RAM tier before the first prompt */
+            if (ds4_model_is_qwen4()) t_prefill0 = now_sec();   /* start-up work is not the prompt pass */
             ds4_session_set_progress(s, progress, progress_ud);
             if (ds4_session_sync(s, prompt, err, sizeof(err)) != 0) {
                 ds4_session_set_progress(s, NULL, NULL);
@@ -83973,6 +83981,8 @@ static int ds4_engine_open_internal(ds4_engine **out,
                     }
                     (void)ds4_gpu_set_model_fd(e->model.fd);   /* again: the model map is registered now */
                     ds4_gpu_set_ssd_streaming(true);
+                    if (ds4_model_is_qwen4())   /* the cache's rules: this model's layers and experts per token */
+                        ds4_gpu_set_streaming_model_shape(DS4_N_LAYER - DS4_N_NEXTN_PREDICT, DS4_N_EXPERT_USED);
                     for (int tier = 0; tier < 2; tier++) {
                         const uint32_t share = (uint32_t)((uint64_t)total * (uint64_t)(tier == 0 ? cut : (int)DS4_N_LAYER - cut) / DS4_N_LAYER);
                         if (ds4_gpu_set_current_device(tier) != 0) { ds4_engine_close(e); *out = NULL; return 1; }
@@ -84049,6 +84059,15 @@ static int ds4_engine_open_internal(ds4_engine **out,
         ds4_gpu_set_quality(e->quality);
         ds4_gpu_set_glm_model(DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA);
         ds4_gpu_set_ssd_streaming(e->ssd_streaming);
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+        /* Qwen3.8: the expert cache's rules take the model's layers and experts per token (they default to V4.1's) */
+        if (e->ssd_streaming && ds4_model_is_qwen4()) {
+            ds4_gpu_set_streaming_model_shape(DS4_N_LAYER - DS4_N_NEXTN_PREDICT, DS4_N_EXPERT_USED);
+#ifdef QWEN4_SPLIT_BUILD
+            g_qwen4_preload_engine = e;
+#endif
+        }
+#endif
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
         /* Device selection must precede the Spark-specific default. Keep
          * unmeasured layouts and checkpoints on their existing policy. */
@@ -85599,6 +85618,9 @@ bool ds4_engine_is_deepseek41(ds4_engine *e) {
 }
 
 void ds4_engine_close(ds4_engine *e) {
+#ifdef QWEN4_SPLIT_BUILD
+    if (g_qwen4_preload_engine == e) g_qwen4_preload_engine = NULL;
+#endif
     if (!e) return;
 #if defined(DS4_HAS_DEEPSEEK41_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
     g_ds41_split_cut = 0;

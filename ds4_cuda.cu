@@ -264,9 +264,12 @@ struct cuda_stream_expert_slot {
 /* DS4_CUDA_POOL_EVICT_BIAS=<tokens>: pool-backed slots are treated as that many tokens
  * older than their stamp, so VRAM prefers holding experts the pool cannot serve.
  * used==0 is empty and used==1 is unread speculation; those stay below any bias. */
+/* The model's routed layers (a token stamps one call per layer; the last layer closes a prompt pass's report):
+ * DeepSeek V4.1's 40 unless the engine says otherwise (ds4_gpu_set_streaming_model_shape; Qwen3.8 has 48). */
+static uint32_t g_stream_model_layers = 40u;
 static uint64_t cuda_pool_evict_bias(void) {
     static uint64_t b = UINT64_MAX;
-    if (b == UINT64_MAX) { const char *e = getenv("DS4_CUDA_POOL_EVICT_BIAS"); long v = (e && e[0]) ? strtol(e, NULL, 10) : 0; b = v > 0 ? (uint64_t)v * 40u : 0; }
+    if (b == UINT64_MAX) { const char *e = getenv("DS4_CUDA_POOL_EVICT_BIAS"); long v = (e && e[0]) ? strtol(e, NULL, 10) : 0; b = v > 0 ? (uint64_t)v * g_stream_model_layers : 0; }
     return b;
 }
 static inline uint64_t cuda_slot_eff_age(const cuda_stream_expert_slot &s) {
@@ -33970,8 +33973,8 @@ static int cuda_stream_selected_cache_begin_load(
         g_ph_upload_ms += t_up;
         if (slot_count == g_stream_decode_slots) { g_pd_load_ms += t_ld; g_pd_upload_ms += t_up; g_pd_misses += (uint64_t)filled.size(); }
         if (slot_count > g_stream_decode_slots && g_wave_mode != 1) {
-            g_pf_layers++; g_pf_tokens += slot_count / 6u; g_pf_unique += unique.size(); g_pf_load_ms += t_ld + t_up;
-            if (table->layer + 1u >= 40u) cuda_prefill_sweep_report();
+            g_pf_layers++; g_pf_tokens += slot_count / g_stream_decode_slots; g_pf_unique += unique.size(); g_pf_load_ms += t_ld + t_up;
+            if (table->layer + 1u >= g_stream_model_layers) cuda_prefill_sweep_report();
         }
         if (share_batch) {
             auto &sh = g_pf_share;
@@ -33980,7 +33983,7 @@ static int cuda_stream_selected_cache_begin_load(
             const uint64_t share = g_stream_expert_slots.size() / (layers ? layers : 1u);
             /* the batch's last 32 tokens count first: the decode that follows asks for their experts again */
             std::vector<uint32_t> uses(unique.size(), 0);
-            const uint32_t recent_from = slot_count > 32u * 6u ? slot_count - 32u * 6u : 0u;
+            const uint32_t recent_from = slot_count > 32u * g_stream_decode_slots ? slot_count - 32u * g_stream_decode_slots : 0u;
             for (uint32_t p2 = 0; p2 < slot_count; p2++) uses[(size_t)remap[p2]] += p2 >= recent_from ? slot_count : 1u;
             std::unordered_map<uint32_t, uint32_t> uses_of_slot;
             uses_of_slot.reserve(unique.size() * 2u);
@@ -34001,7 +34004,7 @@ static int cuda_stream_selected_cache_begin_load(
                     sh.trim.push_back({held[i].second, g_stream_expert_slots[held[i].second].used});
             }
             sh.batches++; sh.kept += held.size() - sh.trim.size(); sh.trimmed += sh.trim.size();
-            if (table->layer + 1u >= 40u && getenv("DS4_CUDA_PREFILL_LAYER_SHARE_STATS") != NULL) {
+            if (table->layer + 1u >= g_stream_model_layers && getenv("DS4_CUDA_PREFILL_LAYER_SHARE_STATS") != NULL) {
                 fprintf(stderr, "ds4: prefill layer share (tier %d, %u layers, %llu rows each): %llu batches, kept %.1f and "
                         "handed back %.1f per batch; victims from the same layer %llu, from another layer %llu\n",
                         g_stream_tier, layers, (unsigned long long)share, (unsigned long long)sh.batches,
@@ -40888,6 +40891,12 @@ extern "C" void ds4_gpu_set_stream_split(int on) { g_stream_split_on = on ? 1 : 
 /* The number of layers the calling card serves: a layer's share of that card's expert cache
  * (DS4_CUDA_PREFILL_LAYER_SHARE). 0: the layers seen so far. */
 extern "C" void ds4_gpu_set_streaming_expert_cache_layers(uint32_t layers) { g_pf_share.layers = layers; }
+/* What the cache's rules need to know of a model other than DeepSeek V4.1: its routed layers and how many experts a
+ * token selects (a call with that many is a decode step, a larger one a prompt batch). Zero keeps a value. */
+extern "C" void ds4_gpu_set_streaming_model_shape(uint32_t layers, uint32_t experts_per_token) {
+    if (layers) g_stream_model_layers = layers;
+    if (experts_per_token) g_stream_decode_slots = experts_per_token;
+}
 
 /* The file range that holds the routed experts of the calling card's layers (0, 0: every layer). A VRAM ranking
  * (DS4_CUDA_VRAM_TIER_LOAD) lists experts of the whole model; a card seeds only its own. */

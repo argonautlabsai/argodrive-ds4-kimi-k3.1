@@ -4199,6 +4199,8 @@ void ds4_gpu_k3_cache_stats(uint64_t *hits_dev, uint64_t *hits_host, uint64_t *m
 uint64_t ds4_gpu_k3_cache_copydowns(void);   /* victim copy-downs so far */
 void ds4_gpu_set_stream_split(int on);   /* CUDA: SSD streaming with one expert cache per card (DS4_CUDA_STREAM_SPLIT) */
 void ds4_gpu_set_streaming_expert_cache_layers(uint32_t layers);   /* CUDA: layers the calling card serves */
+/* CUDA: the model's routed layers and experts per token, for the cache's rules (DeepSeek V4.1's 40 and 6 by default) */
+void ds4_gpu_set_streaming_model_shape(uint32_t layers, uint32_t experts_per_token);
 void ds4_gpu_set_streaming_expert_cache_span(uint64_t lo, uint64_t hi);   /* CUDA: file range of that card's routed experts */
 int ds4_gpu_stream_expert_host_tier_prime(const ds4_gpu_stream_expert_table *table);   /* CUDA: build the RAM tier now */
 void ds4_gpu_k3_g1_report(void);   /* step 140: one line about the second card (DS4_K3_GPU1), nothing without one */
