@@ -717,8 +717,10 @@ __global__ void expert_lists(int *lists, int *counts, const int *selected,
 template<unsigned TYPE, bool DOWN, bool EXPERT>
 __global__ void matrix(float *out, const float *x, const char *w0, const char *w1,
         const int *lists, const int *counts, unsigned T, unsigned NS, unsigned NO,
-        unsigned K, unsigned M, unsigned cap, uint64_t rb) {
+        unsigned K, unsigned M, unsigned cap, uint64_t rb, const int *slots) {
     const unsigned r = threadIdx.x % 16, c = threadIdx.x / 16, e = blockIdx.y;
+    /* where expert e's weights are: its cache slot when the experts are streamed (slots), else e itself */
+    const unsigned ew = EXPERT && slots ? (unsigned)slots[e] : e;
     const unsigned row = blockIdx.x * 16 + r;
     const unsigned count = EXPERT ? (unsigned)counts[e] : T;
     __shared__ float a[16][33], b[16][33], v[16][33];
@@ -731,10 +733,10 @@ __global__ void matrix(float *out, const float *x, const char *w0, const char *w
             for (unsigned j = threadIdx.x; j < 16 * 32; j += 256) {
                 const unsigned rr = j / 32, kk = j % 32, global_row = blockIdx.x * 16 + rr;
                 const unsigned logical = k0 + kk;
-                const char *wr = w0 + ((uint64_t)(EXPERT ? e : 0) * M + global_row) * rb;
+                const char *wr = w0 + ((uint64_t)(EXPERT ? ew : 0) * M + global_row) * rb;
                 a[rr][kk] = global_row < M && logical < K ? value<TYPE>(wr, logical) : 0;
                 if (EXPERT && !DOWN) {
-                    const char *ur = w1 + ((uint64_t)e * M + global_row) * rb;
+                    const char *ur = w1 + ((uint64_t)ew * M + global_row) * rb;
                     b[rr][kk] = global_row < M && logical < K ? value<TYPE>(ur, logical) : 0;
                 }
                 const unsigned ti = t0 + rr;
@@ -847,7 +849,7 @@ __device__ __forceinline__ void mma_tf32(float (&c)[4], const unsigned (&a)[4], 
 template<unsigned TYPE, bool DOWN, unsigned NC>
 __global__ void matrix_reg(float *out, const float *x, const char *w0, const char *w1,
         const int *lists, const int *counts, const unsigned *tiles, unsigned NE,
-        unsigned NS, unsigned NO, unsigned K, unsigned M, unsigned cap, uint64_t rb) {
+        unsigned NS, unsigned NO, unsigned K, unsigned M, unsigned cap, uint64_t rb, const int *slots) {
 #if __CUDA_ARCH__ >= 800
     const unsigned lane = threadIdx.x&31, warp = threadIdx.x/32;
     const unsigned row_tiles = (M+31)/32, job = blockIdx.x/row_tiles;
@@ -866,6 +868,7 @@ __global__ void matrix_reg(float *out, const float *x, const char *w0, const cha
         else end = mid;
     }
     const unsigned count = counts[e], t0 = (job-tiles[e])*16*NC;
+    const unsigned ew = slots ? (unsigned)slots[e] : e;   /* the expert's cache slot when streamed */
     const unsigned r0 = (blockIdx.x%row_tiles)*32+(warp%2)*16, c0 = t0+(warp/2)*8*NC;
     if (r0 >= M || c0 >= count) return;
     float acc[NC][4] = {}, corr[NC][4] = {}, total[NC][4] = {};
@@ -882,7 +885,7 @@ __global__ void matrix_reg(float *out, const float *x, const char *w0, const cha
         #pragma unroll
         for (unsigned i = 0; i < 4; i++) {
             const unsigned r = r0+lane/4+(i%2)*8, k = k0+lane%4+(i/2)*4;
-            const uint64_t off = ((uint64_t)e*M+r)*rb;
+            const uint64_t off = ((uint64_t)ew*M+r)*rb;
             const float v = r < M && k < K ? value<TYPE>(w0+off,k,grid_table,sign_table) : 0;
             const float hi = nvcuda::wmma::__float_to_tf32(v);
             a[i] = __float_as_uint(hi);
@@ -945,7 +948,7 @@ __global__ void matrix_reg(float *out, const float *x, const char *w0, const cha
 template<unsigned TYPE, bool DOWN, unsigned NT, unsigned NR = 64>
 __global__ void matrix_half_tile(float *out, const float *x, const char *w0, const char *w1,
         const int *lists, const int *counts, const unsigned *tiles, unsigned NE,
-        unsigned NS, unsigned NO, unsigned K, unsigned M, unsigned cap, uint64_t rb) {
+        unsigned NS, unsigned NO, unsigned K, unsigned M, unsigned cap, uint64_t rb, const int *slots) {
 #if __CUDA_ARCH__ >= 800
     namespace wm = nvcuda::wmma;
     const unsigned tid = threadIdx.x, warp = tid/32, nr = (M+NR-1)/NR, job = blockIdx.x/nr;
@@ -956,6 +959,7 @@ __global__ void matrix_half_tile(float *out, const float *x, const char *w0, con
         if (tiles[mid+1] <= job) e = mid+1; else end = mid;
     }
     const unsigned count = counts[e], t0 = (job-tiles[e])*NT, r0 = (blockIdx.x%nr)*NR;
+    const unsigned ew = slots ? (unsigned)slots[e] : e;   /* the expert's cache slot when streamed */
     const unsigned wr = warp%(NR/16), wc = warp/(NR/16);
     constexpr unsigned NC = NT/(8/(NR/16));
     union Tile {
@@ -982,7 +986,7 @@ __global__ void matrix_half_tile(float *out, const float *x, const char *w0, con
     for (unsigned k0 = 0; k0 < K; k0 += 64) {
         for (unsigned i = tid*4; i < NR*64; i += 256*4) {
             const unsigned row = r0+i/64, k = k0+i%64;
-            const uint64_t off = ((uint64_t)e*M+row)*rb;
+            const uint64_t off = ((uint64_t)ew*M+row)*rb;
             const float4 av = row < M && k < K ? value4<TYPE>(w0+off,k,grid_table,sign_table) : make_float4(0,0,0,0);
             *(__half2 *)&a[i/64][i%64] = __floats2half2_rn(av.x,av.y);
             *(__half2 *)&a[i/64][i%64+2] = __floats2half2_rn(av.z,av.w);
@@ -1033,7 +1037,7 @@ __global__ void matrix_half_tile(float *out, const float *x, const char *w0, con
 
 static int matrix_dispatch(float *out, const float *x, const char *w0, const char *w1,
         const int *lists, const int *counts, unsigned type, unsigned NE, unsigned T,
-        unsigned NS, unsigned NO, unsigned K, unsigned M, unsigned cap, bool down) {
+        unsigned NS, unsigned NO, unsigned K, unsigned M, unsigned cap, bool down, const int *slots = NULL) {
     const dim3 grid((M + 15) / 16, lists ? NE : 1, std::min(8u, (T + 15) / 16));
     const uint64_t rb = expert_row_bytes(type, K);
     if (ds4_cuda_attn_tokentile_arch_ok() && !getenv("DS4_CUDA_NO_TF32")) {
@@ -1048,8 +1052,8 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
             const uint64_t blocks = (((uint64_t)T*NS+nt-1)/nt+NE)*((M+nr-1)/nr);
             if (blocks > INT_MAX) return 0;
 #define QWEN_HALF(TYPE, DOWN) \
-            if (nt == 64) matrix_half_tile<TYPE,DOWN,64,(TYPE == 10 ? 64 : 128)><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
-            else matrix_half_tile<TYPE,DOWN,32><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb)
+            if (nt == 64) matrix_half_tile<TYPE,DOWN,64,(TYPE == 10 ? 64 : 128)><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb,slots); \
+            else matrix_half_tile<TYPE,DOWN,32><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb,slots)
 #define QWEN_HALF_TYPE(TYPE) case TYPE: if (down) { QWEN_HALF(TYPE,true); } else { QWEN_HALF(TYPE,false); } break
             switch (type) { QWEN_HALF_TYPE(16); QWEN_HALF_TYPE(10); QWEN_HALF_TYPE(12); QWEN_HALF_TYPE(39); }
 #undef QWEN_HALF_TYPE
@@ -1070,8 +1074,8 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
         }
 #define QWEN_TC(TYPE) case TYPE: \
         if (!lists) matrix_tc<TYPE><<<tcgrid,128,0,cuda_decode_stream()>>>(out,x,w0,T,K,M,rb); \
-        else if (down) matrix_reg<TYPE,true,2><<<tcgrid,128,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
-        else matrix_reg<TYPE,false,2><<<tcgrid,128,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); break
+        else if (down) matrix_reg<TYPE,true,2><<<tcgrid,128,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb,slots); \
+        else matrix_reg<TYPE,false,2><<<tcgrid,128,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb,slots); break
         switch (type) {
         QWEN_TC(0); QWEN_TC(1); QWEN_TC(2); QWEN_TC(8); QWEN_TC(10);
         QWEN_TC(12); QWEN_TC(16); QWEN_TC(30); QWEN_TC(39);
@@ -1081,9 +1085,9 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
         return launched();
     }
 #define QWEN_MM(TYPE) case TYPE: \
-    if (!lists) matrix<TYPE,false,false><<<grid,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,T,NS,NO,K,M,cap,rb); \
-    else if (down) matrix<TYPE,true,true><<<grid,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,T,NS,NO,K,M,cap,rb); \
-    else matrix<TYPE,false,true><<<grid,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,T,NS,NO,K,M,cap,rb); break
+    if (!lists) matrix<TYPE,false,false><<<grid,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,T,NS,NO,K,M,cap,rb,slots); \
+    else if (down) matrix<TYPE,true,true><<<grid,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,T,NS,NO,K,M,cap,rb,slots); \
+    else matrix<TYPE,false,true><<<grid,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,T,NS,NO,K,M,cap,rb,slots); break
     switch (type) {
     QWEN_MM(0); QWEN_MM(1); QWEN_MM(2); QWEN_MM(8); QWEN_MM(10);
     QWEN_MM(12); QWEN_MM(16); QWEN_MM(30); QWEN_MM(39);
@@ -2188,6 +2192,89 @@ extern "C" int ds4_gpu_qwen4_moe_mm_down_tensor(ds4_gpu_tensor *out, const ds4_g
         uint32_t NO, uint32_t K, uint32_t M, uint32_t cap) {
     return qwen4_moe_mm(out,x,lists,counts,map,size,off,0,type,NE,T,NS,NO,K,M,cap,true);
 }
+
+#ifndef DS4_ROCM_BUILD
+namespace qwen4_cuda {
+/* expert -> cache slot, from the pairs' expert IDs and the cache's slot of each pair */
+__global__ void expert_slots(int *slots, const int *selected, const int *slot_selected, unsigned pairs, unsigned NE) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < pairs; i += gridDim.x * blockDim.x) {
+        const int e = selected[i];
+        if (e >= 0 && (unsigned)e < NE) slots[e] = slot_selected[i];
+    }
+}
+/* one table per card: the MM kernels' scratch slab is taken by their tile schedule */
+static int *g_expert_slots[DS4_MAX_GPUS];
+static unsigned g_expert_slots_cap[DS4_MAX_GPUS];
+static int *expert_slots_buffer(unsigned NE) {
+    const int t = g_stream_tier;
+    if (t < 0 || t >= DS4_MAX_GPUS) return NULL;
+    if (g_expert_slots_cap[t] >= NE) return g_expert_slots[t];
+    if (g_expert_slots[t]) {
+        if (!cuda_ok(cudaStreamSynchronize(cuda_decode_stream()), "Qwen expert slot table reuse")) return NULL;
+        (void)cudaFree(g_expert_slots[t]);
+        g_expert_slots[t] = NULL;
+        g_expert_slots_cap[t] = 0;
+    }
+    void *p = NULL;
+    if (!cuda_ok(cudaMalloc(&p, (size_t)NE * sizeof(int)), "Qwen expert slot table")) return NULL;
+    g_expert_slots[t] = (int *)p;
+    g_expert_slots_cap[t] = NE;
+    return g_expert_slots[t];
+}
+} // namespace qwen4_cuda
+
+/* CUDA SSD streaming of the routed experts: the interface of the Metal function of this name (ds4_gpu.h), on the
+ * expert cache the other streamed models use. The selected experts are brought into this card's cache (drive ->
+ * pinned host -> VRAM for the ones it lacks) and the ordinary kernels then read them where they are: the row kernels
+ * take the cache's slot of each (token, slot) pair in place of the expert ID; the expert-grouped MM kernels keep their
+ * lists by expert ID and take an expert -> slot table for the weight addresses. The arithmetic is the resident path's.
+ * lists/counts NULL: row kernels, the shared expert as the extra slot (shared types given). Otherwise: MM kernels,
+ * routed slots only. A batch needs every one of its experts in the cache at once: with fewer slots than a prompt
+ * batch selects (512 at most) the call fails; lower --prefill-chunk or raise --ssd-streaming-cache-experts. */
+extern "C" int ds4_gpu_qwen4_moe_stream_tensor(ds4_gpu_tensor *mid, ds4_gpu_tensor *part, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *selected, const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,
+        const ds4_gpu_stream_expert_table *table, uint32_t gate_type, uint32_t down_type, uint32_t T, uint32_t NS,
+        uint32_t K, uint32_t M, uint32_t cap, uint64_t sgo, uint64_t suo, uint64_t sdo, uint32_t st, uint32_t sdt) {
+    using namespace qwen4_cuda;
+    const bool mm = lists && counts;
+    if (!table || table->part_count >= 2u || !T || !NS || !K || !M || (uint64_t)T * NS > INT_MAX ||
+        (mm && (st != UINT_MAX || sdt != UINT_MAX)) || (!mm && (st == UINT_MAX) != (sdt == UINT_MAX))) return 0;
+    const unsigned NO = NS + (!mm && st != UINT_MAX), NE = table->n_total_expert;
+    const uint64_t grb = expert_row_bytes(gate_type, K), drb = expert_row_bytes(down_type, M);
+    if (!NE || NS > NE || !grb || !drb || grb * M != table->gate_expert_bytes || drb * K != table->down_expert_bytes ||
+        !tensor(mid, (uint64_t)T*NO*M*4) || !tensor(part, (uint64_t)T*NO*K*4) || !tensor(x, (uint64_t)T*K*4) ||
+        !tensor(selected, (uint64_t)T*NS*4) ||
+        (mm && (cap < T || !tensor(lists, (uint64_t)NE*cap*4) || !tensor(counts, (uint64_t)NE*4)))) return 0;
+    g_stream_decode_slots = NS;   /* this model's decode step: one token's routed experts */
+    if (!cuda_stream_selected_cache_begin_load_tensor(table, selected, T * NS, false)) return 0;
+    const cuda_stream_selected_cache &c = g_stream_selected_cache;
+    if (!c.valid || !c.gate_ptr || !c.up_ptr || !c.down_ptr || !c.slot_selected_ptr || !c.compact_count ||
+        c.gate_expert_bytes != table->gate_expert_bytes || c.down_expert_bytes != table->down_expert_bytes) return 0;
+    if (!mm) {
+        const char *sg = NULL, *su = NULL, *sd = NULL;
+        if (st != UINT_MAX) {
+            sg = weight(table->model_map, table->model_size, sgo, row_bytes(st, K) * M);
+            su = weight(table->model_map, table->model_size, suo, row_bytes(st, K) * M);
+            sd = weight(table->model_map, table->model_size, sdo, row_bytes(sdt, M) * K);
+            if (!sg || !su || !sd) return 0;
+        }
+        return moe_mv_dispatch((float *)mid->ptr, (const float *)x->ptr, c.slot_selected_ptr, c.gate_ptr, c.up_ptr,
+                               sg, su, gate_type, st, c.compact_count, T, NS, K, M, false) &&
+               moe_mv_dispatch((float *)part->ptr, (const float *)mid->ptr, c.slot_selected_ptr, c.down_ptr, NULL,
+                               sd, NULL, down_type, sdt, c.compact_count, T, NS, M, K, true);
+    }
+    int *slots = expert_slots_buffer(NE);
+    if (!slots) return 0;
+    const uint64_t pairs = (uint64_t)T * NS;
+    expert_slots<<<(unsigned)std::min<uint64_t>((pairs + 255u) / 256u, 256u), 256, 0, cuda_decode_stream()>>>(
+        slots, (const int *)selected->ptr, c.slot_selected_ptr, (unsigned)pairs, NE);
+    if (!launched()) return 0;
+    return matrix_dispatch((float *)mid->ptr, (const float *)x->ptr, c.gate_ptr, c.up_ptr, (const int *)lists->ptr,
+                           (const int *)counts->ptr, gate_type, NE, T, NS, NS, K, M, cap, false, slots) &&
+           matrix_dispatch((float *)part->ptr, (const float *)mid->ptr, c.down_ptr, NULL, (const int *)lists->ptr,
+                           (const int *)counts->ptr, down_type, NE, T, NS, NS, M, K, cap, true, slots);
+}
+#endif
 
 extern "C" int ds4_gpu_qwen4_gdn_front_tensor(ds4_gpu_tensor *qkv, ds4_gpu_tensor *state,
         const ds4_gpu_tensor *mixed, ds4_gpu_tensor *ga, ds4_gpu_tensor *gb,

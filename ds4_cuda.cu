@@ -94,6 +94,9 @@ typedef struct {
  * ds4_gpu_set_current_device(); with one card it stays 0 and everything below is the single object it was. */
 static thread_local int g_stream_tier = 0;
 static int g_stream_split_on = 0;   /* S3: SSD streaming on several cards was asked for (ds4_gpu_set_stream_split) */
+/* A model's decode step: the routed experts of one token (DeepSeek V4.1: 6; Qwen3.8 sets 10). The streaming cache tells
+ * a decode step from a prompt batch by this count. */
+static uint32_t g_stream_decode_slots = 6u;
 template <typename T> struct ds4_per_tier {
     T v[DS4_MAX_GPUS];
     ds4_per_tier() : v() {}
@@ -33287,8 +33290,8 @@ static int cuda_stream_selected_cache_begin_load(
     }
     const double t_begin = cuda_now_ms();
     cuda_spec_reap(0);
-    if (slot_count != 6u) g_slot_table_rebuild = 1;
-    if (slot_count == 6u && table->part_count < 2u && cuda_decode_ahead_early()) cuda_spec_issue(table, selected_ids, slot_count);
+    if (slot_count != g_stream_decode_slots) g_slot_table_rebuild = 1;
+    if (slot_count == g_stream_decode_slots && table->part_count < 2u && cuda_decode_ahead_early()) cuda_spec_issue(table, selected_ids, slot_count);
     try {
         std::vector<int32_t> expert_to_slot(table->n_total_expert, -1);
         std::vector<int32_t> unique, remap(slot_count);
@@ -33493,7 +33496,7 @@ static int cuda_stream_selected_cache_begin_load(
             sh.batch_stamp = 0;
         }
         const bool share_on = cuda_prefill_layer_share() != 0;
-        const bool share_batch = slot_count > 6u && g_wave_mode == 0 && share_on;
+        const bool share_batch = slot_count > g_stream_decode_slots && g_wave_mode == 0 && share_on;
         const uint8_t share_layer = (uint8_t)(table->layer < 0xffu ? table->layer : 0xfeu);
         /* 0 is empty, 1 unread read-ahead, 2 demoted: with the layer share a live row is never stamped 2 */
         if (share_on && g_stream_expert_clock < 2u) g_stream_expert_clock = 2u;
@@ -33503,7 +33506,7 @@ static int cuda_stream_selected_cache_begin_load(
             if (!sh.pass_open || table->layer < sh.last_layer) { sh.pass_base = stamp; sh.pass_open = true; }
             sh.last_layer = table->layer;
             sh.batch_stamp = stamp;
-        } else if (share_on && slot_count <= 6u) {
+        } else if (share_on && slot_count <= g_stream_decode_slots) {
             g_pf_share.pass_open = false;
         }
         const double t_ph0 = cuda_now_ms();
@@ -33535,7 +33538,7 @@ static int cuda_stream_selected_cache_begin_load(
             slots[i] = (int32_t)found->second;
             slot.used = stamp;
             slot.layer = share_layer;
-            if (slot_count > 6u) g_pf_hits++;
+            if (slot_count > g_stream_decode_slots) g_pf_hits++;
         }
         g_ph_hits_ms += cuda_now_ms() - t_ph0;
         g_ph_layers++;
@@ -33686,7 +33689,7 @@ static int cuda_stream_selected_cache_begin_load(
                     if (!oldest) break;
                 }
             }
-            if (slot_count > 6u) g_pf_misses++;
+            if (slot_count > g_stream_decode_slots) g_pf_misses++;
             if (share_batch && victim != UINT32_MAX && oldest > 2u) {
                 /* no free or demoted row: this layer's own oldest row before another layer's */
                 if (victim_same != UINT32_MAX) { victim = victim_same; g_pf_share.same_layer++; }
@@ -33725,7 +33728,7 @@ static int cuda_stream_selected_cache_begin_load(
                 htier = cuda_host_expert_tier_load(d_gate, d_up, d_down,
                                                              table, gate, up, down);
                 if (htier == 0) { fprintf(stderr, "ds4: begin_load: host tier load failed (layer %u, mode %d)\n", table->layer, g_wave_mode); return 0; }
-                if (slot_count > 6u) { if (htier > 0) g_pf_pool++; else g_pf_nvme++; }
+                if (slot_count > g_stream_decode_slots) { if (htier > 0) g_pf_pool++; else g_pf_nvme++; }
                 if (htier < 0 && batch_max > 1u) {
                     /* Claim the slot now so the next victim search cannot pick it again, then
                      * read it as part of the batch. */
@@ -33832,8 +33835,8 @@ static int cuda_stream_selected_cache_begin_load(
         if (!async_wait && !uploads.finish()) { fprintf(stderr, "ds4: begin_load: upload finish failed (layer %u, mode %d)\n", table->layer, g_wave_mode); return 0; }
         const double t_up = cuda_now_ms() - t_up0;
         g_ph_upload_ms += t_up;
-        if (slot_count == 6u) { g_pd_load_ms += t_ld; g_pd_upload_ms += t_up; g_pd_misses += (uint64_t)filled.size(); }
-        if (slot_count > 6u && g_wave_mode != 1) {
+        if (slot_count == g_stream_decode_slots) { g_pd_load_ms += t_ld; g_pd_upload_ms += t_up; g_pd_misses += (uint64_t)filled.size(); }
+        if (slot_count > g_stream_decode_slots && g_wave_mode != 1) {
             g_pf_layers++; g_pf_tokens += slot_count / 6u; g_pf_unique += unique.size(); g_pf_load_ms += t_ld + t_up;
             if (table->layer + 1u >= 40u) cuda_prefill_sweep_report();
         }
@@ -33874,7 +33877,7 @@ static int cuda_stream_selected_cache_begin_load(
                 sh.kept = sh.trimmed = sh.same_layer = sh.other_layer = sh.batches = 0;
             }
         }
-        if (slot_count > 6u && cuda_prefill_cold()) {
+        if (slot_count > g_stream_decode_slots && cuda_prefill_cold()) {
             /* Never raise a slot's stamp: the demotion must not look like a fresh touch. */
             const uint64_t cold = cuda_prefill_cold_age();
             for (uint32_t v : filled)
@@ -33986,8 +33989,8 @@ static int cuda_stream_selected_cache_begin_load(
                 (void)cudaStreamWaitEvent(cuda_decode_stream(), g_spec_upload_event, 0);
             g_spec_upload_pending = 0;
         }
-        if (slot_count == 6u && !cuda_decode_ahead_early()) cuda_spec_issue(NULL, NULL, 0);
-        if (slot_count == 6u) { g_pd_layers++; g_pd_begin_ms += cuda_now_ms() - t_begin; if (g_pd_layers % 20000u == 0u) cuda_decode_partition_report(); }
+        if (slot_count == g_stream_decode_slots && !cuda_decode_ahead_early()) cuda_spec_issue(NULL, NULL, 0);
+        if (slot_count == g_stream_decode_slots) { g_pd_layers++; g_pd_begin_ms += cuda_now_ms() - t_begin; if (g_pd_layers % 20000u == 0u) cuda_decode_partition_report(); }
         return 1;
     } catch (...) {
         cuda_stream_selected_cache_release();
@@ -39691,7 +39694,7 @@ static void cuda_early_ids_report(void) {
 }
 
 extern "C" int ds4_gpu_selected_ids_early(const ds4_gpu_tensor *selected, uint32_t n_selected) {
-    if (!selected || !selected->ptr || n_selected != 6u || !g_ssd_streaming_mode || !cuda_early_ids_on() ||
+    if (!selected || !selected->ptr || n_selected != g_stream_decode_slots || !g_ssd_streaming_mode || !cuda_early_ids_on() ||
         g_decode_graph_capturing || g_tp2g_capturing >= 0 || g_dsv41_shared.active ||
         selected->bytes < (uint64_t)n_selected * sizeof(int32_t)) return 0;
     int dev = -1;
@@ -39746,7 +39749,7 @@ static int cuda_stream_selected_cache_begin_load_tensor(
         selected->bytes < (uint64_t)n_selected * sizeof(int32_t)) {
         return 0;
     }
-    if (n_selected == 6u) {   /* E1: the IDs this layer's router copied out early */
+    if (n_selected == g_stream_decode_slots) {   /* E1: the IDs this layer's router copied out early */
         int dev = -1;
         if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); dev = -1; }
         if (dev >= 0 && dev < DS4_MAX_GPUS && g_early_ids[dev].pending) {
@@ -39854,7 +39857,7 @@ static int cuda_stream_selected_cache_begin_load_tensor(
             const double rb_dt = cuda_now_ms() - t_rb0;
             g_stall_readback_ms += rb_dt;
             g_stall_readback_n++;
-            if (n_selected == 6u) g_pd_readback_ms += rb_dt;
+            if (n_selected == g_stream_decode_slots) g_pd_readback_ms += rb_dt;
             if (!ok) return 0;
             cuda_spec_on_readback(table, side_pinned, n_selected);
             return cuda_stream_selected_cache_begin_load(table, side_pinned, n_selected, order_reads);
@@ -39875,7 +39878,7 @@ static int cuda_stream_selected_cache_begin_load_tensor(
         const double rb_dt = cuda_now_ms() - t_rb0;
         g_stall_readback_ms += rb_dt;
         g_stall_readback_n++;
-        if (n_selected == 6u) g_pd_readback_ms += rb_dt;
+        if (n_selected == g_stream_decode_slots) g_pd_readback_ms += rb_dt;
         if (!rb_ok) return 0;
     }
     cuda_spec_on_readback(table, ids.data(), n_selected);

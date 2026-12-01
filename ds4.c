@@ -64309,8 +64309,13 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
 #else
     const bool shared_dense = false;
 #endif
+    if (g->ssd_streaming) {   /* Metal, and CUDA since 1 Dec 2026 (ds4_qwen4_cuda.cuh) */
 #ifdef DS4_HAS_QWEN4_METAL
-    if (g->ssd_streaming) {
+        const bool shared_rows = shared_dense;
+#else
+        /* CUDA: as its resident path, the shared expert is dense with the MM kernels and a slot of the row kernels */
+        const bool shared_rows = mm;
+#endif
         uint64_t gate_bytes = 0, down_bytes = 0;
         if (!streaming_layer_gate_down_expert_bytes(l, &gate_bytes, &down_bytes) ||
             l->ffn_gate_exps->type != l->ffn_up_exps->type ||
@@ -64339,19 +64344,18 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
             DS4_N_EMBD, DS4_N_FF_EXP, g->cap_tokens,
             l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset,
             l->ffn_down_shexp->abs_offset,
-            shared_dense ? UINT32_MAX : l->ffn_gate_shexp->type,
-            shared_dense ? UINT32_MAX : l->ffn_down_shexp->type) != 0;
-        if (ok && shared_dense) ok = qwen4_gemv(g->sh_gate, m, l->ffn_gate_shexp, g->mixed, T) &&
+            shared_rows ? UINT32_MAX : l->ffn_gate_shexp->type,
+            shared_rows ? UINT32_MAX : l->ffn_down_shexp->type) != 0;
+        if (ok && shared_rows) ok = qwen4_gemv(g->sh_gate, m, l->ffn_gate_shexp, g->mixed, T) &&
             qwen4_gemv(g->sh_up, m, l->ffn_up_shexp, g->mixed, T) &&
             ds4_gpu_swiglu_tensor(g->sh_mid, g->sh_gate, g->sh_up, T * DS4_N_FF_EXP, 0.0f, 1.0f) &&
             qwen4_gemv(g->sh_out, m, l->ffn_down_shexp, g->sh_mid, T);
         ok = ok && ds4_gpu_qwen4_moe_reduce_tensor(
-            g->blk, g->part, g->weights, g->sh_gate_logit, shared_dense ? g->sh_out : NULL,
-            g->R, g->inj, T, DS4_N_EXPERT_USED, DS4_N_EXPERT_USED + (shared_dense ? 0u : 1u),
+            g->blk, g->part, g->weights, g->sh_gate_logit, shared_rows ? g->sh_out : NULL,
+            g->R, g->inj, T, DS4_N_EXPERT_USED, DS4_N_EXPERT_USED + (shared_rows ? 0u : 1u),
             DS4_N_EMBD, DS4_N_HC) != 0;
         goto done;
     }
-#endif
     if (mm) {
         if (ok) {
             ok = ds4_gpu_qwen4_moe_build_lists_tensor(g->moe_lists, g->moe_counts, g->selected, T, DS4_N_EXPERT_USED,
