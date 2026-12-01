@@ -87460,7 +87460,10 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
         bool prefetch_ready = false;
         int prefill_rc = 0;
 #ifdef QWEN4_SPLIT_BUILD
-        if (s->qwen4_graph.tp_twins && !s->qwen4_graph.mtp_R && !s->sync_image_count && prompt->len - start > 1)
+        /* both cards on the prompt pass; image rows are staged per chunk like text rows (DS4_QWEN4_TP_NO_IMAGES=1
+         * keeps prompts with images on the first card) */
+        if (s->qwen4_graph.tp_twins && !s->qwen4_graph.mtp_R && prompt->len - start > 1 &&
+            (!s->sync_image_count || !getenv("DS4_QWEN4_TP_NO_IMAGES")))
             start = qwen4_tp_prefill(s, prompt, start, err, errlen, &prefill_rc);
 #endif
         for (int i = start; prefill_rc == 0 && i < prompt->len;) {
