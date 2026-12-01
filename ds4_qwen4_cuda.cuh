@@ -1320,10 +1320,10 @@ static int dense_f16_blas(float *out, const float *x, const __half *w,
         return launched();
     }
     const float zero = 0, one = 1, low = 0x1p-12f;
-    if (!cublas_ok(cublasGemmEx(cuda_cublas_for_tier(0),CUBLAS_OP_T,CUBLAS_OP_N,
+    if (!cublas_ok(cublasGemmEx(cuda_cublas_for_tier(g_stream_tier),CUBLAS_OP_T,CUBLAS_OP_N,
                 M,T,K,&low,w,CUDA_R_16F,K,lo,CUDA_R_16F,K,&zero,out,CUDA_R_32F,M,
                 CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT), "Qwen F16 residual projection") ||
-        !cublas_ok(cublasGemmEx(cuda_cublas_for_tier(0),CUBLAS_OP_T,CUBLAS_OP_N,
+        !cublas_ok(cublasGemmEx(cuda_cublas_for_tier(g_stream_tier),CUBLAS_OP_T,CUBLAS_OP_N,
                 M,T,K,&one,w,CUDA_R_16F,K,hi,CUDA_R_16F,K,&one,out,CUDA_R_32F,M,
                 CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT), "Qwen F16 leading projection")) return 0;
     dense_rescale<<<((uint64_t)M*T+255)/256,256,0,cuda_decode_stream()>>>(out,scales,M,T);
@@ -1356,13 +1356,13 @@ static int dense_q8_blas(float *out, const float *x, const char *w,
         const unsigned n = std::min(tile,M-r);
         pack_half_components<8><<<n,256,0,cuda_decode_stream()>>>(ws,wh,wl,w+(uint64_t)r*rb,K,rb);
         if (!launched()) return 0;
-        if (!cublas_ok(cublasGemmEx(cuda_cublas_for_tier(0),CUBLAS_OP_T,CUBLAS_OP_N,
+        if (!cublas_ok(cublasGemmEx(cuda_cublas_for_tier(g_stream_tier),CUBLAS_OP_T,CUBLAS_OP_N,
                 n,T,K,&low,wl,CUDA_R_16F,K,xh,CUDA_R_16F,K,&zero,out+r,CUDA_R_32F,M,
                 CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT),"Qwen Q8 weight residual") ||
-            !cublas_ok(cublasGemmEx(cuda_cublas_for_tier(0),CUBLAS_OP_T,CUBLAS_OP_N,
+            !cublas_ok(cublasGemmEx(cuda_cublas_for_tier(g_stream_tier),CUBLAS_OP_T,CUBLAS_OP_N,
                 n,T,K,&low,wh,CUDA_R_16F,K,xl,CUDA_R_16F,K,&one,out+r,CUDA_R_32F,M,
                 CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT),"Qwen Q8 input residual") ||
-            !cublas_ok(cublasGemmEx(cuda_cublas_for_tier(0),CUBLAS_OP_T,CUBLAS_OP_N,
+            !cublas_ok(cublasGemmEx(cuda_cublas_for_tier(g_stream_tier),CUBLAS_OP_T,CUBLAS_OP_N,
                 n,T,K,&one,wh,CUDA_R_16F,K,xh,CUDA_R_16F,K,&one,out+r,CUDA_R_32F,M,
                 CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT),"Qwen Q8 leading product")) return 0;
         dense_rescale2<<<((uint64_t)n*T+255)/256,256,0,cuda_decode_stream()>>>(out+r,xs,ws,n,T,M);
@@ -1393,7 +1393,7 @@ static int dense_blas(float *out, const float *x, const char *w,
 #undef QWEN_UNPACK
             if (!launched()) return 0;
         }
-        if (!cublas_ok(cublasGemmEx(cuda_cublas_for_tier(0),CUBLAS_OP_T,CUBLAS_OP_N,
+        if (!cublas_ok(cublasGemmEx(cuda_cublas_for_tier(g_stream_tier),CUBLAS_OP_T,CUBLAS_OP_N,
                 n,T,K,&alpha,wf,CUDA_R_32F,K,x,CUDA_R_32F,K,&beta,out+r,CUDA_R_32F,M,
                 CUBLAS_COMPUTE_32F_PEDANTIC,CUBLAS_GEMM_DEFAULT), "Qwen FP32 projection")) return 0;
     }

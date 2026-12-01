@@ -524,6 +524,12 @@ int ds4_gpu_decode_flush_commands(void);
  * sums. Each card's streaming cache holds one row part of every expert. The calls act on the current card. */
 int ds4_gpu_tp2_init(void);
 int ds4_gpu_tp2_active(void);
+/* A pair of cards on consecutive chunks of one prompt pass (Qwen3.8 with DS4_CUDA_TP2; no streaming state): peer access
+ * both ways, then numbered marks. _mark: the current card marks `slot` after the work it has queued; _wait: the current
+ * card's later work runs after the other card's mark `slot`. ds4_gpu_tp2_push carries the bytes between the cards. */
+int ds4_gpu_pair_init(void);
+int ds4_gpu_pair_mark(uint32_t slot);
+int ds4_gpu_pair_wait(uint32_t slot);
 /* both cards' streams wait for each other's work queued so far */
 int ds4_gpu_tp2_barrier(void);
 /* the card to_tier waits for the work queued so far on from_tier */

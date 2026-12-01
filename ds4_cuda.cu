@@ -47036,6 +47036,53 @@ extern "C" int ds4_gpu_tp2_init(void) {
 
 extern "C" int ds4_gpu_tp2_active(void) { return g_tp2_on; }
 
+/* A pair of cards on consecutive chunks of one prompt pass (Qwen3.8, DS4_CUDA_TP2; 1 Dec 2026). No streaming state:
+ * peer access both ways and numbered marks. A card records mark `slot` at the end of its queue; the other card's
+ * queue then waits for everything the first had queued up to that mark. ds4_gpu_tp2_push carries the bytes. */
+enum { CUDA_PAIR_MARKS = 160 };
+static cudaEvent_t g_pair_ev[2][CUDA_PAIR_MARKS];
+static int g_pair_on;
+
+extern "C" int ds4_gpu_pair_init(void) {
+    if (g_pair_on) return 1;
+    if (g_n_gpus != 2) {
+        fprintf(stderr, "ds4: a pair of cards on one prompt pass needs exactly two cards\n");
+        return 0;
+    }
+    const int saved = g_stream_tier;
+    for (int t = 0; t < 2; t++) {
+        if (ds4_gpu_set_current_device(t) != 0) return 0;
+        const cudaError_t e = cudaDeviceEnablePeerAccess(g_gpu[1 - t].device_id, 0);
+        if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {
+            fprintf(stderr, "ds4: card pair: peer access %d -> %d failed: %s\n", t, 1 - t, cudaGetErrorString(e));
+            (void)cudaGetLastError();
+            return 0;
+        }
+        (void)cudaGetLastError();
+        for (int i = 0; i < CUDA_PAIR_MARKS; i++) {
+            if (!g_pair_ev[t][i] &&
+                !cuda_ok(cudaEventCreateWithFlags(&g_pair_ev[t][i], cudaEventDisableTiming), "card pair mark")) return 0;
+        }
+    }
+    (void)ds4_gpu_set_current_device(saved < 0 ? 0 : saved);
+    g_pair_on = 1;
+    return 1;
+}
+
+/* the current card: mark `slot` after the work queued so far */
+extern "C" int ds4_gpu_pair_mark(uint32_t slot) {
+    const int t = g_stream_tier;
+    if (!g_pair_on || t < 0 || t > 1 || slot >= CUDA_PAIR_MARKS) return 0;
+    return cuda_ok(cudaEventRecord(g_pair_ev[t][slot], cuda_decode_stream()), "card pair mark");
+}
+
+/* the current card: what it queues from here on runs after the other card's mark `slot` */
+extern "C" int ds4_gpu_pair_wait(uint32_t slot) {
+    const int t = g_stream_tier;
+    if (!g_pair_on || t < 0 || t > 1 || slot >= CUDA_PAIR_MARKS) return 0;
+    return cuda_ok(cudaStreamWaitEvent(cuda_decode_stream(), g_pair_ev[1 - t][slot], 0), "card pair wait");
+}
+
 extern "C" int ds4_gpu_tp2_signal(int from_tier, int to_tier) {
     if (!g_tp2_on || from_tier < 0 || from_tier > 1 || to_tier < 0 || to_tier > 1) return 0;
     if (from_tier == to_tier) return 1;
