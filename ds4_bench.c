@@ -787,7 +787,10 @@ int main(int argc, char **argv) {
     const bool distributed =
         cfg.dist.role == DS4_DISTRIBUTED_COORDINATOR ||
         cfg.tp.role == DS4_TP_LEADER;
-    const bool speculative = cfg.dspark && ds4_engine_mtp_draft_tokens(engine) > 1;
+    /* DS4_QWEN4_COPY=1 (Qwen3.8 drafts copied from the context): the decode loop takes several tokens per call too */
+    const char *copy_env = getenv("DS4_QWEN4_COPY");
+    const bool copy_spec = copy_env && copy_env[0] && strcmp(copy_env, "0") && strcmp(copy_env, "off");
+    const bool speculative = (cfg.dspark && ds4_engine_mtp_draft_tokens(engine) > 1) || copy_spec;
     if (cfg.dspark && !speculative) {
         fprintf(stderr, "ds4-bench: DSpark support model did not enable speculative decoding\n");
         if (out != stdout) fclose(out);
