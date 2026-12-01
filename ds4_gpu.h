@@ -536,6 +536,13 @@ int ds4_gpu_pair_wait(uint32_t slot);
 int ds4_gpu_tp2_barrier(void);
 /* the card to_tier waits for the work queued so far on from_tier */
 int ds4_gpu_tp2_signal(int from_tier, int to_tier);
+/* CUDA: Qwen n-gram rows held in free VRAM (ds4_cuda.cu, "Qwen3.8 n-gram rows from VRAM") */
+int ds4_gpu_ngram_vram_open(int fd, uint64_t table_offset, uint64_t table_rows, uint32_t width,
+                            const char *spec, double reserve_gib);
+size_t ds4_gpu_ngram_vram_fetch(const uint32_t *rows, size_t count, float *out, uint8_t *served);
+void ds4_gpu_ngram_vram_status(uint64_t *held, uint64_t *loaded, uint64_t *served);
+void ds4_gpu_ngram_vram_times(double *card, int max_cards, double *copy, double *change, uint64_t *calls);
+void ds4_gpu_ngram_vram_close(void);
 /* bytes from src (this card) into dst (the other card, or this one); a kernel, or the copy engine when large */
 int ds4_gpu_tp2_push(ds4_gpu_tensor *dst, uint64_t dst_off, const ds4_gpu_tensor *src, uint64_t src_off,
                      uint64_t bytes);

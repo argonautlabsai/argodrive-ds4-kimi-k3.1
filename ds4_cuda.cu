@@ -48930,3 +48930,257 @@ extern "C" int ds4_gpu_dsv41_rows_window(ds4_gpu_tensor *lin, ds4_gpu_tensor *ri
     dt10_window_store_kernel<<<rows, 128, 0, cuda_decode_stream()>>>((float *)ring->ptr, (const float *)kv->ptr, p);
     return cuda_ok(cudaGetLastError(), "V4.1 rows window store");
 }
+
+/* ---- Qwen3.8 n-gram rows from VRAM (DS4_QWEN4_NGRAM_VRAM, off unless asked for) ----
+ * The n-gram table is the largest tensor of the model (Qwen3.8-Flash-Next: 320 million rows of 160 BF16 values,
+ * 95 GiB) and the only one read from the drive while the model runs: 16 rows per token, at places a hash of the last
+ * tokens decides. A row that is not in the page cache waits for the drive (measured 1 Dec 2026: 0.1-0.5 ms a read, so a
+ * new token waits about that long and a 24,000-token prompt of new text reads for seconds).
+ * Whatever VRAM the model leaves free can hold the table itself, or the part of it that fits: each card takes one
+ * contiguous range of rows (the hash spreads the rows evenly, so a range of x % of the table serves x % of the rows).
+ * One card with the whole model has about 16 GiB free; a second card without weights takes almost all of the table;
+ * the layer split leaves room for all of it on the two cards.
+ * The ranges load in the background (direct reads, 64 MiB at a time) and rows are served from a range as far as it
+ * has loaded; everything else comes from the drive as before. A fetch gathers the rows on their card, widens BF16
+ * to float there and brings them back to the host buffer the caller reads into, so every path that stages n-gram
+ * rows works unchanged. The gather kernel reads the row numbers from, and writes the rows to, mapped page-locked
+ * host memory: one kernel and one wait per card, no copies queued. */
+namespace ngram_vram {
+enum { CAP = 16384 };
+struct part {
+    int device = -1;                    /* physical CUDA device */
+    uint64_t row0 = 0, rows = 0;        /* the table rows held */
+    std::atomic<uint64_t> loaded{0};    /* rows loaded so far, from row0 */
+    uint8_t *table = nullptr;
+    cudaStream_t stream = nullptr, load_stream = nullptr;
+    uint32_t *ids_pin = nullptr;        /* mapped page-locked: the kernel reads the row numbers here */
+    float *out_pin = nullptr;           /* mapped page-locked: the kernel writes the rows here */
+    uint32_t *slot = nullptr;
+    std::mutex lock;                    /* one fetch per card at a time */
+    std::thread loader;
+};
+static part g_part[DS4_MAX_GPUS];
+static int g_parts = 0;
+static uint64_t g_row_bytes = 0, g_offset = 0;
+static uint32_t g_width = 0;
+static int g_fd = -1;
+static std::atomic<bool> g_stop{false};
+static std::atomic<uint64_t> g_served{0};
+static std::atomic<uint64_t> g_ns_card[DS4_MAX_GPUS], g_ns_copy{0}, g_ns_switch{0}, g_calls{0};   /* where a fetch's time goes */
+
+__global__ void gather_bf16(float *out, const uint16_t *table, const uint32_t *ids, uint32_t width) {
+    const uint16_t *src = table + (uint64_t)ids[blockIdx.x] * width;
+    float *dst = out + (uint64_t)blockIdx.x * width;
+    for (uint32_t i = threadIdx.x; i < width; i += blockDim.x) dst[i] = __uint_as_float((uint32_t)src[i] << 16);
+}
+
+static double seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
+static void load(part *p) {
+    const uint64_t chunk = UINT64_C(64) << 20, bytes = p->rows * g_row_bytes, off0 = g_offset + p->row0 * g_row_bytes;
+    void *pin = nullptr;
+    if (cudaSetDevice(p->device) != cudaSuccess || cudaHostAlloc(&pin, chunk, cudaHostAllocDefault) != cudaSuccess) {
+        fprintf(stderr, "ds4: n-gram rows in VRAM: card %d cannot start loading; its rows come from the drive\n", p->device);
+        return;
+    }
+    char self[64];
+    snprintf(self, sizeof(self), "/proc/self/fd/%d", g_fd);
+    int fd = open(self, O_RDONLY | O_DIRECT | O_CLOEXEC);   /* past the page cache: 95 GiB must not push everything else out */
+    const bool direct = fd >= 0;
+    if (!direct) fd = open(self, O_RDONLY | O_CLOEXEC);
+    const double t0 = seconds();
+    uint64_t done = 0;
+    while (fd >= 0 && done < bytes && !g_stop.load(std::memory_order_relaxed)) {
+        const uint64_t want = std::min(chunk, bytes - done);
+        const ssize_t n = pread(fd, pin, direct ? (size_t)((want + 4095u) & ~UINT64_C(4095)) : (size_t)want, (off_t)(off0 + done));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        const uint64_t got = std::min((uint64_t)n, want);
+        if (cudaMemcpyAsync(p->table + done, pin, got, cudaMemcpyHostToDevice, p->load_stream) != cudaSuccess ||
+            cudaStreamSynchronize(p->load_stream) != cudaSuccess) break;
+#if defined(POSIX_FADV_DONTNEED)
+        if (!direct) (void)posix_fadvise(fd, (off_t)(off0 + done), (off_t)got, POSIX_FADV_DONTNEED);
+#endif
+        done += got;
+        p->loaded.store(done / g_row_bytes, std::memory_order_release);
+    }
+    if (fd >= 0) close(fd);
+    cudaFreeHost(pin);
+    const double sec = seconds() - t0;
+    if (done == bytes) {
+        fprintf(stderr, "ds4: n-gram rows in VRAM: card %d holds rows %llu to %llu (%.1f GiB), loaded in %.1f s (%.2f GiB/s)\n",
+                p->device, (unsigned long long)p->row0, (unsigned long long)(p->row0 + p->rows),
+                (double)bytes / 1073741824.0, sec, sec > 0 ? (double)bytes / 1073741824.0 / sec : 0.0);
+    } else if (!g_stop.load(std::memory_order_relaxed)) {
+        fprintf(stderr, "ds4: n-gram rows in VRAM: card %d stopped loading at %.1f of %.1f GiB (%s); the rest come from the drive\n",
+                p->device, (double)done / 1073741824.0, (double)bytes / 1073741824.0, strerror(errno));
+    }
+}
+
+static void release(part *p) {
+    if (p->device < 0 || cudaSetDevice(p->device) != cudaSuccess) return;
+    if (p->table) cudaFree(p->table);
+    if (p->ids_pin) cudaFreeHost(p->ids_pin);
+    if (p->out_pin) cudaFreeHost(p->out_pin);
+    if (p->stream) cudaStreamDestroy(p->stream);
+    if (p->load_stream) cudaStreamDestroy(p->load_stream);
+    free(p->slot);
+    p->table = nullptr; p->ids_pin = nullptr; p->out_pin = nullptr;
+    p->stream = p->load_stream = nullptr; p->slot = nullptr; p->rows = 0; p->device = -1;
+}
+}
+
+/* spec: "auto" (or "1"): every visible card gives what it has free less the reserve; or GiB per card, "12,90"
+ * (0: not this card). reserve_gib is left free on each card in the automatic case. Returns the number of cards
+ * that hold rows. fd: the open model file (the table starts at table_offset, page aligned). */
+extern "C" int ds4_gpu_ngram_vram_open(int fd, uint64_t table_offset, uint64_t table_rows, uint32_t width,
+                                       const char *spec, double reserve_gib) {
+    using namespace ngram_vram;
+    if (g_parts || fd < 0 || !table_rows || !width || width > 4096u || !spec) return g_parts;
+    int prev = -1, n_dev = 0;
+    (void)cudaGetDevice(&prev);
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) return 0;
+    if (n_dev > DS4_MAX_GPUS) n_dev = DS4_MAX_GPUS;
+    g_fd = fd; g_offset = table_offset; g_width = width; g_row_bytes = (uint64_t)width * 2u;
+    g_stop.store(false);
+    const bool automatic = !strcmp(spec, "auto") || !strcmp(spec, "1");
+    const char *cursor = spec;
+    uint64_t next = 0;
+    for (int d = 0; d < n_dev && next < table_rows; d++) {
+        double gib = 0.0;
+        size_t free_b = 0, total_b = 0;
+        if (cudaSetDevice(d) != cudaSuccess || cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) continue;
+        if (automatic) gib = (double)free_b / 1073741824.0 - reserve_gib;
+        else {
+            char *end = nullptr;
+            gib = cursor && *cursor ? strtod(cursor, &end) : 0.0;
+            cursor = end && *end == ',' ? end + 1 : nullptr;
+            if (gib > (double)free_b / 1073741824.0 - 0.5) gib = (double)free_b / 1073741824.0 - 0.5;
+        }
+        if (gib < 1.0) continue;
+        uint64_t rows = (uint64_t)(gib * 1073741824.0) / g_row_bytes / 4096u * 4096u;   /* whole 4 KiB blocks of the file */
+        if (rows > table_rows - next) rows = table_rows - next;
+        part *p = &g_part[g_parts];
+        p->device = d; p->row0 = next; p->rows = rows; p->loaded.store(0);
+        const bool ok =
+            cudaMalloc(&p->table, rows * g_row_bytes) == cudaSuccess &&
+            cudaHostAlloc(&p->ids_pin, (size_t)CAP * sizeof(uint32_t), cudaHostAllocMapped) == cudaSuccess &&
+            cudaHostAlloc(&p->out_pin, (size_t)CAP * width * sizeof(float), cudaHostAllocMapped) == cudaSuccess &&
+            cudaStreamCreateWithFlags(&p->stream, cudaStreamNonBlocking) == cudaSuccess &&
+            cudaStreamCreateWithFlags(&p->load_stream, cudaStreamNonBlocking) == cudaSuccess &&
+            (p->slot = (uint32_t *)malloc((size_t)CAP * sizeof(uint32_t))) != nullptr;
+        if (!ok) {
+            (void)cudaGetLastError();
+            fprintf(stderr, "ds4: n-gram rows in VRAM: card %d could not take %.1f GiB; its rows come from the drive\n", d, gib);
+            release(p);
+            continue;
+        }
+        fprintf(stderr, "ds4: n-gram rows in VRAM: card %d takes rows %llu to %llu (%.1f GiB of %.1f GiB free); loading\n", d,
+                (unsigned long long)next, (unsigned long long)(next + rows), (double)(rows * g_row_bytes) / 1073741824.0,
+                (double)free_b / 1073741824.0);
+        next += rows;
+        g_parts++;
+    }
+    for (int k = 0; k < g_parts; k++) g_part[k].loader = std::thread(load, &g_part[k]);
+    if (getenv("DS4_QWEN4_NGRAM_VRAM_WAIT") != NULL) {   /* measurements: nothing runs until the ranges are loaded */
+        for (int k = 0; k < g_parts; k++) if (g_part[k].loader.joinable()) g_part[k].loader.join();
+    }
+    if (prev >= 0) (void)cudaSetDevice(prev);
+    if (g_parts) fprintf(stderr, "ds4: n-gram rows in VRAM: %.1f %% of the table (%llu of %llu rows) on %d card%s\n",
+                         100.0 * (double)next / (double)table_rows, (unsigned long long)next,
+                         (unsigned long long)table_rows, g_parts, g_parts == 1 ? "" : "s");
+    return g_parts;
+}
+
+/* Rows that a card holds and has loaded are written to out (width floats each, at their place in the request) and
+ * marked in served; the others are left for the caller. Returns the number served. Any thread; the caller's CUDA
+ * device is the same afterwards. */
+extern "C" size_t ds4_gpu_ngram_vram_fetch(const uint32_t *rows, size_t count, float *out, uint8_t *served) {
+    using namespace ngram_vram;
+    if (!g_parts || !rows || !out || !served || !count) return 0;
+    int prev = -1;
+    bool moved = false;
+    size_t total = 0;
+    for (int k = 0; k < g_parts; k++) {
+        part &p = g_part[k];
+        const uint64_t have = p.loaded.load(std::memory_order_acquire);
+        if (!have) continue;
+        std::lock_guard<std::mutex> hold(p.lock);
+        bool on_card = false;
+        for (size_t i = 0; i < count;) {
+            uint32_t n = 0;
+            for (; i < count && n < CAP; i++) {
+                const uint64_t r = rows[i];
+                if (served[i] || r < p.row0 || r - p.row0 >= have) continue;
+                p.ids_pin[n] = (uint32_t)(r - p.row0);
+                p.slot[n++] = (uint32_t)i;
+            }
+            if (!n) break;
+            if (!on_card) {
+                const double t_switch = seconds();
+                if (!moved) { (void)cudaGetDevice(&prev); moved = true; }
+                if (cudaSetDevice(p.device) != cudaSuccess) break;
+                on_card = true;
+                g_ns_switch.fetch_add((uint64_t)(1e9 * (seconds() - t_switch)), std::memory_order_relaxed);
+            }
+            /* one kernel reads the row numbers from, and writes the rows to, mapped page-locked host memory (standalone
+             * on this card: 16 rows 10 us, 4,096 rows 62 us, 16,384 rows 223 us; device staging and a copy back
+             * were no faster at any size) */
+            const double t_card = seconds();
+            gather_bf16<<<n, 32, 0, p.stream>>>(p.out_pin, (const uint16_t *)p.table, p.ids_pin, g_width);
+            const bool ok = cudaGetLastError() == cudaSuccess && cudaStreamSynchronize(p.stream) == cudaSuccess;
+            g_ns_card[k].fetch_add((uint64_t)(1e9 * (seconds() - t_card)), std::memory_order_relaxed);
+            if (!ok) { (void)cudaGetLastError(); break; }   /* these rows stay unserved: the drive has them */
+            const double t_copy = seconds();
+            for (uint32_t j = 0; j < n; j++) {
+                memcpy(out + (size_t)p.slot[j] * g_width, p.out_pin + (size_t)j * g_width, (size_t)g_width * sizeof(float));
+                served[p.slot[j]] = 1;
+            }
+            g_ns_copy.fetch_add((uint64_t)(1e9 * (seconds() - t_copy)), std::memory_order_relaxed);
+            total += n;
+        }
+    }
+    if (moved && prev >= 0) {
+        const double t_switch = seconds();
+        (void)cudaSetDevice(prev);
+        g_ns_switch.fetch_add((uint64_t)(1e9 * (seconds() - t_switch)), std::memory_order_relaxed);
+    }
+    if (total) g_served.fetch_add(total, std::memory_order_relaxed);
+    g_calls.fetch_add(1, std::memory_order_relaxed);
+    return total;
+}
+
+/* rows held by the cards, rows loaded so far, rows served so far */
+extern "C" void ds4_gpu_ngram_vram_status(uint64_t *held, uint64_t *loaded, uint64_t *served) {
+    using namespace ngram_vram;
+    uint64_t h = 0, l = 0;
+    for (int k = 0; k < g_parts; k++) { h += g_part[k].rows; l += g_part[k].loaded.load(std::memory_order_acquire); }
+    if (held) *held = h;
+    if (loaded) *loaded = l;
+    if (served) *served = g_served.load(std::memory_order_relaxed);
+}
+
+/* seconds a fetch spent so far: waiting for each card's gather, copying rows to their places, changing device */
+extern "C" void ds4_gpu_ngram_vram_times(double *card, int max_cards, double *copy, double *change, uint64_t *calls) {
+    using namespace ngram_vram;
+    for (int k = 0; k < max_cards; k++) card[k] = k < g_parts ? 1e-9 * (double)g_ns_card[k].load() : 0.0;
+    if (copy) *copy = 1e-9 * (double)g_ns_copy.load();
+    if (change) *change = 1e-9 * (double)g_ns_switch.load();
+    if (calls) *calls = g_calls.load();
+}
+
+extern "C" void ds4_gpu_ngram_vram_close(void) {
+    using namespace ngram_vram;
+    if (!g_parts) return;
+    int prev = -1;
+    (void)cudaGetDevice(&prev);
+    g_stop.store(true);
+    for (int k = 0; k < g_parts; k++) if (g_part[k].loader.joinable()) g_part[k].loader.join();
+    for (int k = 0; k < g_parts; k++) { std::lock_guard<std::mutex> hold(g_part[k].lock); release(&g_part[k]); }
+    g_parts = 0;
+    if (prev >= 0) (void)cudaSetDevice(prev);
+}

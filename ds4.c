@@ -2818,6 +2818,9 @@ static bool model_get_array(const ds4_model *m, const char *key, ds4_array_ref *
 
 static void model_close(ds4_model *m) {
     if (!m) return;
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+    if (m->ngram_tensor && m->ngram_fd >= 0) ds4_gpu_ngram_vram_close();   /* its loaders read this file */
+#endif
 #ifndef __APPLE__
     qwen4_ngram_pool_free(m->ngram_pool);
 #endif
@@ -63229,6 +63232,17 @@ static bool qwen4_ngram_read_pooled(const ds4_model *m, const uint32_t *rows, si
  * Metal also overlaps the uncached rows of a single decode token. */
 static bool qwen4_ngram_read_rows(const ds4_model *m, const uint32_t *rows, size_t count, float *out);
 static size_t g_qwen4_ngram_batch_readers;   /* threads that shared the last prompt batch (for the stats line) */
+static int qwen4_ngram_vram_state(void);
+static uint64_t qwen4_ngram_vram_count(bool drive);
+/* DS4_QWEN4_NGRAM_VRAM is set (the table may not be open yet) */
+static bool qwen4_ngram_vram_wanted(void) {
+    static int wanted = -1;
+    if (wanted < 0) {
+        const char *spec = getenv("DS4_QWEN4_NGRAM_VRAM");
+        wanted = spec && spec[0] && strcmp(spec, "0") && strcmp(spec, "off");
+    }
+    return wanted != 0;
+}
 
 /* DS4_QWEN4_NGRAM_STATS=1: what the n-gram table is asked for and what the reads cost. Rows, distinct rows and
  * distinct 4 KiB pages so far (how much a row cache in RAM or VRAM could ever serve), the wall time of a one-token
@@ -63274,6 +63288,21 @@ static void qwen4_ngram_stats(const ds4_model *m, const uint32_t *rows, size_t c
         small_calls, small_calls ? (double)small_rows / (double)small_calls : 0.0,
         small_calls ? 1e3 * small_sec / (double)small_calls : 0.0,
         big_rows, big_rows ? 1e6 * big_sec / (double)big_rows : 0.0, big_calls, big_sec, g_qwen4_ngram_batch_readers);
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+    if (print && qwen4_ngram_vram_state() > 0) {
+        uint64_t held = 0, loaded = 0;
+        ds4_gpu_ngram_vram_status(&held, &loaded, NULL);
+        fprintf(stderr, "ds4: Qwen n-gram rows in VRAM: %.1f %% of the table held, %.1f %% loaded; rows so far: %" PRIu64
+                " from VRAM, %" PRIu64 " from the drive\n",
+                100.0 * (double)held / (double)m->ngram_tensor->dim[1], 100.0 * (double)loaded / (double)m->ngram_tensor->dim[1],
+                qwen4_ngram_vram_count(false), qwen4_ngram_vram_count(true));
+        double card[2] = {0}, copy = 0, change = 0;
+        uint64_t calls = 0;
+        ds4_gpu_ngram_vram_times(card, 2, &copy, &change, &calls);
+        fprintf(stderr, "ds4: Qwen n-gram rows in VRAM: %" PRIu64 " fetches: %.3f s waiting for the first card's gathers, %.3f s for "
+                "the second's, %.3f s copying rows to their places, %.3f s changing device\n", calls, card[0], card[1], copy, change);
+    }
+#endif
     pthread_mutex_unlock(&lock);
 }
 
@@ -63287,7 +63316,99 @@ static bool qwen4_ngram_read(const ds4_model *m, const uint32_t *rows, size_t co
     return ok;
 }
 
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+#define QWEN4_NGRAM_VRAM_BUILD 1
+/* DS4_QWEN4_NGRAM_VRAM=auto (or GiB per card, "12,90"): the n-gram table, or as much of it as fits, in the VRAM the
+ * model leaves free (ds4_cuda.cu, "Qwen3.8 n-gram rows from VRAM"); DS4_QWEN4_NGRAM_VRAM_RESERVE_GB (default 3) is
+ * left free on each card in the automatic case. Opened when the first session has its tensors (or at the first read),
+ * so the automatic size is what is really left; the ranges load in the background (measured: 15 GiB/s, the whole table in
+ * about 7 s) and DS4_QWEN4_NGRAM_VRAM_WAIT=1 holds the open until they are in. Off unless asked for: it takes memory
+ * other jobs on the cards may want. */
+static int g_qwen4_ngram_vram = 0;   /* 0 not tried, 1 on, -1 off */
+static uint64_t g_qwen4_ngram_vram_rows, g_qwen4_ngram_drive_rows;
+static bool qwen4_ngram_vram_on(const ds4_model *m) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    if (g_qwen4_ngram_vram) return g_qwen4_ngram_vram > 0;
+    pthread_mutex_lock(&lock);
+    if (!g_qwen4_ngram_vram) {
+        const char *spec = getenv("DS4_QWEN4_NGRAM_VRAM");
+        const char *reserve = getenv("DS4_QWEN4_NGRAM_VRAM_RESERVE_GB");
+        int on = -1;
+        if (spec && spec[0] && strcmp(spec, "0") && strcmp(spec, "off")) {
+            if (m->ngram_encoding != DS4_NGRAM_BF16) {
+                fprintf(stderr, "ds4: n-gram rows in VRAM: only the BF16 table is supported; rows come from the drive\n");
+            } else if (ds4_gpu_ngram_vram_open(m->ngram_fd, m->ngram_tensor->abs_offset, m->ngram_tensor->dim[1],
+                                               m->ngram_width, spec, reserve && reserve[0] ? atof(reserve) : 3.0) > 0) {
+                on = 1;
+            }
+        }
+        g_qwen4_ngram_vram = on;
+    }
+    pthread_mutex_unlock(&lock);
+    return g_qwen4_ngram_vram > 0;
+}
+#endif
+
+static bool qwen4_ngram_read_drive(const ds4_model *m, const uint32_t *rows, size_t count, float *out);
+
+static int qwen4_ngram_vram_state(void) {
+#ifdef QWEN4_NGRAM_VRAM_BUILD
+    return g_qwen4_ngram_vram;
+#else
+    return 0;
+#endif
+}
+
+static uint64_t qwen4_ngram_vram_count(bool drive) {
+#ifdef QWEN4_NGRAM_VRAM_BUILD
+    return __atomic_load_n(drive ? &g_qwen4_ngram_drive_rows : &g_qwen4_ngram_vram_rows, __ATOMIC_RELAXED);
+#else
+    (void)drive;
+    return 0;
+#endif
+}
+
+/* Rows the cards hold come from VRAM; the rest, and everything without DS4_QWEN4_NGRAM_VRAM, from the drive. */
 static bool qwen4_ngram_read_rows(const ds4_model *m, const uint32_t *rows, size_t count, float *out) {
+#ifdef QWEN4_NGRAM_VRAM_BUILD
+    if (count && m && m->ngram_tensor && rows && out && qwen4_ngram_vram_on(m)) {
+        for (size_t i = 0; i < count; i++) {
+            if (rows[i] >= m->ngram_tensor->dim[1]) { errno = EINVAL; return false; }
+        }
+        uint8_t small[256];
+        uint8_t *served = count <= sizeof(small) ? small : malloc(count);
+        if (!served) return false;
+        memset(served, 0, count);
+        const size_t n = ds4_gpu_ngram_vram_fetch(rows, count, out, served);
+        bool ok = true;
+        if (n < count) {   /* the rows no card holds (or has loaded yet): from the drive, then to their places */
+            const size_t rest = count - n, width = m->ngram_width;
+            uint32_t *ids = malloc(rest * sizeof(*ids));
+            float *tmp = malloc(rest * width * sizeof(*tmp));
+            ok = ids && tmp;
+            if (ok) {
+                size_t k = 0;
+                for (size_t i = 0; i < count; i++) if (!served[i]) ids[k++] = rows[i];
+                ok = qwen4_ngram_read_drive(m, ids, rest, tmp);
+                k = 0;
+                for (size_t i = 0; ok && i < count; i++)
+                    if (!served[i]) memcpy(out + i * width, tmp + k++ * width, width * sizeof(float));
+            }
+            const int error = errno;
+            free(ids);
+            free(tmp);
+            errno = error;
+        }
+        __atomic_fetch_add(&g_qwen4_ngram_vram_rows, n, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_qwen4_ngram_drive_rows, count - n, __ATOMIC_RELAXED);
+        if (served != small) free(served);
+        return ok;
+    }
+#endif
+    return qwen4_ngram_read_drive(m, rows, count, out);
+}
+
+static bool qwen4_ngram_read_drive(const ds4_model *m, const uint32_t *rows, size_t count, float *out) {
     if (!m || !m->ngram_tensor || m->ngram_fd < 0 || (count && (!rows || !out)) ||
         count > SIZE_MAX / (160u * sizeof(float))) {
         errno = EINVAL;
@@ -86105,6 +86226,10 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
             return 1;
         }
         s->qwen4_graph_ready = true;
+#ifdef QWEN4_NGRAM_VRAM_BUILD
+        /* DS4_QWEN4_NGRAM_VRAM: the n-gram table takes the VRAM that is left now that this session's tensors exist */
+        if (qwen4_ngram_vram_wanted() && e->model.ngram_tensor) (void)qwen4_ngram_vram_on(&e->model);
+#endif
         s->qwen4_reserved_graph_bytes = memory.total_bytes;
         e->qwen4_session_bytes += memory.total_bytes;
         if (!s->qwen4_graph.owns_scratch) e->qwen4_arena_users++;
@@ -87282,7 +87407,11 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
         s->glm_mtp_have2 = false;
     }
     if (!s->glm_mtp_have && accepted_cap >= 2 && pos && pos + 2u <= g->ctx_cap &&
-        g->cap_tokens >= 2u && g->mtp_R && g->mtp_tail_valid && qwen4_graph_fused(g, 2u)) {
+        g->cap_tokens >= 2u && g->mtp_R && g->mtp_tail_valid && qwen4_graph_fused(g, 2u) &&
+        /* two cards: the predictor runs with the last layer. Switch before R is renamed below: the switch exchanges
+         * the cards' tensor sets by name, and after the layer split's prompt pipeline the graph is the first card's
+         * view (an unpipelined pass ends on the predictor's card, which hid this). */
+        qwen4_tier_enter(g, qwen4_layer_tier(DS4_N_LAYER - 1u), 0)) {
         ds4_gpu_tensor *R = g->R;
         g->R = g->mtp_tail_R;
         int draft = -1;
@@ -88517,6 +88646,33 @@ static void *qwen4_split_pipe_stage2(void *context) {
     }
 }
 
+/* The MTP predictor's cold preparation for a chunk the second card has finished, whose final streams are still in that
+ * card's R. The predictor lives with the last layer, on the second card. In the order of the unpipelined pass: the row
+ * before the chunk with the chunk's first token (from the saved tail row), the chunk's last row saved as the new tail,
+ * the chunk's other rows cold. Runs on the session's graph (not the worker's view of it: the predictor keeps host
+ * state in the graph), which is the first card's view on entry and on return, with the second card idle. */
+static bool qwen4_split_pipe_mtp(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                                 const int *tokens, uint32_t pos0, uint32_t T) {
+    if (!g->mtp_R) return true;
+    const uint64_t row_bytes = (uint64_t)DS4_N_EMBD * DS4_N_HC * sizeof(float);
+    bool ok = qwen4_tier_enter(g, 1, 0);
+    if (ok && pos0) {
+        ds4_gpu_tensor *R = g->R;
+        g->R = g->mtp_tail_R;
+        ok = qwen4_graph_mtp_cache_steps(g, m, w, 0, tokens, 1u, pos0 - 1u);
+        g->R = R;
+    }
+    ok = ok && ds4_gpu_tensor_copy(g->mtp_tail_R, 0, g->R, (uint64_t)(T - 1u) * row_bytes, row_bytes) != 0 &&
+         ds4_gpu_synchronize() != 0;
+    if (ok && T > 1u) ok = qwen4_graph_mtp_cache_cold(g, m, w, pos0, T - 1u);
+    if (ok) {
+        g->mtp_tail_pos = pos0 + T - 1u;
+        g->mtp_tail_valid = true;
+        g->mtp_tail_cached = false;
+    }
+    return qwen4_tier_enter(g, 0, 0) && ok;
+}
+
 /* Returns the first token not yet run (all of them unless something failed or the run was cancelled). */
 static int qwen4_split_pipe_prefill(ds4_session *s, const ds4_tokens *prompt, int start, char *err, size_t errlen,
                                     int *rc) {
@@ -88529,6 +88685,10 @@ static int qwen4_split_pipe_prefill(ds4_session *s, const ds4_tokens *prompt, in
     qwen4_split_pipe p = { .lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER,
                            .m = &e->model, .w = &e->weights };
     /* the second card's view: its transients under the names a forward uses, pinned to its layers */
+    /* with the predictor: its tail must be the row before this prompt pass, as a forward requires
+     * (qwen4_graph_mtp_boundary); otherwise the unpipelined pass reports it */
+    if (g->mtp_R && g->pos &&
+        (!g->mtp_tail_valid || g->mtp_tail_pos + 1u != g->pos || g->mtp_pos + 1u < g->pos)) return start;
     if (!qwen4_tier_enter(g, 1, 0)) { *rc = 1; return start; }
     p.view = *g;
     p.view.tp_active = true;
@@ -88541,6 +88701,18 @@ static int qwen4_split_pipe_prefill(ds4_session *s, const ds4_tokens *prompt, in
         *rc = 1;
         return start;
     }
+    /* The next chunk's n-gram rows are read by a worker while the first card runs this chunk's lower layers (the host
+     * thread is queuing them and would otherwise read the next chunk's rows only when it stages it, with the first
+     * card idle). Rows held in VRAM (DS4_QWEN4_NGRAM_VRAM) take the same road: their gathers wait behind a card's
+     * running kernels (measured on one card: 0.64 s over a 16,384-token prompt), but so would the host. */
+    qwen4_ple_prefetch prefetch = {0};
+    const uint64_t prefetch_bytes = (uint64_t)cap * DS4_N_EMBD * sizeof(float);
+    if (!getenv("DS4_QWEN4_NO_PLE_PREFETCH") && cap >= 256u && prefetch_bytes <= 512u * 1024u * 1024u)
+        prefetch.rows = malloc((size_t)prefetch_bytes);
+    float *ready_rows = prefetch.rows ? malloc((size_t)prefetch_bytes) : NULL;   /* the rows the chunk being staged uses */
+    bool ready = false, reading = false;
+    const int *done_tokens = NULL;   /* the chunk handed to the second card last */
+    uint32_t done_pos0 = 0, done_T = 0;
     int i = start;
     bool ok = true;
     const double t_run = now_sec();
@@ -88548,6 +88720,7 @@ static int qwen4_split_pipe_prefill(ds4_session *s, const ds4_tokens *prompt, in
         if (ds4_session_cancelled(s)) break;   /* the caller's loop reports it */
         const uint32_t left = (uint32_t)(prompt->len - i), n = left < cap ? left : cap, pos0 = g->pos;
         const bool last = (uint32_t)(prompt->len - i) == n;
+        const uint32_t n_next = last ? 0u : (left - n < cap ? left - n : cap);
         s->checkpoint_valid = false;
         /* this chunk's lower layers on the first card */
         g->tp_active = true;
@@ -88555,7 +88728,18 @@ static int qwen4_split_pipe_prefill(ds4_session *s, const ds4_tokens *prompt, in
         g->tp_second = false;
         g->part_begin = 0;
         g->part_end = (uint32_t)g_qwen4_split_cut;
-        ok = qwen4_graph_stage_inputs(g, &e->model, &e->weights, prompt->v + i, n, NULL) &&
+        ok = qwen4_graph_stage_inputs(g, &e->model, &e->weights, prompt->v + i, n, ready ? ready_rows : NULL);
+        ready = false;
+        if (ok && n_next && prefetch.rows && ready_rows) {   /* g->ple_prev is now the next chunk's context */
+            prefetch.model = &e->model;
+            prefetch.tokens = prompt->v + i + (int)n;
+            prefetch.count = n_next;
+            memcpy(prefetch.ple_prev, g->ple_prev, sizeof(prefetch.ple_prev));
+            prefetch.ok = false;
+            prefetch.error = 0;
+            reading = pthread_create(&prefetch.thread, NULL, qwen4_ple_prefetch_run, &prefetch) == 0;
+        }
+        ok = ok &&
              qwen4_graph_forward_tokens_impl(g, &e->model, &e->weights, prompt->v + i, n, NULL, false, true, now_sec());
         g->tp_active = false;
         g->part_end = 0;
@@ -88565,6 +88749,15 @@ static int qwen4_split_pipe_prefill(ds4_session *s, const ds4_tokens *prompt, in
         while (p.busy || p.has_job) pthread_cond_wait(&p.cond, &p.lock);
         if (p.failed) ok = false;
         pthread_mutex_unlock(&p.lock);
+        if (reading) {
+            if (pthread_join(prefetch.thread, NULL)) ds4_die("cannot join Qwen PLE prefetch");
+            reading = false;
+            ready = prefetch.ok;
+        }
+        if (ready) { float *t = ready_rows; ready_rows = prefetch.rows; prefetch.rows = t; }
+        /* the predictor for the chunk the second card has just finished, before its R takes this chunk */
+        if (ok && done_T) ok = qwen4_split_pipe_mtp(g, &e->model, &e->weights, done_tokens, done_pos0, done_T) &&
+                               ds4_gpu_set_current_device(0) == 0;
         ok = ok && ds4_gpu_tensor_copy_xdev_default(p.view.R, g->R, (uint64_t)n * row_bytes) != 0 &&
              ds4_gpu_tensor_write(g->pos3_other, (uint64_t)pos0 * 16u, g->host_pos3, (uint64_t)n * 16u) != 0 &&
              ds4_gpu_set_current_device(0) == 0;
@@ -88578,6 +88771,9 @@ static int qwen4_split_pipe_prefill(ds4_session *s, const ds4_tokens *prompt, in
         p.has_job = true;
         pthread_cond_broadcast(&p.cond);
         pthread_mutex_unlock(&p.lock);
+        done_tokens = prompt->v + i;
+        done_pos0 = pos0;
+        done_T = n;
         for (uint32_t j = 0; j < n; j++) token_vec_push(&s->checkpoint, prompt->v[i + (int)j]);
         i += (int)n;
         if (s->progress) s->progress(s->progress_ud, "prefill_chunk", i, prompt->len);
@@ -88590,6 +88786,11 @@ static int qwen4_split_pipe_prefill(ds4_session *s, const ds4_tokens *prompt, in
     pthread_cond_broadcast(&p.cond);
     pthread_mutex_unlock(&p.lock);
     if (pthread_join(p.thread, NULL)) ds4_die("cannot join the layer split's second-card thread");
+    if (reading && pthread_join(prefetch.thread, NULL)) ds4_die("cannot join Qwen PLE prefetch");
+    /* the predictor for the last chunk the second card ran */
+    if (ok && done_T && !qwen4_split_pipe_mtp(g, &e->model, &e->weights, done_tokens, done_pos0, done_T)) ok = false;
+    free(prefetch.rows);
+    free(ready_rows);
     pthread_mutex_destroy(&p.lock);
     pthread_cond_destroy(&p.cond);
     if (ds4_gpu_set_current_device(0) != 0) ok = false;
@@ -88807,8 +89008,9 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             (!s->sync_image_count || !getenv("DS4_QWEN4_TP_NO_IMAGES")))
             start = qwen4_tp_prefill(s, prompt, start, prepare_mtp > 0, err, errlen, &prefill_rc);
         /* the layer split: a two-stage pipeline over the chunks when there are at least two */
+        /* (with the MTP predictor: its cold preparation, the default; the full one walks every row in order) */
         if (prefill_rc == 0 && g_qwen4_split_cut && !g_qwen4_tp2 && s->qwen4_graph.other_set &&
-            !s->qwen4_graph.mtp_R && !s->qwen4_graph.ssd_streaming &&
+            !(s->qwen4_graph.mtp_R && prepare_mtp > 0) && !s->qwen4_graph.ssd_streaming &&
             prompt->len - start > (int)s->qwen4_graph.cap_tokens && qwen4_env_u32("DS4_QWEN4_SPLIT_PIPE", 1u) != 0u)
             start = qwen4_split_pipe_prefill(s, prompt, start, err, errlen, &prefill_rc);
 #endif
