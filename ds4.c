@@ -83259,6 +83259,25 @@ static bool ds41_memory_admit(ds4_engine *e, uint64_t graph_bytes, bool fit_cach
 }
 #endif
 
+/* Qwen with experts streamed from the drive (CUDA): the reader settings the tuned DeepSeek V4.1 server is started
+ * with become the defaults, since upstream's leave most of the array idle. The environment still decides where it
+ * says anything, and DS4_QWEN4_STREAM_DEFAULTS=0 keeps upstream's. Measured 1 Dec 2026 on the weights-only copy
+ * (VRAM cache capped at 6,000 experts, ranked preload lists, a 16 GiB RAM tier; 2,048-token prompt + 256 tokens, the
+ * same logits either way): 247 tok/s prompt and 38.4 decode with upstream's settings, 419 and 56.4 with these; an
+ * 8,192-token prompt 1,037 tok/s. The backend reads each setting when it first needs it, after this. */
+static void qwen4_streaming_defaults(void) {
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+    const char *keep = getenv("DS4_QWEN4_STREAM_DEFAULTS");
+    if (keep && !strcmp(keep, "0")) return;
+    static const char *const setting[][2] = {
+        {"DS4_CUDA_EXPERT_READERS", "8"}, {"DS4_CUDA_PARALLEL_EXPERT_READ", "1"}, {"DS4_CUDA_READ_THREADS", "4"},
+        {"DS4_CUDA_STAGE_RING", "16"}, {"DS4_CUDA_UPLOAD_ON_READY", "1"}, {"DS4_CUDA_ASYNC_UPLOAD_WAIT", "1"},
+        {"DS4_CUDA_POOL_FIRST", "1"}, {"DS4_CUDA_POOL_EVICT_BIAS", "50"}, {"DS4_CUDA_SEED_RANK_AGE", "40"},
+    };
+    for (size_t i = 0; i < sizeof(setting) / sizeof(setting[0]); i++) (void)setenv(setting[i][0], setting[i][1], 0);
+#endif
+}
+
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
     return ds4_engine_open_internal(out, opt, NULL);
 }
@@ -84166,8 +84185,10 @@ static int ds4_engine_open_internal(ds4_engine **out,
                     }
                     (void)ds4_gpu_set_model_fd(e->model.fd);   /* again: the model map is registered now */
                     ds4_gpu_set_ssd_streaming(true);
-                    if (ds4_model_is_qwen4())   /* the cache's rules: this model's layers and experts per token */
+                    if (ds4_model_is_qwen4()) {   /* the cache's rules: this model's layers and experts per token */
+                        qwen4_streaming_defaults();
                         ds4_gpu_set_streaming_model_shape(DS4_N_LAYER - DS4_N_NEXTN_PREDICT, DS4_N_EXPERT_USED);
+                    }
                     for (int tier = 0; tier < 2; tier++) {
                         const uint32_t share = (uint32_t)((uint64_t)total * (uint64_t)(tier == 0 ? cut : (int)DS4_N_LAYER - cut) / DS4_N_LAYER);
                         if (ds4_gpu_set_current_device(tier) != 0) { ds4_engine_close(e); *out = NULL; return 1; }
@@ -84247,6 +84268,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
         /* Qwen3.8: the expert cache's rules take the model's layers and experts per token (they default to V4.1's) */
         if (e->ssd_streaming && ds4_model_is_qwen4()) {
+            qwen4_streaming_defaults();
             ds4_gpu_set_streaming_model_shape(DS4_N_LAYER - DS4_N_NEXTN_PREDICT, DS4_N_EXPERT_USED);
 #ifdef QWEN4_SPLIT_BUILD
             g_qwen4_preload_engine = e;
