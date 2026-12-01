@@ -369,7 +369,14 @@ static uint64_t row_bytes(uint32_t type, uint64_t n) {
 
 static const char *weight(const void *map, uint64_t size, uint64_t off, uint64_t bytes) {
     if (!map || !bytes || off > size || bytes > size - off) return NULL;
-    return cuda_resolve_weight_ptr(map, off, bytes, 0, "Qwen weights");
+    /* With two cards each holds its own copy of the weights it runs: resolve on the card this thread works on
+     * (ds4_gpu_set_current_device). One card: the tier is not read. */
+    return cuda_resolve_weight_ptr(map, off, bytes, g_stream_tier, "Qwen weights");
+}
+
+/* Kernel scratch on the card this thread works on. */
+static void *tmp_alloc(uint64_t bytes, const char *what) {
+    return cuda_tmp_alloc_on(g_stream_tier, bytes, what);
 }
 
 static int launched(void) { return cuda_ok(cudaGetLastError(), "Qwen kernel"); }
@@ -1032,7 +1039,7 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
     if (ds4_cuda_attn_tokentile_arch_ok() && !getenv("DS4_CUDA_NO_TF32")) {
         if (lists && !g_quality_mode && (type == 16 || type == 10 || type == 12 || type == 39)) {
             const unsigned nt = T >= 2048 ? 64 : 32;
-            unsigned *tiles = (unsigned *)cuda_tmp_alloc(((uint64_t)NE+1)*4,"Qwen expert tiles");
+            unsigned *tiles = (unsigned *)tmp_alloc(((uint64_t)NE+1)*4,"Qwen expert tiles");
             if (!tiles) return 0;
             expert_tiles<<<1,1,0,cuda_decode_stream()>>>(tiles,counts,NE,nt);
             if (!launched()) return 0;
@@ -1052,7 +1059,7 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
         unsigned *tiles = NULL;
         dim3 tcgrid((M+63)/64,1,std::min(8u,(T+15)/16));
         if (lists) {
-            tiles = (unsigned *)cuda_tmp_alloc(((uint64_t)NE+1)*4,"Qwen expert tile schedule");
+            tiles = (unsigned *)tmp_alloc(((uint64_t)NE+1)*4,"Qwen expert tile schedule");
             if (!tiles) return 0;
             expert_tiles<<<1,1,0,cuda_decode_stream()>>>(tiles,counts,NE,32);
             if (!launched()) return 0;
@@ -1298,7 +1305,7 @@ __global__ void dense_f16_components(float *out, const __half *xh, const __half 
 static int dense_f16_blas(float *out, const float *x, const __half *w,
         unsigned T, unsigned K, unsigned M) {
     const uint64_t xn = (uint64_t)T*K;
-    __half *hi = (__half *)cuda_tmp_alloc((xn+T)*4, "Qwen F16 projection scratch");
+    __half *hi = (__half *)tmp_alloc((xn+T)*4, "Qwen F16 projection scratch");
     if (!hi) return 0;
     __half *lo = hi+xn;
     float *scales = (float *)(lo+xn);
@@ -1333,7 +1340,7 @@ static int dense_q8_blas(float *out, const float *x, const char *w,
     const unsigned bound = (unsigned)std::max(UINT64_C(1),(UINT64_C(32)<<20)/((uint64_t)K*4));
     const unsigned tile = std::min(M,bound >= 64 ? bound/64*64 : bound);
     const uint64_t xn = (uint64_t)T*K, wn = (uint64_t)tile*K;
-    __half *xh = (__half *)cuda_tmp_alloc((xn+wn+T+tile)*4,"Qwen Q8 projection scratch");
+    __half *xh = (__half *)tmp_alloc((xn+wn+T+tile)*4,"Qwen Q8 projection scratch");
     if (!xh) return 0;
     __half *xl = xh+xn, *wh = xl+xn, *wl = wh+wn;
     float *xs = (float *)(wl+wn), *ws = xs+T;
@@ -1365,7 +1372,7 @@ static int dense_q8_blas(float *out, const float *x, const char *w,
 static int dense_blas(float *out, const float *x, const char *w,
         unsigned type, unsigned T, unsigned K, unsigned M) {
     const unsigned tile = std::min(M, (unsigned)std::max(UINT64_C(1), (UINT64_C(64)*1024*1024)/((uint64_t)K*4)));
-    float *scratch = type ? (float *)cuda_tmp_alloc((uint64_t)tile*K*4, "Qwen dense FP32 tile") : NULL;
+    float *scratch = type ? (float *)tmp_alloc((uint64_t)tile*K*4, "Qwen dense FP32 tile") : NULL;
     if (type && !scratch) return 0;
     const uint64_t rb = row_bytes(type,K);
     const float alpha = 1, beta = 0;
