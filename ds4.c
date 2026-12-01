@@ -64448,13 +64448,16 @@ static bool qwen4_mtp_draft_head_load(ds4_qwen4_gpu_graph *g, const ds4_model *m
  * kernels; DS4_QWEN4_NO_FUSE=1 forces the prefill kernels for A/B checks.
  * T = 3 uses them for the speculative verify only, so prefill tails of three
  * tokens keep their historical kernel selection. */
+enum { QWEN4_EXACT_ROWS_MAX = 8 };
 static bool qwen4_graph_fused(const ds4_qwen4_gpu_graph *g, uint32_t T) {
     static int no_fuse = -1;
     if (no_fuse < 0) no_fuse = getenv("DS4_QWEN4_NO_FUSE") != NULL;
     if (no_fuse || T <= 2u) return T <= 2u && !no_fuse;
     /* T = 3 takes the fused kernels for the speculative verify only; prefill
-     * tails of three tokens keep their historical kernel selection. */
-    return T == 3u && g->verify_rows_exact;
+     * tails of three tokens keep their historical kernel selection.
+     * Wider verify blocks (drafts copied from the context): the same kernels for up to QWEN4_EXACT_ROWS_MAX rows when
+     * the block asks for rows that round like single-token steps. */
+    return T >= 3u && T <= QWEN4_EXACT_ROWS_MAX && g->verify_rows_exact;
 }
 
 static uint32_t qwen4_mtp_draft_rows(void) {
@@ -64581,7 +64584,7 @@ static bool qwen4_tpd_gemv2(const ds4_model *m, const ds4_gpu_tensor *x, ds4_gpu
  * reads (measured: a second row costs 2.1 ms on top of 6.6). Those are independent of the first row's: the helper
  * computes the routed and shared experts of the rows after the first `keep` rows, the first card its own rows, and
  * the helper's rows of `part` come back before the reduce. Bit 16 of DS4_QWEN4_TP_DECODE; DS4_QWEN4_TPD_KEEP_ROWS
- * (default 1). Every row is computed whole by one card with the kernel a one-card step uses. */
+ * (default: the larger half). Every row is computed whole by one card with the kernel a one-card step uses. */
 static bool qwen4_tpd_rows_use(const ds4_qwen4_gpu_graph *g, uint32_t T) {
     static int mask = -1;
     if (mask < 0) mask = (int)qwen4_env_u32("DS4_QWEN4_TP_DECODE", QWEN4_TPD_HEAD | QWEN4_TPD_ROWS);
@@ -64591,9 +64594,10 @@ static bool qwen4_tpd_rows_use(const ds4_qwen4_gpu_graph *g, uint32_t T) {
 
 static bool qwen4_tpd_moe_rows(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l, uint32_t T) {
     const uint32_t NS = DS4_N_EXPERT_USED, NO = NS + 1u, E = DS4_N_EMBD, F = DS4_N_FF_EXP;
+    /* the first card keeps the first half of the rows (the larger half: the helper also pays the hand-over) */
     static int keep = -1;
-    if (keep < 0) keep = (int)qwen4_env_u32("DS4_QWEN4_TPD_KEEP_ROWS", 1u);
-    const uint32_t r0 = keep >= 1 && (uint32_t)keep < T ? (uint32_t)keep : 1u, n1 = T - r0;
+    if (keep < 0) keep = (int)qwen4_env_u32("DS4_QWEN4_TPD_KEEP_ROWS", 0u);
+    const uint32_t r0 = keep >= 1 && (uint32_t)keep < T ? (uint32_t)keep : (T + 1u) / 2u, n1 = T - r0;
     ds4_gpu_tensor *o_mixed = g->other_set[QWEN4_SET_mixed], *o_sel = g->other_set[QWEN4_SET_selected];
     ds4_gpu_tensor *o_mid = g->other_set[QWEN4_SET_mid], *o_part = g->other_set[QWEN4_SET_part];
     const uint64_t fs = sizeof(float), is = sizeof(int32_t);
@@ -65011,8 +65015,8 @@ static bool qwen4_graph_attention_core_rows(ds4_qwen4_gpu_graph *g,
     const uint32_t ratio = 4u;
     const uint32_t n_blocks_after = (pos0 + T) / ratio;
     const uint32_t q_dim = DS4_N_HEAD * DS4_N_HEAD_DIM;
-    if (T == 3u && g->verify_rows_exact) {
-        /* 3-row speculative verify: run the attention core as 2/1-row
+    if (T >= 3u && g->verify_rows_exact) {
+        /* 3-row speculative verify (and wider exact blocks): run the attention core as 2/1-row
          * sub-batches so every dispatch keeps the exact T <= 2 kernel paths
          * (prefill T = 3 tails keep their own kernel selection). */
         for (uint32_t sub0 = 0; sub0 < T; sub0 += 2u) {
@@ -65792,6 +65796,17 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
     if (!g || T == 0 || T > g->cap_tokens || g->pos + T > g->ctx_cap) return false;
     if (all_rows && T > g->n_logit_rows) return false;
     const uint32_t pos0 = g->pos;
+    /* measurement switch DS4_QWEN4_EXACT_ROWS=1: every forward of 3 to 8 rows takes the kernels whose rows round
+     * like single-token steps (what a wide verify block runs), so a prompt pass in such chunks shows their cost and
+     * must give the logits of a pass in one-row chunks */
+    static int exact_env = -1;
+    if (exact_env < 0) exact_env = getenv("DS4_QWEN4_EXACT_ROWS") != NULL;
+    const bool exact_forced = exact_env && T >= 3u && T <= QWEN4_EXACT_ROWS_MAX && !g->verify_rows_exact;
+    if (exact_forced) g->verify_rows_exact = true;
+    /* a verify block wider than three rows: the kernel choices are made as for three rows, the widest width whose
+     * rows round like single-token steps (from four rows on the projections switch to tiled products) */
+    const bool wide_exact = g->verify_rows_exact && T > 3u && qwen4_select_rows(0u) == 0u;
+    if (wide_exact) qwen4_set_select_rows(3u);
     const uint32_t n_trunk = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
     const uint32_t hc_dim = DS4_N_EMBD * DS4_N_HC;
     static int timing = -1;
@@ -66065,6 +66080,8 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
         g->snap2_valid = ok;
         g->snap_after_second = false;
     }
+    if (wide_exact) qwen4_set_select_rows(0u);
+    if (exact_forced) g->verify_rows_exact = false;
     return ok;
 }
 
