@@ -87109,12 +87109,38 @@ int ds4_session_sync_multimodal(
 #if defined(DS4_HAS_QWEN4_GPU) && defined(QWEN4_SPLIT_BUILD)
 /* The prompt pass on both cards (DS4_CUDA_TP2): while more than one chunk is left, two chunks at a time, one per card
  * (qwen4_tp_pair_issue). Returns the first token not yet run; a single last chunk, and everything after the prompt
- * pass, runs on the first card as with one card. *rc is set on failure. */
+ * pass, runs on the first card as with one card. *rc is set on failure.
+ *
+ * The chunks are the one-card pass's (--prefill-chunk rows each, then the rest), so the result is the one-card result.
+ * DS4_QWEN4_TP_BALANCE=1 instead cuts what is left into an even number of equal chunks no larger than
+ * --prefill-chunk, so both cards work on prompts of any length above DS4_QWEN4_TP_MIN_ROWS (default 512) and the
+ * last pair is not lopsided; the chunk boundaries then differ from the one-card pass's (the same difference
+ * as another --prefill-chunk). DS4_QWEN4_TP_SERIAL=1 runs the same chunks one after another on the first card: the
+ * reference a two-card run is compared with. */
+static uint32_t qwen4_tp_env_u32(const char *name, uint32_t fallback) {
+    const char *v = getenv(name);
+    if (!v || !v[0]) return fallback;
+    char *end = NULL;
+    const unsigned long n = strtoul(v, &end, 10);
+    return end != v && *end == '\0' && n <= UINT32_MAX ? (uint32_t)n : fallback;
+}
 static int qwen4_tp_prefill(ds4_session *s, const ds4_tokens *prompt, int start, char *err, size_t errlen, int *rc) {
     ds4_engine *e = s->engine;
     ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
     const uint32_t cap = g->cap_tokens;
-    if (!qwen4_tier_enter(g, 0, 0) || !qwen4_tp_sync_twins(g)) {
+    const bool balance = qwen4_tp_env_u32("DS4_QWEN4_TP_BALANCE", 0u) != 0u;
+    const bool serial = qwen4_tp_env_u32("DS4_QWEN4_TP_SERIAL", 0u) != 0u;
+    /* rows per chunk: the one-card pass's, or an even number of equal chunks over what is left (in whole 64s) */
+    uint32_t per = cap;
+    if (balance) {
+        const uint32_t total = (uint32_t)(prompt->len - start);
+        const uint32_t pairs = (total + 2u * cap - 1u) / (2u * cap);
+        per = ((total + 2u * pairs - 1u) / (2u * pairs) + 63u) / 64u * 64u;
+        if (per > cap) per = cap;
+    }
+    const uint32_t min_rows = balance ? qwen4_tp_env_u32("DS4_QWEN4_TP_MIN_ROWS", 512u) : cap + 1u;
+    if ((uint32_t)(prompt->len - start) <= per || (uint32_t)(prompt->len - start) < min_rows) return start;   /* no pair */
+    if (!qwen4_tier_enter(g, 0, 0) || (!serial && !qwen4_tp_sync_twins(g))) {
         snprintf(err, errlen, "Qwen3.8 two-card prompt pass: copying the state to the second card failed");
         *rc = 1;
         return start;
@@ -87122,36 +87148,44 @@ static int qwen4_tp_prefill(ds4_session *s, const ds4_tokens *prompt, int start,
     /* the next pair's n-gram rows are read while the cards work on this one */
     qwen4_ple_prefetch prefetch = {0};
     const uint64_t prefetch_bytes = 2u * (uint64_t)cap * DS4_N_EMBD * sizeof(float);
-    if (!getenv("DS4_QWEN4_NO_PLE_PREFETCH") && cap >= 256u && prefetch_bytes <= 256u * 1024u * 1024u)
+    if (!getenv("DS4_QWEN4_NO_PLE_PREFETCH") && cap >= 256u && prefetch_bytes <= 512u * 1024u * 1024u)
         prefetch.rows = malloc((size_t)prefetch_bytes);
     static int timing = -1;
     if (timing < 0) timing = getenv("DS4_QWEN4_TIMING") != NULL;
     bool ready = false;
     int i = start;
-    while (prompt->len - i > (int)cap) {
+    while ((uint32_t)(prompt->len - i) > per && (uint32_t)(prompt->len - i) >= min_rows) {
         if (ds4_session_cancelled(s)) break;   /* the caller's loop reports it */
-        const uint32_t left = (uint32_t)(prompt->len - i) - cap;
-        const uint32_t n0 = cap, n1 = left < cap ? left : cap;
+        const uint32_t left = (uint32_t)(prompt->len - i) - per;
+        const uint32_t n0 = per, n1 = left < per ? left : per;
         const int next = i + (int)(n0 + n1);
         const double t0 = now_sec();
         s->checkpoint_valid = false;
-        bool ok = qwen4_tp_pair_issue(g, &e->model, &e->weights, prompt->v + i, n0, n1, s->logits,
-                                      ready ? prefetch.rows : NULL,
-                                      ready ? prefetch.rows + (uint64_t)n0 * DS4_N_EMBD : NULL);
+        bool ok;
+        if (serial) {   /* the same two chunks, one after the other on the first card */
+            ok = qwen4_tier_enter(g, 0, 0) &&
+                 qwen4_graph_forward_tokens(g, &e->model, &e->weights, prompt->v + i, n0, NULL, false) &&
+                 qwen4_graph_forward_tokens(g, &e->model, &e->weights, prompt->v + i + (int)n0, n1, s->logits, false);
+        } else {
+            ok = qwen4_tp_pair_issue(g, &e->model, &e->weights, prompt->v + i, n0, n1, s->logits,
+                                     ready ? prefetch.rows : NULL,
+                                     ready ? prefetch.rows + (uint64_t)n0 * DS4_N_EMBD : NULL);
+        }
         const double t1 = now_sec();
         ready = false;
         bool reading = false;
-        if (ok && prefetch.rows && prompt->len - next > (int)cap) {
-            const uint32_t rest = (uint32_t)(prompt->len - next) - cap;
+        if (ok && !serial && prefetch.rows && (uint32_t)(prompt->len - next) > per &&
+            (uint32_t)(prompt->len - next) >= min_rows) {
+            const uint32_t rest = (uint32_t)(prompt->len - next) - per;
             prefetch.model = &e->model;
             prefetch.tokens = prompt->v + next;
-            prefetch.count = cap + (rest < cap ? rest : cap);
+            prefetch.count = per + (rest < per ? rest : per);
             memcpy(prefetch.ple_prev, g->ple_prev, sizeof(prefetch.ple_prev));
             prefetch.ok = false;
             prefetch.error = 0;
             reading = pthread_create(&prefetch.thread, NULL, qwen4_ple_prefetch_run, &prefetch) == 0;
         }
-        ok = qwen4_tp_pair_finish(g, s->logits) && ok;
+        if (!serial) ok = qwen4_tp_pair_finish(g, s->logits) && ok;
         if (reading) {
             if (pthread_join(prefetch.thread, NULL)) ds4_die("cannot join Qwen PLE prefetch");
             ready = prefetch.ok;
@@ -87259,8 +87293,7 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
         bool prefetch_ready = false;
         int prefill_rc = 0;
 #ifdef QWEN4_SPLIT_BUILD
-        if (s->qwen4_graph.tp_twins && !s->qwen4_graph.mtp_R && !s->sync_image_count &&
-            prompt->len - start > (int)s->qwen4_graph.cap_tokens)
+        if (s->qwen4_graph.tp_twins && !s->qwen4_graph.mtp_R && !s->sync_image_count && prompt->len - start > 1)
             start = qwen4_tp_prefill(s, prompt, start, err, errlen, &prefill_rc);
 #endif
         for (int i = start; prefill_rc == 0 && i < prompt->len;) {
