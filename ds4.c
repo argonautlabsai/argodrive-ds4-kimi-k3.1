@@ -64495,7 +64495,7 @@ enum {
 
 static bool qwen4_tpd_use(const ds4_qwen4_gpu_graph *g, uint32_t T, uint32_t what) {
     static int mask = -1;
-    if (mask < 0) mask = (int)qwen4_env_u32("DS4_QWEN4_TP_DECODE", 0u);
+    if (mask < 0) mask = (int)qwen4_env_u32("DS4_QWEN4_TP_DECODE", QWEN4_TPD_HEAD);   /* measured: only the head pays */
     return g_qwen4_tp2 && (mask & (int)what) && g->other_set && g->tier == 0 && !g->tp_active && T == 1u &&
            !g->ssd_streaming;
 }
@@ -64539,6 +64539,14 @@ static uint32_t qwen4_tpd_cut(uint64_t rows, uint32_t pct) {
     return (uint32_t)cut;
 }
 
+/* The helper's kernels write their rows straight into the first card's tensor (the cards have peer access), which
+ * saves the copy back and its launch; DS4_QWEN4_TPD_PEER=0 computes into the helper's own tensor and copies. */
+static bool qwen4_tpd_peer(void) {
+    static int peer = -1;
+    if (peer < 0) peer = qwen4_env_u32("DS4_QWEN4_TPD_PEER", 1u) != 0u;
+    return peer != 0;
+}
+
 /* o0 = w0 x (and o1 = w1 x when w1 is given) for one token: the first rows of each product on the first card, the
  * rest on the helper. x is sent to the helper's x_theirs; its rows come back into o0 / o1. */
 static bool qwen4_tpd_gemv2(const ds4_model *m, const ds4_gpu_tensor *x, ds4_gpu_tensor *x_theirs,
@@ -64547,13 +64555,15 @@ static bool qwen4_tpd_gemv2(const ds4_model *m, const ds4_gpu_tensor *x, ds4_gpu
     const uint32_t M0 = (uint32_t)w0->dim[1], c0 = qwen4_tpd_cut(M0, pct);
     const uint32_t M1 = w1 ? (uint32_t)w1->dim[1] : 0u, c1 = w1 ? qwen4_tpd_cut(M1, pct) : 0u;
     if (c0 >= M0 || (w1 && c1 >= M1)) return false;
+    const bool peer = qwen4_tpd_peer();
     bool ok = ds4_gpu_tp2_push(x_theirs, 0, x, 0, w0->dim[0] * sizeof(float)) != 0 && qwen4_tpd_to_helper();
-    ok = ok && qwen4_tpd_rows(m, w0, o0_theirs, x_theirs, c0, M0 - c0) &&
-         (!w1 || qwen4_tpd_rows(m, w1, o1_theirs, x_theirs, c1, M1 - c1)) &&
-         ds4_gpu_tp2_push(o0, (uint64_t)c0 * sizeof(float), o0_theirs, (uint64_t)c0 * sizeof(float),
-                          (uint64_t)(M0 - c0) * sizeof(float)) != 0 &&
-         (!w1 || ds4_gpu_tp2_push(o1, (uint64_t)c1 * sizeof(float), o1_theirs, (uint64_t)c1 * sizeof(float),
-                                  (uint64_t)(M1 - c1) * sizeof(float)) != 0);
+    ok = ok && qwen4_tpd_rows(m, w0, peer ? o0 : o0_theirs, x_theirs, c0, M0 - c0) &&
+         (!w1 || qwen4_tpd_rows(m, w1, peer ? o1 : o1_theirs, x_theirs, c1, M1 - c1)) &&
+         (peer ||
+          (ds4_gpu_tp2_push(o0, (uint64_t)c0 * sizeof(float), o0_theirs, (uint64_t)c0 * sizeof(float),
+                            (uint64_t)(M0 - c0) * sizeof(float)) != 0 &&
+           (!w1 || ds4_gpu_tp2_push(o1, (uint64_t)c1 * sizeof(float), o1_theirs, (uint64_t)c1 * sizeof(float),
+                                    (uint64_t)(M1 - c1) * sizeof(float)) != 0)));
     ok = qwen4_tpd_to_first(ok);
     return ok && qwen4_tpd_rows(m, w0, o0, x, 0, c0) && (!w1 || qwen4_tpd_rows(m, w1, o1, x, 0, c1)) &&
            qwen4_tpd_join();
@@ -64574,7 +64584,11 @@ static bool qwen4_tpd_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_
     ds4_gpu_tensor *part0 = ds4_gpu_tensor_view(g->part, 0, (uint64_t)n0 * E * fs);
     ds4_gpu_tensor *sel1 = ds4_gpu_tensor_view(o_sel, n0 * is, n1 * is);
     ds4_gpu_tensor *mid1 = ds4_gpu_tensor_view(o_mid, (uint64_t)n0 * F * fs, (uint64_t)(n1 + 1u) * F * fs);
-    ds4_gpu_tensor *part1 = ds4_gpu_tensor_view(o_part, (uint64_t)n0 * E * fs, (uint64_t)(n1 + 1u) * E * fs);
+    /* the experts' down rows come from many small blocks: written across the link they were slower (150.8 tok/s
+     * against 156.9 with a copy back, measured), so this piece always copies */
+    const bool peer = false;
+    ds4_gpu_tensor *part1 = ds4_gpu_tensor_view(peer ? g->part : o_part, (uint64_t)n0 * E * fs,
+                                                (uint64_t)(n1 + 1u) * E * fs);
     bool ok = sel0 && mid0 && part0 && sel1 && mid1 && part1 &&
         ds4_gpu_tp2_push(o_mixed, 0, g->mixed, 0, (uint64_t)E * fs) != 0 &&
         ds4_gpu_tp2_push(o_sel, 0, g->selected, 0, NS * is) != 0 && qwen4_tpd_to_helper();
@@ -64586,8 +64600,8 @@ static bool qwen4_tpd_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_
         ds4_gpu_qwen4_moe_down_tensor(part1, mid1, sel1, m->map, m->size, l->ffn_down_exps->abs_offset,
                                       l->ffn_down_exps->type, DS4_N_EXPERT, 1u, n1, F, E,
                                       l->ffn_down_shexp->abs_offset, l->ffn_down_shexp->type) != 0 &&
-        ds4_gpu_tp2_push(g->part, (uint64_t)n0 * E * fs, o_part, (uint64_t)n0 * E * fs,
-                         (uint64_t)(n1 + 1u) * E * fs) != 0;
+        (peer || ds4_gpu_tp2_push(g->part, (uint64_t)n0 * E * fs, o_part, (uint64_t)n0 * E * fs,
+                                  (uint64_t)(n1 + 1u) * E * fs) != 0);
     ok = qwen4_tpd_to_first(ok);
     ok = ok &&
         ds4_gpu_qwen4_moe_mid_tensor(mid0, g->mixed, sel0, m->map, m->size, l->ffn_gate_exps->abs_offset,
