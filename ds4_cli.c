@@ -681,6 +681,10 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
             "ds4: prefill: %.2f t/s, generation: %.2f t/s\n",
             prefill_s > 0.0 ? (double)prompt->len / prefill_s : 0.0,
             decode_s > 0.0 ? (double)generated / decode_s : 0.0);
+    /* Qwen3.8: the counts and times themselves, as the one-card path prints them (run scripts read this line) */
+    if (ds4_engine_is_qwen4(engine))
+        fprintf(stderr, "ds4: Qwen3.8 run: %d prompt tokens in %.3f s, %d generated in %.3f s\n",
+                prompt->len, prefill_s, generated, decode_s);
 
     ds4_session_free(session);
     return 0;
