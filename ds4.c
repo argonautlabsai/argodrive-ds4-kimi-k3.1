@@ -63028,7 +63028,65 @@ static bool qwen4_ngram_read_pooled(const ds4_model *m, const uint32_t *rows, si
 
 /* Bound sorting memory and I/O concurrency independently of context size.
  * Metal also overlaps the uncached rows of a single decode token. */
+static bool qwen4_ngram_read_rows(const ds4_model *m, const uint32_t *rows, size_t count, float *out);
+
+/* DS4_QWEN4_NGRAM_STATS=1: what the n-gram table is asked for and what the reads cost. Rows, distinct rows and
+ * distinct 4 KiB pages so far (how much a row cache in RAM or VRAM could ever serve), the wall time of a one-token
+ * read (what a generated token waits for when the reads are not hidden under GPU work) and of prompt batches. */
+static void qwen4_ngram_stats(const ds4_model *m, const uint32_t *rows, size_t count, double sec) {
+    enum { CAP = 1u << 22 };
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static uint32_t *seen_rows, *seen_pages;
+    static uint64_t n_rows, n_distinct, n_pages, small_calls, small_rows, big_calls, big_rows;
+    static double small_sec, big_sec;
+    const uint64_t row_bytes = m->ngram_tensor->dim[0] * 2u;
+    pthread_mutex_lock(&lock);
+    if (!seen_rows) {
+        seen_rows = xcalloc(CAP, sizeof(*seen_rows));
+        seen_pages = xcalloc(CAP, sizeof(*seen_pages));
+    }
+    for (size_t i = 0; i < count; i++) {
+        const uint32_t keys[2] = { rows[i] + 1u, (uint32_t)((uint64_t)rows[i] * row_bytes / 4096u) + 1u };
+        uint32_t *sets[2] = { seen_rows, seen_pages };
+        uint64_t *counts[2] = { &n_distinct, &n_pages };
+        for (int k = 0; k < 2; k++) {
+            if (*counts[k] >= CAP / 4u * 3u) continue;   /* set full: the count stops (said in the line below) */
+            uint32_t h = keys[k] * 2654435761u >> 10;
+            while (sets[k][h] && sets[k][h] != keys[k]) h = (h + 1u) & (CAP - 1u);
+            if (!sets[k][h]) { sets[k][h] = keys[k]; (*counts[k])++; }
+        }
+    }
+    n_rows += count;
+    bool print;
+    if (count < 256) {
+        small_calls++; small_rows += count; small_sec += sec;
+        print = small_calls % 64u == 0u;
+    } else {
+        big_calls++; big_rows += count; big_sec += sec;
+        print = big_calls % 8u == 0u;
+    }
+    if (print) fprintf(stderr,
+        "ds4: Qwen n-gram traffic: %" PRIu64 " rows asked for, %" PRIu64 " distinct (%.1f%%), %" PRIu64 " distinct 4 KiB pages%s; "
+        "one-token reads: %" PRIu64 " of %.1f rows, %.3f ms each; prompt batches: %" PRIu64 " rows, %.1f us per row\n",
+        n_rows, n_distinct, n_rows ? 100.0 * (double)n_distinct / (double)n_rows : 0.0, n_pages,
+        n_distinct >= CAP / 4u * 3u ? " (counts capped)" : "",
+        small_calls, small_calls ? (double)small_rows / (double)small_calls : 0.0,
+        small_calls ? 1e3 * small_sec / (double)small_calls : 0.0,
+        big_rows, big_rows ? 1e6 * big_sec / (double)big_rows : 0.0);
+    pthread_mutex_unlock(&lock);
+}
+
 static bool qwen4_ngram_read(const ds4_model *m, const uint32_t *rows, size_t count, float *out) {
+    static int stats = -1;
+    if (stats < 0) stats = getenv("DS4_QWEN4_NGRAM_STATS") != NULL;
+    if (!stats) return qwen4_ngram_read_rows(m, rows, count, out);
+    const double t0 = now_sec();
+    const bool ok = qwen4_ngram_read_rows(m, rows, count, out);
+    if (ok && count) qwen4_ngram_stats(m, rows, count, now_sec() - t0);
+    return ok;
+}
+
+static bool qwen4_ngram_read_rows(const ds4_model *m, const uint32_t *rows, size_t count, float *out) {
     if (!m || !m->ngram_tensor || m->ngram_fd < 0 || (count && (!rows || !out)) ||
         count > SIZE_MAX / (160u * sizeof(float))) {
         errno = EINVAL;
@@ -65926,6 +65984,9 @@ static int generate_qwen4_metal_argmax(
     ds4_log(stderr, DS4_LOG_TIMING, "ds4: Qwen3.8 prefill: %.2f t/s, generation: %.2f t/s\n",
             prefill_s > 0.0 ? (double)prompt->len / prefill_s : 0.0,
             decode_s > 0.0 ? (double)n_generated / decode_s : 0.0);
+    /* the counts and seconds behind the two rates, for harnesses that record a run */
+    fprintf(stderr, "ds4: Qwen3.8 run: %d prompt tokens in %.3f s, %d generated in %.3f s\n",
+            prompt->len, prefill_s, n_generated, decode_s);
     free(logits);
     qwen4_graph_free(g);
     free(g);
@@ -75702,7 +75763,8 @@ static bool ds4_session_greedy_splitkv_replay_exact(
 
 int ds4_session_eval_argmax(ds4_session *s, int token, char *err, size_t errlen) {
     if (!s) return -1;
-    if (ds4_session_is_cpu(s) || ds4_session_is_glm(s) || ds4_session_is_ds41(s)) {
+    /* Qwen3.8 (1 Dec 2026): its sessions have their own graph; on two cards the generation loop comes through here */
+    if (ds4_session_is_cpu(s) || ds4_session_is_glm(s) || ds4_session_is_ds41(s) || ds4_session_is_qwen4(s)) {
         if (ds4_session_eval(s, token, err, errlen) != 0) return -1;
         return ds4_session_argmax(s);
     }
@@ -76239,6 +76301,9 @@ int ds4_engine_generate_argmax(
                     "ds4: prefill: %.2f t/s, generation: %.2f t/s\n",
                     (t_prefill1 - t_prefill0) > 0.0 ? (double)prompt->len / (t_prefill1 - t_prefill0) : 0.0,
                     (t_decode1 - t_decode0) > 0.0 ? (double)n_generated / (t_decode1 - t_decode0) : 0.0);
+            if (ds4_model_is_qwen4())   /* as the one-card Qwen path prints it */
+                fprintf(stderr, "ds4: Qwen3.8 run: %d prompt tokens in %.3f s, %d generated in %.3f s\n",
+                        prompt->len, t_prefill1 - t_prefill0, n_generated, t_decode1 - t_decode0);
             ds4_session_free(s);
             return rc;
         }
