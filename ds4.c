@@ -63746,6 +63746,15 @@ static int qwen4_copy_mode(void) {
     return mode;
 }
 
+static int qwen4_copy_sampling(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("DS4_QWEN4_COPY_SAMPLING");
+        on = !(e && e[0] && (!strcmp(e, "0") || !strcmp(e, "off")));
+    }
+    return on;
+}
+
 /* The card that runs layer il (the output head runs with the last layer). */
 static int qwen4_layer_tier(uint32_t il) {
 #ifdef QWEN4_SPLIT_BUILD
@@ -98746,6 +98755,9 @@ fail:
  * card). It keeps the drafts that equal the model's own choice and continues from the first that does not, so the
  * answer is plain decoding's whatever was proposed. When a draft is turned down the recurrent state returns to the
  * block's start and the kept rows are run again.
+ * Under sampling (the caller samples the token it passes in and the one after a block) the drafts are kept by the same
+ * rule, as the predictor's drafts are by default: copied spans come out as greedy decoding would write them. With
+ * --mtp-exact-sampling no copy is drafted.
  * With the predictor (--mtp) both draft: a copy of two tokens or more is verified here, anything else goes to the
  * predictor's own cycle with its one draft. After a copy block the predictor's cache is cold over the block's rows but
  * the last three, which it runs with the tokens that followed them, so its next draft is ready.
@@ -99016,8 +99028,9 @@ static int ds4_session_qwen4_copy_cycle(ds4_session *s, int first_token, int max
             s->glm_mtp_have = 1;
         }
     }
+    /* the kept drafts join the drafter's context; the token after them is the caller's to choose (under sampling it
+     * need not be the first choice) and arrives with the next call (qwen4_copy_follow) */
     for (uint32_t j = 0; j < acc; j++) k3_copy_push(c, drafts[j]);
-    k3_copy_push(c, next);
     k3_copy_result(c, drafts, nd, acc, true, nd, now_sec() - t0);
     accepted[0] = first_token;
     for (uint32_t j = 0; j < acc; j++) accepted[1u + j] = drafts[j];
@@ -99934,13 +99947,21 @@ int ds4_session_eval_speculative(ds4_session *s, int first_token,
     }
     if (ds4_session_is_qwen4(s)) {
 #ifdef DS4_HAS_QWEN4_GPU
+        /* Sampling. Drafts copied from the context are kept while they are the model's first choice and the caller
+         * samples the token after them, the rule the predictor's drafts follow by default ("accepting
+         * target-matching greedy drafts directly"). With --mtp-exact-sampling, which keeps the ordinary temperature
+         * distribution, none is drafted; DS4_QWEN4_COPY_SAMPLING=0 also keeps them to greedy decoding. */
+        if (s->qwen4_graph_ready && qwen4_copy_mode() && !s->engine->dspark_exact_sampling && qwen4_copy_sampling()) {
+            const int n = ds4_session_qwen4_copy_cycle(s, first_token, max_tokens, accepted, accepted_cap, err, errlen);
+            if (n != 0) return n;
+        }
         if (s->engine->glm_mtp && DS4_N_NEXTN_PREDICT != 0 && s->qwen4_graph_ready) {
             return ds4_session_qwen4_spec_cycle(s, first_token, temperature, top_k, top_p, min_p, rng,
                                                 s->engine->dspark_exact_sampling,
                                                 accepted, accepted_cap, err, errlen);
         }
 #endif
-        s->qwen4_copy_hold = true;   /* sampling: no drafts kept by first choice */
+        s->qwen4_copy_hold = true;   /* the plain evaluation below goes through the greedy entry: no drafts there */
         const int n_plain = ds4_session_eval_speculative_argmax(
             s, first_token, max_tokens, eos_token,
             accepted, accepted_cap, err, errlen);
