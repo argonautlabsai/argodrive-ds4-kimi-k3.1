@@ -80170,7 +80170,8 @@ static bool ds4_engine_configure_streaming_auto_cache(ds4_engine *e, int ctx_siz
         return true;
     }
     if (!ds4_backend_supports_streaming_auto_cache(e->backend) &&
-        !(e->backend == DS4_BACKEND_CUDA && DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41)) {
+        !(e->backend == DS4_BACKEND_CUDA &&
+          (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 || ds4_model_is_qwen4()))) {   /* Qwen3.8: else no cache at all */
         return true;
     }
 
@@ -85791,7 +85792,10 @@ void ds4_engine_streaming_preload(ds4_engine *e) {
     static bool done;
     const char *seed_vram = getenv("DS4_CUDA_VRAM_TIER_LOAD"), *seed_ram = getenv("DS4_CUDA_HOST_TIER_LOAD");
     const int cut = g_ds41_split_cut;
-    if (done || !e || cut <= 0 || !e->ssd_streaming || DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41 ||
+    /* Qwen3.8 (1 Dec 2026): the same lists and the same RAM tier, on one card too (cut 0: the one card's cache) */
+    const bool qwen = ds4_model_is_qwen4();
+    if (done || !e || !e->ssd_streaming || (qwen ? cut < 0 : cut <= 0) ||
+        (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41 && !qwen) ||
         !((seed_vram && seed_vram[0]) || (seed_ram && seed_ram[0]))) return;
     done = true;
     const double t0 = now_sec();
@@ -85805,7 +85809,7 @@ void ds4_engine_streaming_preload(ds4_engine *e) {
             (void)ds4_gpu_synchronize();
         }
     }
-    for (int tier = 0; tier < 2; tier++) {
+    for (int tier = 0; tier < (cut > 0 ? 2 : 1); tier++) {
         const uint32_t il = tier == 0 ? 0u : (uint32_t)cut;
         const ds4_layer_weights *l = &e->weights.layer[il];
         if (!l->ffn_gate_exps || !l->ffn_down_exps || ds4_gpu_set_current_device(tier) != 0) continue;
@@ -85823,7 +85827,8 @@ void ds4_engine_streaming_preload(ds4_engine *e) {
         (void)ds4_gpu_synchronize();
     }
     (void)ds4_gpu_set_current_device(0);
-    fprintf(stderr, "ds4: SSD streaming split: caches built and rankings loaded in %.1f s\n", now_sec() - t0);
+    fprintf(stderr, "ds4: SSD streaming%s: caches built and rankings loaded in %.1f s\n", cut > 0 ? " split" : "",
+            now_sec() - t0);
 #else
     (void)e;
 #endif

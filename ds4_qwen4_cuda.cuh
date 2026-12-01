@@ -7655,8 +7655,10 @@ extern "C" int ds4_gpu_qwen4_moe_stream_tensor(ds4_gpu_tensor *mid, ds4_gpu_tens
             sd = weight(table->model_map, table->model_size, sdo, row_bytes(sdt, M) * K);
             if (!sg || !su || !sd) return 0;
         }
+        /* as the resident gate/up launch: it also warms L2 with the shared down matrix */
         return moe_mv_dispatch((float *)mid->ptr, (const float *)x->ptr, c.slot_selected_ptr, c.gate_ptr, c.up_ptr,
-                               sg, su, gate_type, st, c.compact_count, T, NS, K, M, false) &&
+                               sg, su, gate_type, st, c.compact_count, T, NS, K, M, false,
+                               sd, sd ? row_bytes(sdt, M) * K : 0) &&
                moe_mv_dispatch((float *)part->ptr, (const float *)mid->ptr, c.slot_selected_ptr, c.down_ptr, NULL,
                                sd, NULL, down_type, sdt, c.compact_count, T, NS, M, K, true);
     }
