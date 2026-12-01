@@ -83103,8 +83103,11 @@ static int ds4_engine_open_internal(ds4_engine **out,
     }
     config_validate_model(&e->model);
     /* the model family is known from here on */
+    /* Qwen3.8 on two cards (the layer split or both cards on the prompt, 1 Dec 2026): the encoder runs on the first
+     * card (ds4_engine_vision_encode_image) and the image rows are staged like text rows on whichever card runs them */
     if (opt->vision_path && opt->vision_path[0] && opt->backend == DS4_BACKEND_CUDA && gpu_cfg &&
-        gpu_cfg->n_gpus > 1 && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41) {
+        gpu_cfg->n_gpus > 1 && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41 &&
+        !(ds4_model_is_qwen4() && engine_stream_split_cut(e, gpu_cfg) > 0)) {
         fprintf(stderr, "ds4: GLM-5.3 CUDA/ROCm vision currently requires one GPU\n");
         ds4_engine_close(e);
         *out = NULL;
