@@ -99753,7 +99753,11 @@ static int ds4_session_qwen4_copy_cycle(ds4_session *s, int first_token, int max
     if (g->cap_tokens < want + 1u) want = g->cap_tokens ? g->cap_tokens - 1u : 0u;
     if (pos + want + 1u > g->ctx_cap) want = g->ctx_cap > pos + 1u ? g->ctx_cap - pos - 1u : 0u;
     static int oracle_rows = -1;
-    if (oracle_rows < 0) oracle_rows = (int)qwen4_env_u32("DS4_QWEN4_ORACLE_ROWS", 0u);
+    if (oracle_rows < 0) {
+        const char *e = getenv("DS4_QWEN4_ORACLE_ROWS");
+        const long n = e && e[0] ? strtol(e, NULL, 10) : 0;
+        oracle_rows = n >= 2 ? (int)(n > 1024 ? 1024 : n) : 0;
+    }
     const bool oracle = oracle_rows >= 2 && !mtp;
     int drafts[K3_COPY_MAXD];
     uint32_t nd = 0;
