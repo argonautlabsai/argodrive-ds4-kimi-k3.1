@@ -47374,6 +47374,35 @@ __global__ static void pair_send_kernel(W *d0, const W *s0, uint32_t n0, W *d1, 
     }
 }
 
+/* Diagnostics (DS4_QWEN4_LAYER_TRACE, 2 Dec 2026): timed points on the current card's queue, to see where a prompt
+ * chunk's time goes on the card's own clock. A point is a driver event with timing on; _begin drains the card's queue
+ * and records point 0, and _ms gives a later point's time since then. Not on any path unless the switch is set. */
+enum { CUDA_TRACE_POINTS = 256 };
+static cudaEvent_t g_trace_ev[2][CUDA_TRACE_POINTS];
+
+extern "C" int ds4_gpu_trace_point(uint32_t idx) {
+    const int t = g_stream_tier;
+    if (t < 0 || t > 1 || idx >= CUDA_TRACE_POINTS) return 0;
+    if (!g_trace_ev[t][idx] && !cuda_ok(cudaEventCreate(&g_trace_ev[t][idx]), "trace point")) return 0;
+    return cuda_ok(cudaEventRecord(g_trace_ev[t][idx], cuda_decode_stream()), "trace point record");
+}
+
+extern "C" int ds4_gpu_trace_begin(void) {
+    return cuda_ok(cudaStreamSynchronize(cuda_decode_stream()), "trace begin") && ds4_gpu_trace_point(0);
+}
+
+/* the current card: its clock at point idx in ms since its point 0; negative when the point has not been reached */
+extern "C" float ds4_gpu_trace_ms(uint32_t idx) {
+    const int t = g_stream_tier;
+    float ms = -1.0f;
+    if (t < 0 || t > 1 || idx >= CUDA_TRACE_POINTS || !g_trace_ev[t][0] || !g_trace_ev[t][idx]) return -1.0f;
+    if (cudaEventElapsedTime(&ms, g_trace_ev[t][0], g_trace_ev[t][idx]) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -1.0f;
+    }
+    return ms;
+}
+
 extern "C" int ds4_gpu_tp2_push(ds4_gpu_tensor *dst, uint64_t dst_off, const ds4_gpu_tensor *src, uint64_t src_off,
                                 uint64_t bytes);
 
@@ -47457,11 +47486,29 @@ __global__ static void tp2_copy4_kernel(uint32_t *dst, const uint32_t *src, uint
         dst[i] = src[i];
 }
 
+/* bytes from s (this card) to d by a kernel of this card, in at most `most` blocks of 256 threads */
+static int tp2_push_by_kernel(char *d, const char *s, uint64_t bytes, cudaStream_t st, uint64_t most) {
+    if (!((uintptr_t)d & 15u) && !((uintptr_t)s & 15u) && !(bytes & 15u)) {
+        const uint64_t n = bytes / 16u;
+        const uint32_t blocks = (uint32_t)std::min<uint64_t>((n + 255u) / 256u, most);
+        tp2_copy16_kernel<<<blocks, 256, 0, st>>>((uint4 *)d, (const uint4 *)s, n);
+    } else {
+        const uint64_t n = bytes / 4u;
+        const uint32_t blocks = (uint32_t)std::min<uint64_t>((n + 255u) / 256u, most);
+        tp2_copy4_kernel<<<blocks, 256, 0, st>>>((uint32_t *)d, (const uint32_t *)s, n);
+    }
+    return cuda_ok(cudaGetLastError(), "tp2 push");
+}
+
+static int tp2_push_range_ok(const ds4_gpu_tensor *dst, uint64_t dst_off, const ds4_gpu_tensor *src, uint64_t src_off,
+                             uint64_t bytes) {
+    return dst && src && dst->ptr && src->ptr && dst_off <= dst->bytes && bytes <= dst->bytes - dst_off &&
+           src_off <= src->bytes && bytes <= src->bytes - src_off && !(bytes & 3u) && !(dst_off & 3u) && !(src_off & 3u);
+}
+
 extern "C" int ds4_gpu_tp2_push(ds4_gpu_tensor *dst, uint64_t dst_off, const ds4_gpu_tensor *src, uint64_t src_off,
                                 uint64_t bytes) {
-    if (!dst || !src || !dst->ptr || !src->ptr || dst_off > dst->bytes || bytes > dst->bytes - dst_off ||
-        src_off > src->bytes || bytes > src->bytes - src_off || (bytes & 3u) || (dst_off & 3u) || (src_off & 3u))
-        return 0;
+    if (!tp2_push_range_ok(dst, dst_off, src, src_off, bytes)) return 0;
     if (!bytes) return 1;
     char *d = (char *)dst->ptr + dst_off;
     const char *s = (const char *)src->ptr + src_off;
@@ -47471,16 +47518,22 @@ extern "C" int ds4_gpu_tp2_push(ds4_gpu_tensor *dst, uint64_t dst_off, const ds4
         return cuda_ok(cudaMemcpyPeerAsync(d, g_gpu[dd].device_id, s, g_gpu[sd].device_id, (size_t)bytes, st),
                        "tp2 peer copy");
     }
-    if (!((uintptr_t)d & 15u) && !((uintptr_t)s & 15u) && !(bytes & 15u)) {
-        const uint64_t n = bytes / 16u;
-        const uint32_t blocks = (uint32_t)std::min<uint64_t>((n + 255u) / 256u, 64u);
-        tp2_copy16_kernel<<<blocks, 256, 0, st>>>((uint4 *)d, (const uint4 *)s, n);
-    } else {
-        const uint64_t n = bytes / 4u;
-        const uint32_t blocks = (uint32_t)std::min<uint64_t>((n + 255u) / 256u, 64u);
-        tp2_copy4_kernel<<<blocks, 256, 0, st>>>((uint32_t *)d, (const uint32_t *)s, n);
-    }
-    return cuda_ok(cudaGetLastError(), "tp2 push");
+    return tp2_push_by_kernel(d, s, bytes, st, 64u);
+}
+
+/* As ds4_gpu_tp2_push, by a kernel of the sending card whatever the size (2 Dec 2026). The copy engine's peer copy
+ * takes its place in BOTH cards' queues, in the order the host issued it: the receiving card stops at it until the
+ * sending card gets there, and what the receiver's host thread queues afterwards waits behind it. With two host
+ * threads feeding two cards that ties each card to how far the other's thread has run ahead (measured on a pair of
+ * 8,192-row chunks: the cards stood for 0.2 to 0.5 s of 1.9 to 2.2 s). A kernel writing through the peer mapping
+ * is in the sender's queue only, so the receiver must order itself: it waits for a mark the sender records after the
+ * copy (ds4_gpu_pair_mark / _wait), or for the sender's queue to drain. Large copies take up to 1024 blocks. */
+extern "C" int ds4_gpu_tp2_push_kernel(ds4_gpu_tensor *dst, uint64_t dst_off, const ds4_gpu_tensor *src,
+                                       uint64_t src_off, uint64_t bytes) {
+    if (!tp2_push_range_ok(dst, dst_off, src, src_off, bytes)) return 0;
+    if (!bytes) return 1;
+    return tp2_push_by_kernel((char *)dst->ptr + dst_off, (const char *)src->ptr + src_off, bytes, cuda_decode_stream(),
+                              bytes >= ((uint64_t)4 << 20) ? 1024u : 64u);
 }
 
 __global__ static void tp2_rows_kernel(float *a, float *b, uint32_t dst_stride, const float *src, uint32_t src_stride,

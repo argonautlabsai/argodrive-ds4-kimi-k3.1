@@ -553,9 +553,19 @@ size_t ds4_gpu_ngram_vram_fetch(const uint32_t *rows, size_t count, float *out, 
 void ds4_gpu_ngram_vram_status(uint64_t *held, uint64_t *loaded, uint64_t *served);
 void ds4_gpu_ngram_vram_times(double *card, int max_cards, double *copy, double *change, uint64_t *calls);
 void ds4_gpu_ngram_vram_close(void);
+/* CUDA diagnostics (DS4_QWEN4_LAYER_TRACE): timed points on the current card's queue. _begin drains the queue and
+ * records point 0; _point records point idx (1..255) after the work queued so far; _ms is the card's clock at a point
+ * in ms since point 0 (negative: not reached). */
+int ds4_gpu_trace_begin(void);
+int ds4_gpu_trace_point(uint32_t idx);
+float ds4_gpu_trace_ms(uint32_t idx);
 /* bytes from src (this card) into dst (the other card, or this one); a kernel, or the copy engine when large */
 int ds4_gpu_tp2_push(ds4_gpu_tensor *dst, uint64_t dst_off, const ds4_gpu_tensor *src, uint64_t src_off,
                      uint64_t bytes);
+/* the same by a kernel of the sending card whatever the size: nothing enters the receiving card's queue, so the
+ * receiver waits for a mark recorded after the copy, or for the sender's queue to drain */
+int ds4_gpu_tp2_push_kernel(ds4_gpu_tensor *dst, uint64_t dst_off, const ds4_gpu_tensor *src, uint64_t src_off,
+                            uint64_t bytes);
 /* rows x cols floats from src (row stride src_stride) into a and b (either may be NULL; row stride dst_stride),
  * offsets in floats */
 int ds4_gpu_tp2_rows(ds4_gpu_tensor *a, ds4_gpu_tensor *b, uint64_t dst_off, uint32_t dst_stride,
