@@ -2399,8 +2399,13 @@ __device__ __forceinline__ void l2_prefetch(const void *p, unsigned bytes) {
 __global__ void moe_gate_up_q4k(float *out, const float *x, const int *selected,
         const char *w0, const char *w1, const char *sh0, const char *sh1,
         unsigned NE, unsigned NS, unsigned stride, unsigned K, unsigned M, uint64_t rb, uint64_t srb,
-        const char *pd, uint64_t pdb) {
-    if (pd && blockIdx.y == NS && !blockIdx.z && !threadIdx.x && blockIdx.x * 4 < M) {
+        const char *pd, uint64_t pdb, unsigned item0, unsigned windowed) {
+    /* windowed (two cards on one step): the launch covers the (row, slot) pairs item0 .. item0 + gridDim.y - 1,
+     * counted row by row with the shared expert as each row's last slot; otherwise slots along y, rows along z.
+     * A pair's arithmetic does not depend on which launch runs it. */
+    const unsigned item = blockIdx.y + item0;
+    const unsigned slot = windowed ? item % stride : blockIdx.y, t = windowed ? item / stride : blockIdx.z;
+    if (pd && slot == NS && (windowed ? blockIdx.y < stride : !blockIdx.z) && !threadIdx.x && blockIdx.x * 4 < M) {
         const unsigned r0 = blockIdx.x * 4, nr = min(4u, M - r0);
         l2_prefetch(sh0 + r0 * srb, (unsigned)(nr * srb));
         l2_prefetch(sh1 + r0 * srb, (unsigned)(nr * srb));
@@ -2408,7 +2413,7 @@ __global__ void moe_gate_up_q4k(float *out, const float *x, const int *selected,
         if (at < pdb) l2_prefetch(pd + at, (unsigned)min(chunk, pdb - at));
     }
     pdl_enter();
-    const unsigned row = blockIdx.x * 4 + threadIdx.x / 32, slot = blockIdx.y, t = blockIdx.z, lane = threadIdx.x & 31;
+    const unsigned row = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x & 31;
     if (row >= M) return;
     const uint64_t pair = (uint64_t)t * stride + slot;
     const float *xt = x + (uint64_t)t * K;
@@ -2516,7 +2521,7 @@ __global__ void moe_down_mxfp4(float *out, const float *x, const int *selected,
  * are those of moe_down_mxfp4, so the results are identical. */
 __global__ void __launch_bounds__(128, 10) moe_down_mxfp4_lat(float *out, const float *x, const int *selected,
         const char *w0, const char *sh0, unsigned NE, unsigned NS, unsigned stride,
-        unsigned K, unsigned M, uint64_t rb, uint64_t srb) {
+        unsigned K, unsigned M, uint64_t rb, uint64_t srb, unsigned item0, unsigned windowed) {
     pdl_enter();
     extern __shared__ __align__(16) unsigned moe_stage[];
     __shared__ float lut[16];
@@ -2527,8 +2532,10 @@ __global__ void __launch_bounds__(128, 10) moe_down_mxfp4_lat(float *out, const 
     }
     __syncthreads();
     const unsigned lane = threadIdx.x & 31, warp = threadIdx.x / 32, rw = (unsigned)(rb / 4);
-    const unsigned row0 = (blockIdx.x * 4 + warp) * 2, t = blockIdx.z;
-    const unsigned slot = stride > NS ? (blockIdx.y ? blockIdx.y - 1 : NS) : blockIdx.y;
+    /* windowed: the pairs item0 .. item0 + gridDim.y - 1 in pair order, as in moe_gate_up_q4k */
+    const unsigned item = blockIdx.y + item0;
+    const unsigned row0 = (blockIdx.x * 4 + warp) * 2, t = windowed ? item / stride : blockIdx.z;
+    const unsigned slot = windowed ? item % stride : stride > NS ? (blockIdx.y ? blockIdx.y - 1 : NS) : blockIdx.y;
     if (row0 >= M) return;
     const unsigned rows = min(2u, M - row0), words = rows * rw;
     const uint64_t pair = (uint64_t)t * stride + slot;
@@ -2678,9 +2685,14 @@ __global__ void moe_grouped(float *out, const float *x, const int *selected,
 static int moe_mv_dispatch(float *out, const float *x, const int *sel,
         const char *w0, const char *w1, const char *s0, const char *s1,
         unsigned type, unsigned st, unsigned NE, unsigned T, unsigned NS, unsigned K, unsigned M, bool down,
-        const char *pd = NULL, uint64_t pdb = 0, bool ref = false) {
+        const char *pd = NULL, uint64_t pdb = 0, bool ref = false, unsigned item0 = 0, unsigned items = 0,
+        bool probe = false) {
     const uint64_t rb = expert_row_bytes(type, K), srb = row_bytes(st, K);
-    const dim3 grid((M + 3) / 4, NS + (st != UINT_MAX), T);
+    /* items > 0: the (row, slot) pairs item0 .. item0+items-1 only (two cards on one step), which the two decode
+     * kernels below can do; 0 is returned without a launch where they do not apply. probe: no launch at all, 1 where
+     * such a call would run. */
+    const unsigned win = items ? 1u : 0u;
+    const dim3 grid((M + 3) / 4, win ? items : NS + (st != UINT_MAX), win ? 1u : T);
     const unsigned stride = NS + (st != UINT_MAX);
     const bool xa = !((uintptr_t)x & 15), sha = st == UINT_MAX || (st == 8 && !(K % 128) && !((uintptr_t)s0 & 1) && !(srb & 1));
     if (xa && sha && !down && type == 12 && !(K % 256) && !(rb & 15) &&
@@ -2688,21 +2700,26 @@ static int moe_mv_dispatch(float *out, const float *x, const int *sel,
         /* the shared-expert L2 prefetch needs 16-byte rows and ranges */
         const bool pf = pd && st == 8 && !(srb & 15) && !((uintptr_t)s0 & 15) && !((uintptr_t)s1 & 15) &&
             !((uintptr_t)pd & 15) && !(pdb & 15) && 4 * srb < (1u << 20);
+        if (probe) return 1;
         launch(moe_gate_up_q4k, grid, 128, 0, out, x, sel, w0, w1, s0, s1, NE, NS, stride, K, M, rb, srb,
-               pf ? pd : (const char *)NULL, pf ? pdb : (uint64_t)0);
+               pf ? pd : (const char *)NULL, pf ? pdb : (uint64_t)0, item0, win);
         return launched();
     }
     if (xa && sha && down && type == 39 && !(K % 32) && !(rb & 3) && rb <= 4096 &&
         !((uintptr_t)w0 & 3)) {
-        const dim3 g2((M + 7) / 8, grid.y, T);
+        const dim3 g2((M + 7) / 8, grid.y, grid.z);
         const size_t smem = (size_t)4 * (2 * (rb / 4) + 1) * 4;
         /* ref (tests) keeps the original kernel as the byte-exact reference. */
-        if (rb <= 384 && K <= 768 && !ref)
-            launch(moe_down_mxfp4_lat, g2, 128, smem, out, x, sel, w0, s0, NE, NS, stride, K, M, rb, srb);
-        else
+        if (rb <= 384 && K <= 768 && !ref) {
+            if (probe) return 1;
+            launch(moe_down_mxfp4_lat, g2, 128, smem, out, x, sel, w0, s0, NE, NS, stride, K, M, rb, srb, item0, win);
+        } else {
+            if (win || probe) return 0;
             launch(moe_down_mxfp4, g2, 128, smem, out, x, sel, w0, s0, NE, NS, stride, K, M, rb, srb);
+        }
         return launched();
     }
+    if (win || probe) return 0;
 #define QWEN_MOE_SH(TYPE, SH) \
     if (down) launch(moe_mv<TYPE, true, SH>, grid, 128, 0, out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb); \
     else launch(moe_mv<TYPE, false, SH>, grid, 128, 0, out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb)
@@ -7523,6 +7540,47 @@ extern "C" int ds4_gpu_qwen4_moe_down_tensor(ds4_gpu_tensor *part, const ds4_gpu
         uint32_t type, uint32_t NE, uint32_t T, uint32_t NS, uint32_t K, uint32_t M,
         uint64_t so, uint32_t st) {
     return qwen4_moe_down(part, mid, sel, map, size, off, type, NE, T, NS, K, M, so, st, false);
+}
+
+/* Two cards on one step: the (row, slot) pairs item0 .. item0+items-1 of the gate/up launch (mid) and of the down
+ * launch (part), on the whole step's tensors (mid [T][NS+1][M], part [T][NS+1][M]); pairs are counted row by row
+ * with the shared expert as each row's last slot. The shared expert must be given (st). Returns 0 without a launch
+ * where the decode kernels that take a window do not apply. probe != 0: launch nothing, return 1 where both launches
+ * would run on the card at work (the caller then splits another way). */
+extern "C" int ds4_gpu_qwen4_moe_mid_items_tensor(ds4_gpu_tensor *mid, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *sel, const void *map, uint64_t size, uint64_t go, uint64_t uo,
+        uint32_t type, uint32_t NE, uint32_t T, uint32_t NS, uint32_t K, uint32_t M,
+        uint64_t sgo, uint64_t suo, uint32_t st, uint64_t sdo, uint32_t sdt, uint32_t item0, uint32_t items,
+        int probe) {
+    using namespace qwen4_cuda;
+    const unsigned NO = NS + 1u;
+    if (!T || !NE || !NS || !K || !M || st == UINT_MAX || !items || (uint64_t)item0 + items > (uint64_t)T * NO ||
+        !tensor(mid, (uint64_t)T*NO*M*4) || !tensor(x, (uint64_t)T*K*4) || !tensor(sel, (uint64_t)T*NS*4)) return 0;
+    const uint64_t bytes = expert_row_bytes(type, K)*M*NE, sb = row_bytes(st, K)*M;
+    const char *g = weight(map,size,go,bytes), *u = weight(map,size,uo,bytes);
+    const char *sg = weight(map,size,sgo,sb), *su = weight(map,size,suo,sb);
+    if (!g || !u || !sg || !su) return 0;
+    /* the shared down matrix is asked into L2 only by a window that holds a shared pair */
+    const bool has_shared = (item0 + items) / NO > item0 / NO;
+    const uint64_t pdb = has_shared && sdt != UINT32_MAX ? row_bytes(sdt, M)*K : 0;
+    const char *pd = pdb ? weight(map,size,sdo,pdb) : NULL;
+    return moe_mv_dispatch((float *)mid->ptr,(const float *)x->ptr,(const int *)sel->ptr,
+                           g,u,sg,su,type,st,NE,T,NS,K,M,false,pd,pd ? pdb : 0,false,item0,items,probe != 0);
+}
+
+extern "C" int ds4_gpu_qwen4_moe_down_items_tensor(ds4_gpu_tensor *part, const ds4_gpu_tensor *mid,
+        const ds4_gpu_tensor *sel, const void *map, uint64_t size, uint64_t off,
+        uint32_t type, uint32_t NE, uint32_t T, uint32_t NS, uint32_t K, uint32_t M,
+        uint64_t so, uint32_t st, uint32_t item0, uint32_t items, int probe) {
+    using namespace qwen4_cuda;
+    const unsigned NO = NS + 1u;
+    if (!T || !NE || !NS || !K || !M || st == UINT_MAX || !items || (uint64_t)item0 + items > (uint64_t)T * NO ||
+        !tensor(part,(uint64_t)T*NO*M*4) || !tensor(mid,(uint64_t)T*NO*K*4) || !tensor(sel,(uint64_t)T*NS*4)) return 0;
+    const char *w = weight(map,size,off,expert_row_bytes(type,K)*M*NE);
+    const char *sw = weight(map,size,so,row_bytes(st,K)*M);
+    if (!w || !sw) return 0;
+    return moe_mv_dispatch((float *)part->ptr,(const float *)mid->ptr,(const int *)sel->ptr,
+                           w,NULL,sw,NULL,type,st,NE,T,NS,K,M,true,NULL,0,false,item0,items,probe != 0);
 }
 
 /* Tests only: moe_down_tensor with the original MXFP4 down kernel. */

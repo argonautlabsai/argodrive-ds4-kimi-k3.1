@@ -64866,6 +64866,94 @@ static bool qwen4_tpd_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_
     ds4_gpu_tensor_free(sel0);
     return ok;
 }
+
+/* The experts of a step shared between the cards by weight bytes, not by whole rows or a fixed slot count. A step of
+ * T rows runs T * 11 (row, slot) pairs, each row's shared expert last; the first card takes the pairs from the start
+ * until it holds DS4_QWEN4_TPD_MOE_PCT percent (default 50) of the step's expert bytes (a shared expert weighs
+ * about two routed ones), the helper the rest, each in one gate/up and one down launch over its window of pairs
+ * (ds4_gpu_qwen4_moe_*_items_tensor). One row: six routed experts on the first card. Three rows (the MTP verify
+ * rows): the first row and six experts of the second, where the split by rows left the first card two rows of
+ * three while the helper stood idle (60% of the time, measured). DS4_QWEN4_TPD_MOE_ITEMS=0: the splits above. */
+static uint32_t qwen4_tpd_moe_cut(const ds4_layer_weights *l, uint32_t T) {
+    static int pct = -1;
+    if (pct < 0) pct = (int)qwen4_env_u32("DS4_QWEN4_TPD_MOE_PCT", 50u);
+    const uint32_t NS = DS4_N_EXPERT_USED, NO = NS + 1u;
+    const uint64_t routed = (l->ffn_gate_exps->bytes + l->ffn_up_exps->bytes + l->ffn_down_exps->bytes) / DS4_N_EXPERT;
+    const uint64_t shared = l->ffn_gate_shexp->bytes + l->ffn_up_shexp->bytes + l->ffn_down_shexp->bytes;
+    const uint64_t total = (uint64_t)T * ((uint64_t)NS * routed + shared);
+    const uint64_t want = total / 100u * (uint64_t)(pct < 5 ? 5 : pct > 95 ? 95 : pct);
+    uint64_t have = 0;
+    uint32_t cut = 0;
+    while (cut + 1u < T * NO && have < want) {
+        have += cut % NO == NS ? shared : routed;
+        cut++;
+    }
+    return cut ? cut : 1u;
+}
+
+/* Whether both cards can run a window of this layer's pairs (decided once a layer and row count: the kernels that
+ * take a window are the decode kernels of Q4_K gate/up and MXFP4 down rows; another file may not have them). */
+static bool qwen4_tpd_moe_items_ok(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l, uint32_t T) {
+    enum { SLOTS = 64 };
+    static const ds4_layer_weights *seen[SLOTS];
+    static uint8_t seen_ok[SLOTS];   /* bit t-1 set once probed for t rows (t <= 3), bit 4+t-1 its answer */
+    static int on = -1;
+    if (on < 0) on = qwen4_env_u32("DS4_QWEN4_TPD_MOE_ITEMS", 1u) != 0u;
+    if (!on || T < 1u || T > 3u) return false;
+    uint32_t i = 0;
+    while (i < SLOTS && seen[i] && seen[i] != l) i++;
+    if (i == SLOTS) return false;
+    seen[i] = l;
+    const uint8_t asked = (uint8_t)(1u << (T - 1u)), yes = (uint8_t)(16u << (T - 1u));
+    if (seen_ok[i] & asked) return (seen_ok[i] & yes) != 0;
+    const uint32_t NS = DS4_N_EXPERT_USED, E = DS4_N_EMBD, F = DS4_N_FF_EXP, n = T * (NS + 1u);
+    bool ok = true;
+    for (int card = 0; card < 2 && ok; card++) {
+        ds4_gpu_tensor *x = card ? g->other_set[QWEN4_SET_mixed] : g->mixed;
+        ds4_gpu_tensor *sel = card ? g->other_set[QWEN4_SET_selected] : g->selected;
+        ds4_gpu_tensor *mid = card ? g->other_set[QWEN4_SET_mid] : g->mid;
+        ds4_gpu_tensor *part = card ? g->other_set[QWEN4_SET_part] : g->part;
+        ok = ds4_gpu_set_current_device(card) == 0 &&
+             ds4_gpu_qwen4_moe_mid_items_tensor(mid, x, sel, m->map, m->size, l->ffn_gate_exps->abs_offset,
+                 l->ffn_up_exps->abs_offset, l->ffn_gate_exps->type, DS4_N_EXPERT, T, NS, E, F,
+                 l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset, l->ffn_gate_shexp->type,
+                 l->ffn_down_shexp->abs_offset, l->ffn_down_shexp->type, 0u, n, 1) == 1 &&
+             ds4_gpu_qwen4_moe_down_items_tensor(part, mid, sel, m->map, m->size, l->ffn_down_exps->abs_offset,
+                 l->ffn_down_exps->type, DS4_N_EXPERT, T, NS, F, E, l->ffn_down_shexp->abs_offset,
+                 l->ffn_down_shexp->type, 0u, n, 1) == 1;
+    }
+    if (ds4_gpu_set_current_device(0) != 0) ok = false;
+    seen_ok[i] |= (uint8_t)(asked | (ok ? yes : 0u));
+    return ok;
+}
+
+static bool qwen4_tpd_moe_items(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l, uint32_t T) {
+    const uint32_t NS = DS4_N_EXPERT_USED, NO = NS + 1u, E = DS4_N_EMBD, F = DS4_N_FF_EXP;
+    const uint32_t n = T * NO, cut = qwen4_tpd_moe_cut(l, T);
+    ds4_gpu_tensor *o_mixed = g->other_set[QWEN4_SET_mixed], *o_sel = g->other_set[QWEN4_SET_selected];
+    ds4_gpu_tensor *o_mid = g->other_set[QWEN4_SET_mid], *o_part = g->other_set[QWEN4_SET_part];
+    const uint64_t fs = sizeof(float), is = sizeof(int32_t), back = (uint64_t)cut * E * fs;
+    bool ok = qwen4_tpd_send_helper(o_mixed, 0, g->mixed, 0, (uint64_t)T * E * fs,
+                                    o_sel, 0, g->selected, 0, (uint64_t)T * NS * is);
+    ok = ok &&
+        ds4_gpu_qwen4_moe_mid_items_tensor(o_mid, o_mixed, o_sel, m->map, m->size, l->ffn_gate_exps->abs_offset,
+            l->ffn_up_exps->abs_offset, l->ffn_gate_exps->type, DS4_N_EXPERT, T, NS, E, F,
+            l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset, l->ffn_gate_shexp->type,
+            l->ffn_down_shexp->abs_offset, l->ffn_down_shexp->type, cut, n - cut, 0) != 0 &&
+        ds4_gpu_qwen4_moe_down_items_tensor(o_part, o_mid, o_sel, m->map, m->size, l->ffn_down_exps->abs_offset,
+            l->ffn_down_exps->type, DS4_N_EXPERT, T, NS, F, E, l->ffn_down_shexp->abs_offset,
+            l->ffn_down_shexp->type, cut, n - cut, 0) != 0;
+    ok = qwen4_tpd_send_first(ok, g->part, back, o_part, back, (uint64_t)(n - cut) * E * fs, NULL, 0, NULL, 0, 0);
+    return ok &&
+        ds4_gpu_qwen4_moe_mid_items_tensor(g->mid, g->mixed, g->selected, m->map, m->size, l->ffn_gate_exps->abs_offset,
+            l->ffn_up_exps->abs_offset, l->ffn_gate_exps->type, DS4_N_EXPERT, T, NS, E, F,
+            l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset, l->ffn_gate_shexp->type,
+            l->ffn_down_shexp->abs_offset, l->ffn_down_shexp->type, 0u, cut, 0) != 0 &&
+        ds4_gpu_qwen4_moe_down_items_tensor(g->part, g->mid, g->selected, m->map, m->size, l->ffn_down_exps->abs_offset,
+            l->ffn_down_exps->type, DS4_N_EXPERT, T, NS, F, E, l->ffn_down_shexp->abs_offset,
+            l->ffn_down_shexp->type, 0u, cut, 0) != 0 &&
+        qwen4_tpd_join_next();   /* the experts' sum, launched next, holds for the helper's pairs */
+}
 #endif
 
 /* grouped norm -> low-rank gate -> mixed; inject may be NULL (final mixer) */
@@ -65470,8 +65558,15 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
     }
     bool helper_done = false;
 #ifdef QWEN4_SPLIT_BUILD
+    /* a token or the verify rows on both cards: half of the step's expert bytes on each */
+    if (ok && !last_only && !shared_dense &&
+        (T == 1u ? qwen4_tpd_use(g, T, QWEN4_TPD_MOE) : qwen4_tpd_rows_use(g, T)) &&
+        qwen4_tpd_moe_items_ok(g, m, l, T)) {
+        ok = qwen4_tpd_moe_items(g, m, l, T);
+        helper_done = true;
+    }
     /* one token on both cards: the last routed experts and the shared expert on the helper */
-    if (ok && !last_only && !shared_dense && qwen4_tpd_use(g, T, QWEN4_TPD_MOE)) {
+    if (ok && !helper_done && !last_only && !shared_dense && qwen4_tpd_use(g, T, QWEN4_TPD_MOE)) {
         ok = qwen4_tpd_moe(g, m, l);
         helper_done = true;
     }
@@ -87451,6 +87546,13 @@ static int qwen4_spec_depth(ds4_session *s) {
         }
     } else if (bits < 6u || s->qwen4_reject2_streak >= 2u) {
         s->qwen4_depth3_engaged = false;
+        /* Leaving must not be final (2 Dec 2026): the streak only moves in 3-row cycles, so left at 2 it barred
+         * the way back for the rest of the session, and a code rewrite whose first drafts accept at 97.8% ran 97% of
+         * its cycles at depth 2 (244 tokens a second on two cards where depth 3 gives 257). Start over: eight new
+         * perfect cycles engage it again. */
+        s->qwen4_reject2_streak = 0u;
+        s->qwen4_depth_window = 0u;
+        s->qwen4_depth_cycles = 0u;
     }
     return s->qwen4_depth3_engaged ? 3 : 2;
 }
