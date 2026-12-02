@@ -7542,6 +7542,31 @@ extern "C" int ds4_gpu_qwen4_moe_down_tensor(ds4_gpu_tensor *part, const ds4_gpu
     return qwen4_moe_down(part, mid, sel, map, size, off, type, NE, T, NS, K, M, so, st, false);
 }
 
+/* The shared expert alone through the decode row kernels: its slot with no routed slots, sh_mid [T][M] and
+ * sh_out [T][K] (K the model width). The kernels and their choice are those of ds4_gpu_qwen4_moe_mid_tensor and
+ * _down_tensor (the routed weights are named only for that choice), so a row is the row their shared slot gives.
+ * For a wide verify block, whose routed experts take the grouped kernels. 0: nothing launched. */
+extern "C" int ds4_gpu_qwen4_moe_shared_slot_tensor(ds4_gpu_tensor *sh_mid, ds4_gpu_tensor *sh_out,
+        const ds4_gpu_tensor *x, const void *map, uint64_t size, uint64_t go, uint64_t uo, uint32_t type,
+        uint64_t doff, uint32_t dtype, uint32_t NE, uint32_t T, uint32_t K, uint32_t M,
+        uint64_t sgo, uint64_t suo, uint32_t st, uint64_t sdo, uint32_t sdt) {
+    using namespace qwen4_cuda;
+    if (!T || !NE || !K || !M || st == UINT_MAX || sdt == UINT_MAX || !tensor(sh_mid,(uint64_t)T*M*4) ||
+        !tensor(sh_out,(uint64_t)T*K*4) || !tensor(x,(uint64_t)T*K*4)) return 0;
+    const uint64_t bytes = expert_row_bytes(type,K)*M*NE, dbytes = expert_row_bytes(dtype,M)*K*NE;
+    const char *g = weight(map,size,go,bytes), *u = weight(map,size,uo,bytes), *d = weight(map,size,doff,dbytes);
+    const char *sg = weight(map,size,sgo,row_bytes(st,K)*M), *su = weight(map,size,suo,row_bytes(st,K)*M);
+    const char *sd = weight(map,size,sdo,row_bytes(sdt,M)*K);
+    if (!g || !u || !d || !sg || !su || !sd) return 0;
+    /* both launches must be the decode kernels (the generic ones are not asked to run without routed slots) */
+    if (moe_mv_dispatch((float *)sh_mid->ptr,(const float *)x->ptr,NULL,g,u,sg,su,type,st,NE,T,0,K,M,false,
+                        NULL,0,false,0,0,true) != 1 ||
+        moe_mv_dispatch((float *)sh_out->ptr,(const float *)sh_mid->ptr,NULL,d,NULL,sd,NULL,dtype,sdt,NE,T,0,M,K,true,
+                        NULL,0,false,0,0,true) != 1) return 0;
+    return moe_mv_dispatch((float *)sh_mid->ptr,(const float *)x->ptr,NULL,g,u,sg,su,type,st,NE,T,0,K,M,false) != 0 &&
+           moe_mv_dispatch((float *)sh_out->ptr,(const float *)sh_mid->ptr,NULL,d,NULL,sd,NULL,dtype,sdt,NE,T,0,M,K,true) != 0;
+}
+
 /* Two cards on one step: the (row, slot) pairs item0 .. item0+items-1 of the gate/up launch (mid) and of the down
  * launch (part), on the whole step's tensors (mid [T][NS+1][M], part [T][NS+1][M]); pairs are counted row by row
  * with the shared expert as each row's last slot. The shared expert must be given (st). Returns 0 without a launch

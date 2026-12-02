@@ -65038,10 +65038,12 @@ static bool qwen4_graph_hc_mix(ds4_qwen4_gpu_graph *g, const ds4_model *m,
     return qwen4_graph_hc_mix_comb(g, m, norm, down, up, inject, T, NULL);
 }
 
-static bool qwen4_graph_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
-                               uint32_t il, uint32_t T) {
+/* have_proj: qkv and z hold the T rows' projections already (a wide block on two cards: each card projected its
+ * own rows). out_rows: the output projection runs for the first out_rows rows only (T: all). */
+static bool qwen4_graph_linear_ex(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
+                                  uint32_t il, uint32_t T, bool have_proj, uint32_t out_rows) {
     const uint32_t conv_dim = DS4_N_LIN_CONV_DIM;
-    bool paired = false;
+    bool paired = have_proj;
     bool gate_helper = false;
     int front = 0;
 #ifdef QWEN4_SPLIT_BUILD
@@ -65139,8 +65141,13 @@ static bool qwen4_graph_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const
         ok = ds4_gpu_qwen4_gdn_out_tensor(g->lin_o, g->z, m->map, m->size, l->lin_norm->abs_offset, T,
                                           DS4_N_LIN_V_HEAD, DS4_N_LIN_HEAD_DIM, DS4_RMS_EPS) != 0;
     }
-    if (ok) ok = qwen4_gemv(g->blk, m, l->lin_out, g->lin_o, T);
+    if (ok && out_rows) ok = qwen4_gemv(g->blk, m, l->lin_out, g->lin_o, out_rows < T ? out_rows : T);
     return ok;
+}
+
+static bool qwen4_graph_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
+                               uint32_t il, uint32_t T) {
+    return qwen4_graph_linear_ex(g, m, l, il, T, false, T);
 }
 
 /* Internal dense and sparse ranges use the same projection and reduction
@@ -65591,6 +65598,41 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
         && getenv("DS4_QWEN4_MOE_NO_GROUP") == NULL
 #endif
         ;
+    /* A wide verify block (rows that must round like single-token steps): the row kernels read every routed expert
+     * once a row, though the rows of a block choose far fewer distinct experts than rows times ten. The grouped
+     * kernels read an expert once for up to four rows that chose it and leave each row's arithmetic as it is; the
+     * shared expert, which a decode batch runs as dense projections (other kernels, other rounding), stays the row
+     * kernels' slot, launched alone. DS4_QWEN4_EXACT_GROUPED: the narrowest such block (default 4; 0: never). */
+    bool exact_grouped = false;
+#ifndef DS4_HAS_QWEN4_METAL
+    {
+        static int eg_min = -1;
+        if (eg_min < 0) eg_min = (int)qwen4_env_u32("DS4_QWEN4_EXACT_GROUPED", 4u);
+        exact_grouped = ok && !grouped && !helper_done && !last_only && !shared_dense && !g->ssd_streaming &&
+            eg_min >= 2 && T >= (uint32_t)eg_min && g->verify_rows_exact && T <= g->cap_tokens &&
+            l->ffn_gate_exps->type == DS4_TENSOR_Q4_K && l->ffn_up_exps->type == DS4_TENSOR_Q4_K &&
+            l->ffn_down_exps->type == DS4_TENSOR_MXFP4;
+    }
+    if (exact_grouped) {
+        ok = ds4_gpu_qwen4_moe_build_lists_tensor(g->moe_lists, g->moe_counts, g->selected, T, DS4_N_EXPERT_USED,
+                                                  DS4_N_EXPERT, g->cap_tokens) &&
+             ds4_gpu_qwen4_moe_mid_grouped_tensor(g->mid, g->mixed, g->selected, g->moe_lists, g->moe_counts,
+                                                  g->cap_tokens, m->map, m->size, l->ffn_gate_exps->abs_offset,
+                                                  l->ffn_up_exps->abs_offset, l->ffn_gate_exps->type, DS4_N_EXPERT, T,
+                                                  DS4_N_EXPERT_USED, DS4_N_EMBD, DS4_N_FF_EXP) &&
+             ds4_gpu_qwen4_moe_down_grouped_tensor(g->part, g->mid, g->selected, g->moe_lists, g->moe_counts,
+                                                   g->cap_tokens, m->map, m->size, l->ffn_down_exps->abs_offset,
+                                                   l->ffn_down_exps->type, DS4_N_EXPERT, T, DS4_N_EXPERT_USED,
+                                                   DS4_N_FF_EXP, DS4_N_EMBD) &&
+             ds4_gpu_qwen4_moe_shared_slot_tensor(g->sh_mid, g->sh_out, g->mixed, m->map, m->size,
+                                                  l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
+                                                  l->ffn_gate_exps->type, l->ffn_down_exps->abs_offset,
+                                                  l->ffn_down_exps->type, DS4_N_EXPERT, T, DS4_N_EMBD, DS4_N_FF_EXP,
+                                                  l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset,
+                                                  l->ffn_gate_shexp->type, l->ffn_down_shexp->abs_offset,
+                                                  l->ffn_down_shexp->type) != 0;
+    } else
+#endif
     if (ok && grouped) {
         ok = ds4_gpu_qwen4_moe_build_lists_tensor(g->moe_lists, g->moe_counts, g->selected, T, DS4_N_EXPERT_USED,
                                                   DS4_N_EXPERT, g->cap_tokens) &&
@@ -65640,9 +65682,10 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
                                            shared_dense ? UINT32_MAX : l->ffn_down_shexp->type) != 0;
     }
     if (ok) {
+        const bool shared_apart = shared_dense || exact_grouped;   /* the shared expert's rows are in sh_out */
         ok = ds4_gpu_qwen4_moe_reduce_tensor(g->blk, g->part, g->weights, g->sh_gate_logit,
-                                             shared_dense ? g->sh_out : NULL, g->R, g->inj, T, DS4_N_EXPERT_USED,
-                                             DS4_N_EXPERT_USED + (shared_dense ? 0u : 1u), DS4_N_EMBD, DS4_N_HC) != 0;
+                                             shared_apart ? g->sh_out : NULL, g->R, g->inj, T, DS4_N_EXPERT_USED,
+                                             DS4_N_EXPERT_USED + (shared_apart ? 0u : 1u), DS4_N_EMBD, DS4_N_HC) != 0;
     }
 done:
     if (last_only) {
@@ -66137,33 +66180,59 @@ static bool qwen4_rs_residual(ds4_qwen4_gpu_graph *g, uint32_t T, uint32_t r0, b
     return ok && ds4_gpu_pair_wait(QWEN4_TPD_MARK_BACK) != 0;
 }
 
-/* One layer of a divided block. first: the helper's residual rows were just sent (qwen4_rs_residual). */
+/* One layer of a divided block. first: the helper's residual rows were just sent (qwen4_rs_residual).
+ * The row-by-row products around the part that carries state are divided too: a GDN layer's qkv and gate
+ * projections (the helper's rows come back with its mixed rows) and the output projection of a GDN or attention
+ * layer (the helper gets its rows of that projection's input instead of the block output). DS4_QWEN4_TPD_BLOCK_PROJ=0
+ * keeps those on the first card. */
 static bool qwen4_rs_layer(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
                            uint32_t pos0, uint32_t T, uint32_t r0, bool first) {
+    static int proj_env = -1;
+    if (proj_env < 0) proj_env = qwen4_env_u32("DS4_QWEN4_TPD_BLOCK_PROJ", 1u) != 0u;
     const uint32_t n1 = T - r0;
-    const uint64_t row = (uint64_t)DS4_N_EMBD * sizeof(float);
+    const bool linear = ds4_qwen4_layer_is_linear(il), proj = proj_env != 0;
+    const uint64_t fs = sizeof(float), row = (uint64_t)DS4_N_EMBD * fs;
+    const uint64_t row_qkv = linear ? l->lin_qkv->dim[1] * fs : 0u, row_z = linear ? l->lin_gate->dim[1] * fs : 0u;
+    /* the input of the layer's output projection: the GDN output or the attention output, one row a token */
+    const ds4_tensor *w_out = linear ? l->lin_out : l->attn_output;
+    const uint64_t row_in = w_out->dim[0] * fs;
     ds4_gpu_tensor *f_mixed = g->mixed, *h_mixed = g->other_set[QWEN4_SET_mixed];
     ds4_gpu_tensor *f_blk = g->blk, *h_blk = g->other_set[QWEN4_SET_blk];
+    ds4_gpu_tensor *f_qkv = g->qkv, *h_qkv = g->other_set[QWEN4_SET_qkv];
+    ds4_gpu_tensor *f_z = g->z, *h_z = g->other_set[QWEN4_SET_z];
+    ds4_gpu_tensor *f_in = linear ? g->lin_o : g->attn_o;
+    ds4_gpu_tensor *h_in = g->other_set[linear ? QWEN4_SET_lin_o : QWEN4_SET_attn_o];
     bool ok = true;
-    /* the helper: its rows through the attention-side mixer; their mixed rows go to the first card */
+    /* the helper: its rows through the attention-side mixer and, in a GDN layer, the two projections; the mixed
+     * rows (and the projections) go to the first card */
     qwen4_scratch_swap(g);
     ok = ds4_gpu_set_current_device(1) == 0;
     if (ok && first) ok = ds4_gpu_pair_wait(QWEN4_TPD_MARK_GO) != 0;
     ok = ok && qwen4_graph_hc_mix(g, m, l->hc_attn_norm, l->hc_attn_down, l->hc_attn_up, l->hc_attn_inject, n1) &&
          ds4_gpu_pair_send(QWEN4_TPD_MARK_BACK, f_mixed, r0 * row, h_mixed, 0, n1 * row, NULL, 0, NULL, 0, 0) != 0;
+    if (ok && linear && proj)
+        ok = qwen4_gemv_pair(g->qkv, g->z, m, l->lin_qkv, l->lin_gate, g->mixed, n1) &&
+             ds4_gpu_pair_send(QWEN4_TPD_MARK_BACK, f_qkv, r0 * row_qkv, h_qkv, 0, n1 * row_qkv,
+                               f_z, r0 * row_z, h_z, 0, n1 * row_z) != 0;
     qwen4_scratch_swap(g);
     ok = ds4_gpu_set_current_device(0) == 0 && ok;
-    /* the first card: its rows through the mixer, then GDN or attention over all rows; the helper's rows of the
-     * block output follow it */
-    ok = ok && qwen4_graph_hc_mix(g, m, l->hc_attn_norm, l->hc_attn_down, l->hc_attn_up, l->hc_attn_inject, r0) &&
-         ds4_gpu_pair_wait(QWEN4_TPD_MARK_BACK) != 0 &&
-         (ds4_qwen4_layer_is_linear(il) ? qwen4_graph_linear(g, m, l, il, T)
-                                        : qwen4_graph_attention(g, m, l, il, pos0, T)) &&
-         ds4_gpu_pair_send(QWEN4_TPD_MARK_GO, h_blk, 0, f_blk, r0 * row, n1 * row, NULL, 0, NULL, 0, 0) != 0;
-    /* the helper: the residual combine, the FFN-side mixer, the router, the experts and their sum for its rows */
+    /* the first card: its rows through the mixer (and the projections), then the part that carries state over all
+     * rows, then the output projection for its rows; the helper's rows of that projection's input follow */
+    ok = ok && qwen4_graph_hc_mix(g, m, l->hc_attn_norm, l->hc_attn_down, l->hc_attn_up, l->hc_attn_inject, r0);
+    if (ok && linear && proj) ok = qwen4_gemv_pair(g->qkv, g->z, m, l->lin_qkv, l->lin_gate, g->mixed, r0);
+    ok = ok && ds4_gpu_pair_wait(QWEN4_TPD_MARK_BACK) != 0;
+    if (ok && linear) ok = qwen4_graph_linear_ex(g, m, l, il, T, proj, proj ? r0 : T);
+    else if (ok) ok = qwen4_graph_attention_cache(g, m, l, il, pos0, T, false) &&
+                      qwen4_graph_attention_core_rows(g, il, pos0, T) &&
+                      qwen4_gemv(g->blk, m, l->attn_output, g->attn_o, proj ? r0 : T);
+    ok = ok && (proj ? ds4_gpu_pair_send(QWEN4_TPD_MARK_GO, h_in, 0, f_in, r0 * row_in, n1 * row_in, NULL, 0, NULL, 0, 0)
+                     : ds4_gpu_pair_send(QWEN4_TPD_MARK_GO, h_blk, 0, f_blk, r0 * row, n1 * row, NULL, 0, NULL, 0, 0)) != 0;
+    /* the helper: the output projection, the residual combine, the FFN-side mixer, the router, the experts and
+     * their sum for its rows */
     qwen4_scratch_swap(g);
     ok = ds4_gpu_set_current_device(1) == 0 && ok;
     ok = ok && ds4_gpu_pair_wait(QWEN4_TPD_MARK_GO) != 0 &&
+         (!proj || qwen4_gemv(g->blk, m, w_out, linear ? g->lin_o : g->attn_o, n1)) &&
          qwen4_graph_hc_mix_comb(g, m, l->hc_ffn_norm, l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject, n1, g->blk) &&
          qwen4_graph_moe(g, m, l, il, n1);
     qwen4_scratch_swap(g);

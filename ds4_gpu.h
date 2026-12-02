@@ -4091,6 +4091,14 @@ int ds4_gpu_qwen4_gdn_proj_tensor(
         uint32_t n_tokens, uint32_t n_k_head, uint32_t n_v_head, uint32_t head_dim,
         uint32_t conv_kernel, uint32_t in_dim, ds4_gpu_tensor *snap_state, uint32_t snap_tok,
         ds4_gpu_tensor *snap2_state, uint32_t snap2_tok);
+/* CUDA only: the shared expert alone through the decode row kernels (its slot, no routed slots): sh_mid
+ * [n_tokens][mid_dim], sh_out [n_tokens][in_dim]; rows equal the shared slot of ds4_gpu_qwen4_moe_mid_tensor and
+ * _down_tensor. 0 where those kernels do not apply (nothing launched). */
+int ds4_gpu_qwen4_moe_shared_slot_tensor(ds4_gpu_tensor *sh_mid, ds4_gpu_tensor *sh_out, const ds4_gpu_tensor *x,
+        const void *model_map, uint64_t model_size, uint64_t gate_offset, uint64_t up_offset, uint32_t type,
+        uint64_t down_offset, uint32_t down_type, uint32_t n_expert, uint32_t n_tokens, uint32_t in_dim,
+        uint32_t mid_dim, uint64_t shared_gate_offset, uint64_t shared_up_offset, uint32_t shared_type,
+        uint64_t shared_down_offset, uint32_t shared_down_type);
 /* CUDA only, two cards on one step: the (row, slot) pairs item0 .. item0+items-1 of the experts' gate/up launch
  * (mid) and of their down launch (part) on the whole step's tensors; pairs are counted row by row, the shared expert
  * as each row's last slot. 0 without a launch where the windowed kernels do not apply; probe != 0 launches nothing
