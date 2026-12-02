@@ -4,8 +4,8 @@
 
 Run Kimi K3.1 Pro (2.8T) and DeepSeek V4.1 Flash 1017 locally, on one or two NVIDIA RTX PRO 6000 cards or on a MacBook Pro
 M5 Max, with the experts streamed from NVMe drives. On two cards Kimi decodes at 5.55 tok/s with a small drafter, and
-DeepSeek writes JSON at 111 tok/s with its own. Qwen3.8-Flash-Next, which fits one card, decodes at 199 tok/s on two
-cards with its own drafter, and at 477 when most of the answer is a copy of the prompt. The engine is built on Salvatore
+DeepSeek writes JSON at 111 tok/s with its own. Qwen3.8-Flash-Next, which fits one card, decodes at 203 tok/s on two
+cards with its own drafter, and at 476 when most of the answer is a copy of the prompt. The engine is built on Salvatore
 Sanfilippo's [ds4](https://github.com/antirez/ds4) and includes the CUDA and Metal ports, the expert caches and the
 weight-preparation tools. It is a source release: model weights, drivers and build tools are separate.
 
@@ -42,12 +42,12 @@ All runs, switches and older results: [DeepSeek README](tools/deepseek-v41/READM
 
 | Hardware | Workload | Prefill tok/s | Decode tok/s | Date |
 |---|---|---|---|---|
-| **2× RTX PRO 6000** (192 GB, CUDA) | Code rewrite, 2,863 output, MTP + lookup drafters | – | **476.5** | [2 Dec](tools/qwen38/README.md#results-2-december-2026) |
-| 2× RTX PRO 6000 | Same, MTP drafter / no drafter | – | 258.1 / 170.7 | [2 Dec](tools/qwen38/README.md#results-2-december-2026) |
-| 2× RTX PRO 6000 | 23,936-token prompt, 512-token summary, MTP drafter / no drafter | 6,879 | 198.9 / 169.3 | [2 Dec](tools/qwen38/README.md#results-2-december-2026) |
-| 2× RTX PRO 6000, layers split | Same prompt, MTP drafter | **7,502** | 177.8 | [2 Dec](tools/qwen38/README.md#the-layer-split) |
-| 1× RTX PRO 6000 (96 GB, CUDA) | Code rewrite, MTP + lookup / MTP / no drafter | – | 319.0 / 212.9 / 144.1 | [2 Dec](tools/qwen38/README.md#results-2-december-2026) |
-| 1× RTX PRO 6000 | 23,936-token prompt, summary, MTP drafter / no drafter | 5,139 | 164.3 / 144.3 | [2 Dec](tools/qwen38/README.md#results-2-december-2026) |
+| **2× RTX PRO 6000** (192 GB, CUDA) | Code rewrite, 2,863 output, MTP + lookup drafters | – | **475.7** | [2 Dec](tools/qwen38/README.md#results-2-december-2026) |
+| 2× RTX PRO 6000 | Same, MTP drafter / no drafter | – | 262.6 / 173.0 | [2 Dec](tools/qwen38/README.md#results-2-december-2026) |
+| 2× RTX PRO 6000 | 23,936-token prompt, 512-token summary, MTP drafter / no drafter | 7,460 | 202.8 / 171.7 | [2 Dec](tools/qwen38/README.md#results-2-december-2026) |
+| 2× RTX PRO 6000, layers split | Same prompt, MTP drafter | **7,492** | 177.7 | [2 Dec](tools/qwen38/README.md#the-layer-split) |
+| 1× RTX PRO 6000 (96 GB, CUDA) | Code rewrite, MTP + lookup / MTP / no drafter | – | 318.3 / 212.4 / 143.6 | [2 Dec](tools/qwen38/README.md#results-2-december-2026) |
+| 1× RTX PRO 6000 | 23,936-token prompt, summary, MTP drafter / no drafter | 5,136 | 163.9 / 143.8 | [2 Dec](tools/qwen38/README.md#results-2-december-2026) |
 
 Medians of three runs; a short prompt's prefill is "–".
 

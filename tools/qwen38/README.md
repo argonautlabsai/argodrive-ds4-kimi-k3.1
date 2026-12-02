@@ -28,11 +28,11 @@ three runs in brackets. The nine runs of a test (three card modes, three runs ea
 
 | test | one card | layer split | both cards | both / one |
 |---|---|---|---|---|
-| code rewrite (2,863 tokens, thinking off), MTP + lookup | 319.0 (322.7 / 319.0 / 319.0) | 338.2 (338.5 / 338.2 / 338.2) | **476.5** (476.5 / 476.7 / 476.2) | 1.49 |
-| code rewrite, MTP | 212.9 (216.3 / 212.9 / 212.2) | 229.9 (230.0 / 229.8 / 229.9) | **258.1** (259.1 / 258.1 / 258.0) | 1.21 |
-| code rewrite, no drafting | 144.1 (146.4 / 144.1 / 143.6) | 154.6 (154.8 / 154.6 / 154.5) | **170.7** (171.3 / 170.7 / 170.7) | 1.18 |
-| prose summary (23,936-token prompt, 512 tokens), MTP | 164.3 (167.1 / 164.3 / 164.0) | 177.8 (178.3 / 177.8 / 177.4) | **198.9** (198.6 / 199.1 / 198.9) | 1.21 |
-| prose summary, no drafting | 144.3 (146.2 / 144.3 / 144.2) | 153.1 (153.1 / 153.2 / 153.1) | **169.3** (166.8 / 169.4 / 169.3) | 1.17 |
+| code rewrite (2,863 tokens, thinking off), MTP + lookup | 318.3 (317.4 / 318.4 / 318.3) | 338.0 (338.7 / 337.8 / 338.0) | **475.7** (474.9 / 475.7 / 476.3) | 1.49 |
+| code rewrite, MTP | 212.4 (212.9 / 212.4 / 212.1) | 229.7 (229.8 / 229.7 / 229.7) | **262.6** (262.6 / 262.9 / 261.5) | 1.24 |
+| code rewrite, no drafting | 143.6 (144.1 / 143.6 / 143.5) | 154.5 (154.5 / 154.4 / 154.5) | **173.0** (173.1 / 173.0 / 173.0) | 1.20 |
+| prose summary (23,936-token prompt, 512 tokens), MTP | 163.9 (164.0 / 163.9 / 163.8) | 177.7 (177.8 / 177.7 / 177.7) | **202.8** (203.1 / 202.8 / 197.8) | 1.24 |
+| prose summary, no drafting | 143.8 (142.7 / 144.0 / 143.8) | 153.0 (152.9 / 153.2 / 153.0) | **171.7** (170.2 / 171.7 / 171.8) | 1.19 |
 
 The code rewrite asks for a source file back with one identifier renamed, so most of the answer is a copy of the
 prompt and the lookup drafter keeps 96.9–97.7 % of what it drafts. The prose summary has little to copy; there the MTP
@@ -44,8 +44,17 @@ same day: a longer code rewrite (9,009 tokens) with MTP + lookup 415–427 on bo
 
 | prompt | one card | layer split | both cards |
 |---|---|---|---|
-| 23,936 tokens, `ds4`, the six prose runs above of each mode (2 December): median (range) | 5,139 (4,775–5,218) | **7,502** (7,489–7,582) | 6,879 (6,796–6,944) |
+| 23,936 tokens, `ds4`, the six prose runs above of each mode (2 December): median (range) | 5,136 (5,117–5,193) | **7,492** (7,480–7,503) | 7,460 (7,434–7,468) |
+| the same prompt with its n-gram rows not in the machine's memory, single runs | not measured | not measured | 6,030–6,090 |
+| 30,000 tokens (two pairs of chunks), `ds4-bench` | 5,089 | – | 8,963 |
 | 16,384 tokens of text not read before, `ds4-bench` (1 December) | 5,184–5,202 | 6,761–6,794 | 8,080–8,287 |
+
+The n-gram rows of a prompt are 16 small drive reads a token. The runs in the first row repeat one prompt, so the
+machine still holds those rows in memory and a chunk's rows take 0.04 s; a prompt it has not just read takes 0.45 to
+0.5 s a chunk of 8,192 tokens from the drive. One card hides most of that behind the card's work. Both cards did
+not until the afternoon of 2 December: the rows of a pair of chunks were read before either card started, so the
+same prompt took 4.6 to 5.0 s (4,800–5,200 tok/s) whenever its rows had left memory, against 3.5 s when they had not.
+The second row is with the pass as it is now (see "The prompt pass" below).
 
 **Experts streamed from the drive** (code rewrite, no drafting, a cold start, 2 December):
 
@@ -152,8 +161,25 @@ dependent-launch chain. A PTX `ld.global.cv` load did not see the other card's s
 **The prompt pass.** The cards take alternate chunks in pairs: the first card runs its chunk as a one-card pass
 would, and after each layer what the layer keeps goes to the other card's copy; the second card runs the next chunk
 one layer behind. Each card's layers are queued by its own host thread. `DS4_QWEN4_TP_BALANCE=1` cuts the prompt into
-equal chunks (7,852 tok/s instead of 6,387 on the 23,936-token prompt; the chunk boundaries then differ from the
-one-card default, like another `--prefill-chunk`).
+equal chunks (9,149 tok/s instead of 8,444 on a 17,000-token prompt; the chunk boundaries then differ from the
+one-card default, like another `--prefill-chunk`, and so do the logits).
+
+Two things used to hold the cards in a pair, and a per-layer timeline of each card
+(`DS4_QWEN4_LAYER_TRACE=1`: the card's own clock from timed events in its queue, next to the host's) showed both.
+
+- *The n-gram rows.* Both chunks' rows were read before either card started, and a last single chunk read its own
+  with the card idle: 1.3 s of 4.7 s on the 23,936-token prompt when the rows came from the drive. Now one worker
+  reads the rows of the whole pass in order from the moment the pass begins; the first chunk waits for its own rows
+  only, its card starts as soon as it is staged, and later chunks' rows arrive while the cards work.
+- *The copies between the cards.* A layer's state went through the copy engine (`cudaMemcpyPeerAsync`), which takes
+  its place in both cards' queues in the order the host issued it. With a host thread per card, each card stopped at
+  the other's copies until that card got there: 0.2 to 0.5 s of a pair, different from run to run. The copies are
+  now made by a kernel of the sending card through the peer mapping (12 attention layers' keys and values of 8,192
+  rows: 6 ms in all), and the receiver orders itself by the marks it already waited for. A pair then takes 1.70 s
+  where one chunk alone takes 1.57 s.
+
+`DS4_QWEN4_TP_ROWS_AHEAD=0`, `DS4_QWEN4_TP_STAGE_EARLY=0` and `DS4_QWEN4_TP_PUSH_KERNEL=0` give the earlier behaviour
+back one at a time. Prompts of up to 8,192 tokens are one chunk and still run on one card.
 
 Where the time is now (both cards): on a plain token the first card is 96 % busy and the helper about a third; in a
 16-row lookup block the first card is 97 % busy and the helper 56 %. A token's layers are a chain and the state lives
@@ -184,6 +210,30 @@ step. The drafts that equal the model's own choice are kept; when one is turned 
 start and the kept rows run again. Under sampling a copied draft is kept while it is the model's first choice, the
 rule MTP drafts follow by default; `--mtp-exact-sampling` or `DS4_QWEN4_COPY_SAMPLING=0` keeps it to greedy decoding.
 
+## What an exact verify block costs
+
+`DS4_QWEN4_ORACLE_ROWS=N` (with `DS4_QWEN4_COPY=1`, without `--mtp`) is a measurement: every block gets the model's
+own next N-1 tokens as its drafts (found by plain steps that are then undone) and only the block is timed, with the
+snapshot it takes. It is what a drafter that is always right and costs nothing would get, and it checks that a block
+row and a plain step choose the same token. No draft was turned down in more than 1,000 blocks and the answers equal
+plain decoding. Milliseconds a block, 2 December:
+
+| rows in a block | both cards, prose with 24k of context | both cards, essay, short context | one card, 24k of context |
+|---|---|---|---|
+| 1 (a plain step) | 6.15 | 5.90 | 6.96 |
+| 2 | 7.9 | 7.4 | 9.5 |
+| 3 | 10.0 | 9.5 | – |
+| 4 | 10.7 | 10.1–10.3 | 15.5 |
+| 5 | 13.8 | – | – |
+| 6 | – | 13.3 | – |
+| 8 | 17.9 | 16.4 | 26.1 |
+
+Four rows on both cards are 10.7 ms, so four tokens a block is 372 tok/s and the bound for any drafter of three
+tokens on this build. A row past the first costs 2.3 to 3.0 ms on one card: its ten experts a layer are its own,
+while the dense matrices are read once for all rows. On both cards a block of four is two rows a card, each card
+reading the dense matrices as well. A drafter that keeps 2.8 tokens a block would give at most 263 tok/s on prose
+before its own time, against 203 with MTP today.
+
 ## The n-gram table in VRAM
 
 `DS4_QWEN4_NGRAM_VRAM=auto` (or GiB a card) loads the table, or the part of it that fits, into the VRAM the model
@@ -205,6 +255,9 @@ All have working defaults; none changes the arithmetic.
 | `DS4_QWEN4_TPD_BLOCK_ROWS`, `_PCT` | 4, 50 | lookup blocks from this many rows are divided; the first card's share of the rows |
 | `DS4_QWEN4_TPD_MTP_ROWS=1` | off | divide 2- and 3-row MTP steps by rows too (slower: 198 → 190) |
 | `DS4_QWEN4_TP_BALANCE=1` | off | equal chunks for the two-card prompt pass |
+| `DS4_QWEN4_TP_ROWS_AHEAD=0` | on | two-card prompt pass: each chunk reads its own n-gram rows when it is staged |
+| `DS4_QWEN4_TP_STAGE_EARLY=0` | on | two-card prompt pass: both chunks of a pair staged before either card starts |
+| `DS4_QWEN4_TP_PUSH_KERNEL=0` | on | two-card prompt pass: a layer's state to the other card through the copy engine |
 | `DS4_QWEN4_SPLIT_PIPE=0` | on | layer split: the unpipelined prompt pass |
 | `DS4_QWEN4_COPY=1` | off | the lookup drafter |
 | `DS4_QWEN4_MTP_DRAFT_ROWS` | adaptive | output-head rows an MTP draft is scored over |
@@ -213,6 +266,8 @@ All have working defaults; none changes the arithmetic.
 | `DS4_QWEN4_NGRAM_READERS` | 64 | readers of a prompt batch's n-gram rows (upstream 16) |
 | `DS4_QWEN4_STREAM_DEFAULTS=0` | on | streamed experts with upstream's reader settings instead of the tuned ones |
 | `DS4_QWEN4_NGRAM_STATS=1`, `DS4_QWEN4_TIMING=3` | off | n-gram traffic counters; host time per stage group |
+| `DS4_QWEN4_LAYER_TRACE=1` | off | a prompt chunk's layers on the card's own clock and the host's, a line a layer |
+| `DS4_QWEN4_ORACLE_ROWS=N` | off | measurement: verify blocks of N rows with the model's own next tokens as drafts |
 
 ## Measured and left out
 
@@ -235,7 +290,10 @@ All have working defaults; none changes the arithmetic.
 - **Drafted decoding, greedy:** the answer text of whole runs is compared with plain greedy decoding: identical in
   every card mode and with every switch above.
 - **Wide verify blocks:** a prompt pass in chunks of 3 to 16 rows on the block's kernels gives the hash of one-row
-  chunks, on one card and on both.
+  chunks, on one card and on both. With the model's own next tokens as drafts (`DS4_QWEN4_ORACLE_ROWS`), blocks of
+  2, 3, 4, 5 and 8 rows turned none down.
+- **The two-card prompt pass of 2 December (rows read ahead, kernel copies):** the logits after prompts of 17,000,
+  24,000 and 30,000 tokens and of the 16 steps after them have the hashes of one card.
 - **Sampling** (temperature 0.7, fixed seed): plain sampling gives the same text on one card and on both. With the
   drafters on, the text from both cards differs from the one-card text in 6 of 121 lines of the code rewrite. The
   difference is there with every shared piece switched off as well, and its cause is not established.
