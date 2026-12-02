@@ -65068,8 +65068,9 @@ static bool qwen4_graph_linear_ex(ds4_qwen4_gpu_graph *g, const ds4_model *m, co
                                   uint32_t il, uint32_t T, bool have_proj, uint32_t out_rows) {
     const uint32_t conv_dim = DS4_N_LIN_CONV_DIM;
     bool paired = have_proj;
-    bool gate_helper = false;
+    bool gate_helper = false;   /* only read in the two-card build */
     int front = 0;
+    (void)gate_helper;
 #ifdef QWEN4_SPLIT_BUILD
     /* One token on both cards: the gate rows of the fused front (37% of its weight bytes, no state) run on the
      * helper as the same blocks of the same kernel, while the first card runs the alpha/beta and qkv rows with the
@@ -100420,12 +100421,14 @@ int ds4_session_eval_speculative(ds4_session *s, int first_token,
                                                 s->engine->dspark_exact_sampling,
                                                 accepted, accepted_cap, err, errlen);
         }
-#endif
         s->qwen4_copy_hold = true;   /* the plain evaluation below goes through the greedy entry: no drafts there */
+#endif
         const int n_plain = ds4_session_eval_speculative_argmax(
             s, first_token, max_tokens, eos_token,
             accepted, accepted_cap, err, errlen);
+#ifdef DS4_HAS_QWEN4_GPU
         s->qwen4_copy_hold = false;
+#endif
         return n_plain;
     }
 #ifdef DS4_NO_GPU

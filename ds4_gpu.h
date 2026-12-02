@@ -2,6 +2,7 @@
 #define DS4_GPU_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "ds4_qwen4_vision.h"
 #include "ds4_gpu_copy.h"
