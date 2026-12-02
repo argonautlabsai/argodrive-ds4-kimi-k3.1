@@ -532,6 +532,15 @@ int ds4_gpu_tp2_active(void);
 int ds4_gpu_pair_init(void);
 int ds4_gpu_pair_mark(uint32_t slot);
 int ds4_gpu_pair_wait(uint32_t slot);
+/* As _wait, but where the marks are counters the next kernel launched on this card holds at its own start (the GDN
+ * output norm and the experts' sum can; before any other kernel it becomes the plain wait). Call it right before
+ * that kernel's launch. */
+int ds4_gpu_pair_wait_next(uint32_t slot);
+/* The current card copies src0 (and src1; bytes1 = 0 for none) into the other card's dst0 (dst1) and marks `slot`,
+ * in one launch where the marks are counters (slots from 150 up; DS4_CUDA_PAIR_SPIN=0 for driver events). */
+int ds4_gpu_pair_send(uint32_t slot,
+                      ds4_gpu_tensor *dst0, uint64_t dst0_off, const ds4_gpu_tensor *src0, uint64_t src0_off, uint64_t bytes0,
+                      ds4_gpu_tensor *dst1, uint64_t dst1_off, const ds4_gpu_tensor *src1, uint64_t src1_off, uint64_t bytes1);
 /* both cards' streams wait for each other's work queued so far */
 int ds4_gpu_tp2_barrier(void);
 /* the card to_tier waits for the work queued so far on from_tier */
@@ -4082,6 +4091,16 @@ int ds4_gpu_qwen4_gdn_proj_tensor(
         uint32_t n_tokens, uint32_t n_k_head, uint32_t n_v_head, uint32_t head_dim,
         uint32_t conv_kernel, uint32_t in_dim, ds4_gpu_tensor *snap_state, uint32_t snap_tok,
         ds4_gpu_tensor *snap2_state, uint32_t snap2_tok);
+/* The same front in parts, for two cards on one token: part 0 the whole front, 1 everything but the gate rows (z is
+ * not written), 2 the gate rows alone (only z, mixed and the gate weights are used). */
+int ds4_gpu_qwen4_gdn_proj_part_tensor(
+        ds4_gpu_tensor *qkv, ds4_gpu_tensor *z, ds4_gpu_tensor *conv_state, const ds4_gpu_tensor *mixed,
+        ds4_gpu_tensor *ga, ds4_gpu_tensor *gb, const void *model_map, uint64_t model_size,
+        uint64_t qkv_offset, uint64_t gate_offset, uint64_t conv_offset, uint64_t alpha_offset,
+        uint64_t beta_offset, uint64_t ssm_a_offset, uint64_t dt_bias_offset, uint32_t alpha_type,
+        uint32_t n_tokens, uint32_t n_k_head, uint32_t n_v_head, uint32_t head_dim,
+        uint32_t conv_kernel, uint32_t in_dim, ds4_gpu_tensor *snap_state, uint32_t snap_tok,
+        ds4_gpu_tensor *snap2_state, uint32_t snap2_tok, uint32_t part);
 /* Encode one image: patches [n_patches][3*P*P] in 2x2 window order plus the
  * resampled position embedding [n_patches][n_embd] (Metal; CUDA resamples
  * the table on the device and takes NULL); out receives [n_patches/4][n_out].

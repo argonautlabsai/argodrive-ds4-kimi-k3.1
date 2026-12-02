@@ -42,6 +42,24 @@ __device__ __forceinline__ void pdl_enter_early() {
 #endif
 }
 
+/* Two cards on one token: hold until the other card's counter mark `seq` is in this card's memory (the wait a
+ * kernel takes into its own start; see g_pair_hold_flag in ds4_cuda.cu). flag NULL: nothing to wait for. Gives up
+ * after PAIR_HOLD_LIMIT polls (seconds; a hand-over takes microseconds) and records it for the host. */
+enum { PAIR_HOLD_LIMIT = 1000000000u };
+struct pair_hold_args { const unsigned *flag; unsigned seq; unsigned *dead; };
+
+__device__ __forceinline__ void pair_hold(const pair_hold_args &h) {
+    if (!h.flag) return;
+    unsigned spins = 0;
+    while ((int)(*(const volatile unsigned *)h.flag - h.seq) < 0) {
+        if (++spins > PAIR_HOLD_LIMIT) {
+            *h.dead = 1u;
+            __threadfence_system();
+            return;
+        }
+    }
+}
+
 /* Weight loads issued before pdl_wait().  The compiler sinks invariant
  * __ldg loads below griddepcontrol.wait; volatile PTX keeps their order.
  * ptxas also hoists the wait to the top of its basic block, so callers keep
@@ -217,6 +235,13 @@ __global__ void pdl_probe() {}
 /* PDL needs an sm_90+ device and kernels compiled for sm_90+: a build for
  * an older target JIT-compiled on a newer GPU has no dependency wait in
  * pdl_enter() and must launch without it. */
+/* The armed wait, for a kernel that holds at its own start: taken before launch(), which would otherwise flush it. */
+static pair_hold_args pair_hold_take() {
+    const pair_hold_args h = { g_pair_hold_flag, g_pair_hold_seq, g_pair_dead };
+    g_pair_hold_flag = NULL;
+    return h;
+}
+
 static bool pdl_enabled() {
     static int on = -1;   /* DS4_CUDA_NO_PDL=1 launches without it */
     if (on < 0) {
@@ -232,6 +257,7 @@ static bool pdl_enabled() {
 
 template<typename... KernelArgs, typename... Args>
 static void launch(void (*kernel)(KernelArgs...), dim3 grid, dim3 block, size_t smem, Args&&... args) {
+    if (g_pair_hold_flag) (void)pair_hold_flush();   /* this kernel does not hold: the armed wait goes first */
     cudaLaunchConfig_t cfg = {};
     cudaLaunchAttribute attr[1];
     cfg.gridDim = grid;
@@ -2694,11 +2720,12 @@ static int moe_mv_dispatch(float *out, const float *x, const int *sel,
 
 __global__ void moe_reduce(float *out, float *R, const float *inj, const float *part,
         const float *weights, const float *gate, const float *shared,
-        unsigned NS, unsigned stride, unsigned D, unsigned hc) {
+        unsigned NS, unsigned stride, unsigned D, unsigned hc, const pair_hold_args hold) {
     pdl_enter();
     const unsigned d = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     __shared__ float inject[4];
     if (threadIdx.x < hc) inject[threadIdx.x] = injection(inj + (uint64_t)t * hc * hc * 8, hc, threadIdx.x);
+    if (!threadIdx.x) pair_hold(hold);   /* the other card's rows of part, before any thread reads them */
     __syncthreads();
     if (d >= D) return;
     float v = 0;
@@ -6535,12 +6562,14 @@ __global__ void gdn_scan_slots(float *out, float *state, const float *qkv, const
 /* The norm weights load before the wait (D <= 128): the staged GDN output
  * projection streams its rows meanwhile, and a dependent DRAM read would
  * queue behind them. */
-__global__ void gdn_out(float *o, const float *z, const float *w, unsigned H, unsigned D, float eps) {
+__global__ void gdn_out(float *o, const float *z, const float *w, unsigned H, unsigned D, float eps,
+                        const pair_hold_args hold) {
     const unsigned h = blockIdx.x, t = blockIdx.y, npt = D / 32, k0 = threadIdx.x * npt;
     float wp[4] = {};
     #pragma unroll
     for (unsigned i = 0; i < 4; i++) if (i < npt) wp[i] = ldg_pre(w + k0 + i);
     pdl_enter_early();
+    pair_hold(hold);   /* z from the other card */
     const uint64_t idx = ((uint64_t)t * H + h) * D + k0;
     float ss = 0;
     for (unsigned i = 0; i < npt; i++) ss += o[idx + i] * o[idx + i];
@@ -6566,13 +6595,14 @@ struct gdn_proj_args {
     float *qkv, *z, *ga, *gb, *hist, *snap, *snap2;
     const float *conv_w, *A, *bias;
     unsigned C, Mz, Hv, ab_tiles, st, st2;
+    unsigned b0;   /* the launch's first block: a card that runs part of the blocks (two cards on one token) */
 };
 
 template<unsigned ROWS, bool CONV>
 __global__ void gdn_proj(const __grid_constant__ gdn_proj_args p, const float *x, unsigned T, unsigned K) {
     pdl_enter();
     const unsigned lane = threadIdx.x & 31, warp = threadIdx.x / 32;
-    unsigned b = blockIdx.x;
+    unsigned b = blockIdx.x + p.b0;
     if (b < p.ab_tiles) {
         __shared__ float part[8][ROWS];
         const bool beta = b >= p.Hv;
@@ -6803,7 +6833,8 @@ extern "C" int ds4_gpu_qwen4_gdn_out_tensor(ds4_gpu_tensor *out, const ds4_gpu_t
     if (!n || D < 32 || D > 128 || D % 32 || !tensor(out, n * 4) || !tensor(z, n * 4)) return 0;
     const char *w = weight(map, size, off, (uint64_t)D * 4);
     if (!w) return 0;
-    launch(gdn_out, dim3(H, T), 32, 0, (float *)out->ptr, (const float *)z->ptr, (const float *)w, H, D, eps);
+    const pair_hold_args hold = pair_hold_take();   /* two cards on one token: z may come from the other card */
+    launch(gdn_out, dim3(H, T), 32, 0, (float *)out->ptr, (const float *)z->ptr, (const float *)w, H, D, eps, hold);
     return launched();
 }
 
@@ -7512,10 +7543,11 @@ extern "C" int ds4_gpu_qwen4_moe_reduce_tensor(ds4_gpu_tensor *out, const ds4_gp
         !tensor(weights,(uint64_t)T*NS*4) || (sg && !tensor(sg,(uint64_t)T*4)) ||
         (sh && !tensor(sh,(uint64_t)T*D*4)) ||
         (hc && (!tensor(R,(uint64_t)T*hc*D*4) || !tensor(inj,(uint64_t)T*hc*hc*8*4)))) return 0;
+    const pair_hold_args hold = pair_hold_take();   /* two cards on one token: rows of part from the other card */
     launch(moe_reduce, dim3((D+255)/256,T), 256, 0, (float *)out->ptr,
         hc ? (float *)R->ptr : nullptr, hc ? (const float *)inj->ptr : nullptr, (const float *)part->ptr,
         (const float *)weights->ptr, sg ? (const float *)sg->ptr : nullptr, sh ? (const float *)sh->ptr : nullptr,
-        NS,stride,D,hc);
+        NS,stride,D,hc,hold);
     return launched();
 }
 
@@ -7698,21 +7730,41 @@ extern "C" int ds4_gpu_qwen4_gdn_front_tensor(ds4_gpu_tensor *qkv, ds4_gpu_tenso
  * run as extra blocks of the qkv+gate launch and come out activated, and
  * the causal conv (K = 4) runs in the qkv rows' epilogue.  Returns 0
  * without launching when neither applies (the caller runs the separate
- * kernels), 1 when the front ran, -1 on a launch error. */
-extern "C" int ds4_gpu_qwen4_gdn_proj_tensor(
+ * kernels), 1 when the front ran, -1 on a launch error.
+ * part (two cards on one token): 0 the whole front; 1 everything but the gate rows (z is not written); 2 the gate
+ * rows alone, on the card that helps: the same blocks of the same kernel, so z is the z of the whole front. The gate
+ * rows are 37% of the front's weight bytes and carry no state (the conv history stays with the qkv rows). */
+extern "C" int ds4_gpu_qwen4_gdn_proj_part_tensor(
         ds4_gpu_tensor *qkv, ds4_gpu_tensor *z, ds4_gpu_tensor *hist, const ds4_gpu_tensor *mixed,
         ds4_gpu_tensor *ga, ds4_gpu_tensor *gb, const void *map, uint64_t size,
         uint64_t qkv_off, uint64_t gate_off, uint64_t conv_off, uint64_t alpha_off, uint64_t beta_off,
         uint64_t ssm_a_off, uint64_t dt_off, uint32_t ab_type,
         uint32_t T, uint32_t Hk, uint32_t Hv, uint32_t D, uint32_t CK, uint32_t K,
-        ds4_gpu_tensor *snap, uint32_t st, ds4_gpu_tensor *snap2, uint32_t st2) {
+        ds4_gpu_tensor *snap, uint32_t st, ds4_gpu_tensor *snap2, uint32_t st2, uint32_t part) {
     using namespace qwen4_cuda;
     const uint64_t C = ((uint64_t)2*Hk+Hv)*D, Mz = (uint64_t)Hv*D, rb = row_bytes(8,K), hb = (uint64_t)(CK-1)*C*4;
+    if (part > 2) return 0;
+    if (part == 2) {
+        if (!T || T > 3 || !Hk || !Hv || D < 32 || D > 128 || D%32 || !K || K%128 || !rb || C > UINT_MAX ||
+            C <= 1536 || Mz <= 1536 || !tensor(mixed,(uint64_t)T*K*4) || ((uintptr_t)mixed->ptr & 15) ||
+            !tensor(z,(uint64_t)T*Mz*4)) return 0;
+        const char *wz = weight(map,size,gate_off,rb*Mz);
+        if (!wz) return 0;
+        gdn_proj_args p = {};
+        p.wz = wz; p.z = (float *)z->ptr; p.C = (unsigned)C; p.Mz = (unsigned)Mz; p.Hv = Hv;
+        p.st = UINT_MAX; p.st2 = UINT_MAX; p.b0 = (unsigned)((C+3)/4);
+        const unsigned grid = (unsigned)((Mz+3)/4);
+        const float *x = (const float *)mixed->ptr;
+        if (T == 1) launch(gdn_proj<1,false>,grid,128,0,p,x,T,K);
+        else if (T == 2) launch(gdn_proj<2,false>,grid,128,0,p,x,T,K);
+        else launch(gdn_proj<4,false>,grid,128,0,p,x,T,K);
+        return launched() ? 1 : -1;
+    }
     /* the qkv/gate rows must be the single-warp Q8 rows multi_q8 runs */
     if (!T || T > 3 || !Hk || !Hv || D < 32 || D > 128 || D%32 || !K || K%128 || !rb || CK < 2 || CK > 4 ||
         C > UINT_MAX || C <= 1536 || Mz <= 1536 ||
         !tensor(mixed,(uint64_t)T*K*4) || ((uintptr_t)mixed->ptr & 15) ||
-        !tensor(qkv,(uint64_t)T*C*4) || !tensor(z,(uint64_t)T*Mz*4) || !tensor(hist,hb) ||
+        !tensor(qkv,(uint64_t)T*C*4) || (part != 1 && !tensor(z,(uint64_t)T*Mz*4)) || !tensor(hist,hb) ||
         !tensor(ga,(uint64_t)T*Hv*4) || !tensor(gb,(uint64_t)T*Hv*4) ||
         (snap && (st >= T || !tensor(snap,hb))) || (snap2 && (st2 >= T || !tensor(snap2,hb)))) return 0;
     const char *wqkv = weight(map,size,qkv_off,rb*C), *wz = weight(map,size,gate_off,rb*Mz);
@@ -7729,13 +7781,13 @@ extern "C" int ds4_gpu_qwen4_gdn_proj_tensor(
     if (!fold_ab && !fold_conv) return 0;
     gdn_proj_args p = {};
     p.wqkv = wqkv; p.wz = wz; p.walpha = wa; p.wbeta = wb;
-    p.qkv = (float *)qkv->ptr; p.z = (float *)z->ptr; p.ga = (float *)ga->ptr; p.gb = (float *)gb->ptr;
+    p.qkv = (float *)qkv->ptr; p.z = part == 1 ? nullptr : (float *)z->ptr; p.ga = (float *)ga->ptr; p.gb = (float *)gb->ptr;
     p.hist = (float *)hist->ptr;
     p.snap = snap ? (float *)snap->ptr : nullptr; p.snap2 = snap2 ? (float *)snap2->ptr : nullptr;
     p.conv_w = (const float *)cw; p.A = (const float *)A; p.bias = (const float *)bias;
     p.C = (unsigned)C; p.Mz = (unsigned)Mz; p.Hv = Hv; p.ab_tiles = fold_ab ? 2*Hv : 0;
     p.st = snap ? st : UINT_MAX; p.st2 = snap2 ? st2 : UINT_MAX;
-    const unsigned grid = p.ab_tiles + (unsigned)((C+3)/4 + (Mz+3)/4);
+    const unsigned grid = p.ab_tiles + (unsigned)((C+3)/4 + (part == 1 ? 0 : (Mz+3)/4));
     const float *x = (const float *)mixed->ptr;
 #define QWEN_PROJ(R) if (fold_conv) launch(gdn_proj<R,true>,grid,128,0,p,x,T,K); \
                      else launch(gdn_proj<R,false>,grid,128,0,p,x,T,K)
@@ -7752,6 +7804,17 @@ extern "C" int ds4_gpu_qwen4_gdn_proj_tensor(
     else launch(gdn_prep<true>,dim3(Hk,T),32,0,(float *)qkv->ptr,
         (float *)ga->ptr,(float *)gb->ptr,(const float *)A,(const float *)bias,Hk,Hv,D);
     return launched() ? 1 : -1;
+}
+
+extern "C" int ds4_gpu_qwen4_gdn_proj_tensor(
+        ds4_gpu_tensor *qkv, ds4_gpu_tensor *z, ds4_gpu_tensor *hist, const ds4_gpu_tensor *mixed,
+        ds4_gpu_tensor *ga, ds4_gpu_tensor *gb, const void *map, uint64_t size,
+        uint64_t qkv_off, uint64_t gate_off, uint64_t conv_off, uint64_t alpha_off, uint64_t beta_off,
+        uint64_t ssm_a_off, uint64_t dt_off, uint32_t ab_type,
+        uint32_t T, uint32_t Hk, uint32_t Hv, uint32_t D, uint32_t CK, uint32_t K,
+        ds4_gpu_tensor *snap, uint32_t st, ds4_gpu_tensor *snap2, uint32_t st2) {
+    return ds4_gpu_qwen4_gdn_proj_part_tensor(qkv, z, hist, mixed, ga, gb, map, size, qkv_off, gate_off, conv_off,
+        alpha_off, beta_off, ssm_a_off, dt_off, ab_type, T, Hk, Hv, D, CK, K, snap, st, snap2, st2, 0u);
 }
 
 extern "C" int ds4_gpu_qwen4_decode_fusions_enabled(void) { return 1; }

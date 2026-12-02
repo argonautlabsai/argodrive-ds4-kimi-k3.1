@@ -41194,6 +41194,16 @@ extern "C" int ds4_gpu_tp_big_gate_wait(uint64_t seq) {
 #include "ds4_glm53_vision_gpu.cuh"
 #include "ds4_deepseek4_vision_gpu.cuh"
 #include "ds4_deepseek41_cuda.cuh"
+/* Two cards on one token (the counter marks further down): a wait for the other card's mark that the NEXT kernel able
+ * to hold takes into its own start, instead of a wait kernel of its own in front of it. That saves the launch and
+ * keeps the kernel's early start behind its predecessor (a plain wait kernel in between ends that overlap: 3.5 us on
+ * every GDN output norm, measured). ds4_gpu_pair_wait_next arms it; a kernel that cannot hold, or any other mark,
+ * first turns it back into the wait kernel (pair_hold_flush), so an armed wait is never lost. */
+static const uint32_t *g_pair_hold_flag;   /* NULL: nothing armed */
+static uint32_t g_pair_hold_seq;
+static uint32_t *g_pair_dead;              /* page-locked, mapped: nonzero once a wait gave up */
+static int pair_hold_flush(void);
+
 #include "ds4_qwen4_cuda.cuh"
 
 /* Side region: work encoded between ds4_gpu_side_begin() and
@@ -47218,18 +47228,198 @@ extern "C" int ds4_gpu_pair_init(void) {
     return 1;
 }
 
+/* Counter marks (2 Dec 2026), for one token on both cards, where a wait costs more than the work it orders. A driver
+ * event handed from one card's queue to the other's takes 10-19 us. Here the marking card stores a counter into the
+ * other card's memory through the peer mapping (a one-thread kernel at the end of its queue) and the waiting card's
+ * queue holds in a one-thread kernel that spins on its own memory until the counter is there: about 6 us for a whole
+ * exchange of four kernels a card against 13 with events (measured standalone: 300,000 exchanges of up to 48 KiB
+ * written through the peer mapping and read with plain loads, no wrong value). Stores cross the link in the order
+ * they were issued, so what a card queued before its mark has arrived when the counter has.
+ * A wait gives up after CUDA_PAIR_SPIN_LIMIT polls (seconds; a hand-over takes microseconds) and says so in
+ * page-locked memory both cards map; every later mark or wait then fails, which fails the step.
+ * Slots from CUDA_PAIR_SPIN_FIRST up take counters; the prompt pass's per-layer marks (long waits, where the latency
+ * does not matter) stay driver events. DS4_CUDA_PAIR_SPIN=0: driver events everywhere. */
+enum { CUDA_PAIR_SPIN_FIRST = 150, CUDA_PAIR_SPIN_LIMIT = 1000000000u };
+static uint32_t *g_pair_inbox[2];                  /* on card t: one counter a slot, written by the other card */
+static uint32_t g_pair_seq[2][CUDA_PAIR_MARKS];    /* the last counter card t posted for a slot */
+static uint32_t *g_pair_done[2];                   /* on card t: blocks of its send kernels that have finished */
+static uint32_t g_pair_done_n[2];                  /* that counter once every send launched so far has finished */
+static int g_pair_spin = -1;
+
+/* The mark kernels are launched like the Qwen kernels around them (qwen4_cuda::launch: programmatic dependent
+ * launch where the card has it): each waits for its predecessor, then lets its successor become resident, so the
+ * kernel after a mark starts loading its weights while the mark runs instead of being launched when it has ended. */
+__global__ static void pair_post_kernel(uint32_t *flag, uint32_t seq) {
+    qwen4_cuda::pdl_enter();
+    *flag = seq;
+    __threadfence_system();
+}
+
+__global__ static void pair_spin_kernel(const uint32_t *flag, uint32_t seq, uint32_t *dead) {
+    qwen4_cuda::pdl_enter();
+    uint32_t spins = 0;
+    while ((int32_t)(*(const volatile uint32_t *)flag - seq) < 0) {
+        if (++spins > CUDA_PAIR_SPIN_LIMIT) {
+            *dead = 1u;
+            __threadfence_system();
+            return;
+        }
+    }
+}
+
+static int pair_spin_ready(void) {
+    if (g_pair_spin >= 0) return g_pair_spin;
+    const char *env = getenv("DS4_CUDA_PAIR_SPIN");
+    if (env && atoi(env) == 0) return g_pair_spin = 0;
+    const int saved = g_stream_tier;
+    void *dead = NULL;
+    int ok = cudaHostAlloc(&dead, 4096, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess;
+    for (int t = 0; t < 2 && ok; t++) {
+        void *p = NULL, *d = NULL;
+        ok = ds4_gpu_set_current_device(t) == 0 &&
+             cudaMalloc(&p, CUDA_PAIR_MARKS * sizeof(uint32_t)) == cudaSuccess &&
+             cudaMemset(p, 0, CUDA_PAIR_MARKS * sizeof(uint32_t)) == cudaSuccess &&
+             cudaMalloc(&d, 64) == cudaSuccess && cudaMemset(d, 0, 64) == cudaSuccess;
+        g_pair_inbox[t] = (uint32_t *)p;
+        g_pair_done[t] = (uint32_t *)d;
+    }
+    (void)ds4_gpu_set_current_device(saved < 0 ? 0 : saved);
+    if (!ok) {
+        (void)cudaGetLastError();
+        fprintf(stderr, "ds4: card pair: no memory for counter marks, using driver events\n");
+        return g_pair_spin = 0;
+    }
+    memset(dead, 0, 4096);
+    g_pair_dead = (uint32_t *)dead;
+    return g_pair_spin = 1;
+}
+
+static int pair_spin_slot(uint32_t slot) {
+    if (slot < CUDA_PAIR_SPIN_FIRST || !pair_spin_ready()) return 0;
+    if (*(const volatile uint32_t *)g_pair_dead) {
+        static int said;
+        if (!said) fprintf(stderr, "ds4: card pair: a hand-over between the cards timed out\n");
+        said = 1;
+        return -1;
+    }
+    return 1;
+}
+
+/* An armed wait (ds4_gpu_pair_wait_next) that no kernel took: as the wait kernel, now. */
+static int pair_hold_flush(void) {
+    if (!g_pair_hold_flag) return 1;
+    const uint32_t *flag = g_pair_hold_flag;
+    g_pair_hold_flag = NULL;
+    qwen4_cuda::launch(pair_spin_kernel, 1, 1, 0, flag, g_pair_hold_seq, g_pair_dead);
+    return cuda_ok(cudaGetLastError(), "card pair counter wait");
+}
+
 /* the current card: mark `slot` after the work queued so far */
 extern "C" int ds4_gpu_pair_mark(uint32_t slot) {
     const int t = g_stream_tier;
-    if (!g_pair_on || t < 0 || t > 1 || slot >= CUDA_PAIR_MARKS) return 0;
+    if (!g_pair_on || t < 0 || t > 1 || slot >= CUDA_PAIR_MARKS || !pair_hold_flush()) return 0;
+    const int spin = pair_spin_slot(slot);
+    if (spin < 0) return 0;
+    if (spin) {
+        qwen4_cuda::launch(pair_post_kernel, 1, 1, 0, g_pair_inbox[1 - t] + slot, ++g_pair_seq[t][slot]);
+        return cuda_ok(cudaGetLastError(), "card pair counter mark");
+    }
     return cuda_ok(cudaEventRecord(g_pair_ev[t][slot], cuda_decode_stream()), "card pair mark");
 }
 
 /* the current card: what it queues from here on runs after the other card's mark `slot` */
 extern "C" int ds4_gpu_pair_wait(uint32_t slot) {
     const int t = g_stream_tier;
-    if (!g_pair_on || t < 0 || t > 1 || slot >= CUDA_PAIR_MARKS) return 0;
+    if (!g_pair_on || t < 0 || t > 1 || slot >= CUDA_PAIR_MARKS || !pair_hold_flush()) return 0;
+    const int spin = pair_spin_slot(slot);
+    if (spin < 0) return 0;
+    if (spin) {
+        qwen4_cuda::launch(pair_spin_kernel, 1, 1, 0, (const uint32_t *)(g_pair_inbox[t] + slot), g_pair_seq[1 - t][slot],
+                           g_pair_dead);
+        return cuda_ok(cudaGetLastError(), "card pair counter wait");
+    }
     return cuda_ok(cudaStreamWaitEvent(cuda_decode_stream(), g_pair_ev[1 - t][slot], 0), "card pair wait");
+}
+
+/* The current card: as ds4_gpu_pair_wait, but where the marks are counters the wait is armed for the next kernel
+ * launched on this card, which holds at its own start if it can (the GDN output norm, the experts' sum); call it
+ * right before that kernel's launch. */
+extern "C" int ds4_gpu_pair_wait_next(uint32_t slot) {
+    const int t = g_stream_tier;
+    if (!g_pair_on || t < 0 || t > 1 || slot >= CUDA_PAIR_MARKS || !pair_hold_flush()) return 0;
+    const int spin = pair_spin_slot(slot);
+    if (spin < 0) return 0;
+    if (!spin) return ds4_gpu_pair_wait(slot);
+    g_pair_hold_flag = g_pair_inbox[t] + slot;
+    g_pair_hold_seq = g_pair_seq[1 - t][slot];
+    return 1;
+}
+
+/* The sending side of a hand-over as ONE launch: copy up to two ranges into the other card's memory, then post the
+ * mark. Every thread fences its stores before its block counts itself done, and the block that completes the count
+ * stores the counter, so what the mark orders has arrived by construction. `done` only ever grows: `last` is its
+ * value once all blocks of this launch have counted. */
+template<typename W>
+__global__ static void pair_send_kernel(W *d0, const W *s0, uint32_t n0, W *d1, const W *s1, uint32_t n1,
+                                        uint32_t *done, uint32_t last, uint32_t *flag, uint32_t seq) {
+    qwen4_cuda::pdl_enter();
+    const uint32_t step = gridDim.x * blockDim.x, first = blockIdx.x * blockDim.x + threadIdx.x;
+    for (uint32_t i = first; i < n0; i += step) d0[i] = s0[i];
+    for (uint32_t i = first; i < n1; i += step) d1[i] = s1[i];
+    __threadfence_system();
+    __syncthreads();
+    if (!threadIdx.x && atomicAdd(done, 1u) + 1u == last) {
+        *flag = seq;
+        __threadfence_system();
+    }
+}
+
+extern "C" int ds4_gpu_tp2_push(ds4_gpu_tensor *dst, uint64_t dst_off, const ds4_gpu_tensor *src, uint64_t src_off,
+                                uint64_t bytes);
+
+static int pair_send_range_ok(const ds4_gpu_tensor *dst, uint64_t dst_off, const ds4_gpu_tensor *src, uint64_t src_off,
+                              uint64_t bytes) {
+    if (!bytes) return 1;
+    return dst && src && dst->ptr && src->ptr && dst_off <= dst->bytes && bytes <= dst->bytes - dst_off &&
+           src_off <= src->bytes && bytes <= src->bytes - src_off && !(bytes & 3u) && !(dst_off & 3u) && !(src_off & 3u);
+}
+
+/* The current card: copy src0 (and src1; bytes1 = 0 for none) into the other card's dst0 (dst1), then mark `slot`,
+ * after the work queued so far. With driver-event marks: the copies, then the mark. */
+extern "C" int ds4_gpu_pair_send(uint32_t slot,
+                                 ds4_gpu_tensor *dst0, uint64_t dst0_off, const ds4_gpu_tensor *src0, uint64_t src0_off,
+                                 uint64_t bytes0,
+                                 ds4_gpu_tensor *dst1, uint64_t dst1_off, const ds4_gpu_tensor *src1, uint64_t src1_off,
+                                 uint64_t bytes1) {
+    const int t = g_stream_tier;
+    if (!g_pair_on || t < 0 || t > 1 || slot >= CUDA_PAIR_MARKS || !pair_hold_flush() ||
+        !pair_send_range_ok(dst0, dst0_off, src0, src0_off, bytes0) ||
+        !pair_send_range_ok(dst1, dst1_off, src1, src1_off, bytes1)) return 0;
+    const int spin = pair_spin_slot(slot);
+    if (spin < 0) return 0;
+    if (!spin || bytes0 + bytes1 >= ((uint64_t)4 << 20) || !(bytes0 + bytes1)) {
+        return (!bytes0 || ds4_gpu_tp2_push(dst0, dst0_off, src0, src0_off, bytes0) != 0) &&
+               (!bytes1 || ds4_gpu_tp2_push(dst1, dst1_off, src1, src1_off, bytes1) != 0) &&
+               ds4_gpu_pair_mark(slot) != 0;
+    }
+    char *d0 = bytes0 ? (char *)dst0->ptr + dst0_off : NULL, *d1 = bytes1 ? (char *)dst1->ptr + dst1_off : NULL;
+    const char *s0 = bytes0 ? (const char *)src0->ptr + src0_off : NULL;
+    const char *s1 = bytes1 ? (const char *)src1->ptr + src1_off : NULL;
+    const bool wide = !(((uintptr_t)d0 | (uintptr_t)s0 | (uintptr_t)d1 | (uintptr_t)s1 | bytes0 | bytes1) & 15u);
+    const uint64_t unit = wide ? 16u : 4u, units = (bytes0 + bytes1) / unit;
+    const uint32_t blocks = (uint32_t)std::min<uint64_t>((units + 1023u) / 1024u, 64u);
+    const uint32_t last = g_pair_done_n[t] + blocks, seq = g_pair_seq[t][slot] + 1u;
+    if (wide)
+        qwen4_cuda::launch(pair_send_kernel<uint4>, blocks, 256, 0, (uint4 *)d0, (const uint4 *)s0, (uint32_t)(bytes0 / 16u),
+            (uint4 *)d1, (const uint4 *)s1, (uint32_t)(bytes1 / 16u), g_pair_done[t], last, g_pair_inbox[1 - t] + slot, seq);
+    else
+        qwen4_cuda::launch(pair_send_kernel<uint32_t>, blocks, 256, 0, (uint32_t *)d0, (const uint32_t *)s0,
+            (uint32_t)(bytes0 / 4u), (uint32_t *)d1, (const uint32_t *)s1, (uint32_t)(bytes1 / 4u), g_pair_done[t], last,
+            g_pair_inbox[1 - t] + slot, seq);
+    if (!cuda_ok(cudaGetLastError(), "card pair send")) return 0;
+    g_pair_done_n[t] = last;
+    g_pair_seq[t][slot] = seq;
+    return 1;
 }
 
 extern "C" int ds4_gpu_tp2_signal(int from_tier, int to_tier) {
