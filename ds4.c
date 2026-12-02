@@ -64617,10 +64617,18 @@ static bool qwen4_graph_fused(const ds4_qwen4_gpu_graph *g, uint32_t T) {
     return T >= 3u && T <= QWEN4_EXACT_ROWS_MAX && g->verify_rows_exact;
 }
 
+/* The head rows an MTP draft is scored over. A draft only has to be right, not complete: over the first 65,536 rows
+ * the head costs a quarter, and the drafts of a code rewrite are accepted 97.8% of the time; on prose they are
+ * accepted 61.1% of the time over 65,536 rows, 65.2% over 131,072 and 67.7% over all 248,320 (measured 2 Dec 2026).
+ * Without DS4_QWEN4_MTP_DRAFT_ROWS the choice follows the session: the short head while at least seven of the last
+ * eight first drafts were accepted, the whole head otherwise (g_qwen4_draft_short, set by the MTP cycle). */
+static bool g_qwen4_draft_short;
+enum { QWEN4_MTP_DRAFT_SHORT = 65536 };
 static uint32_t qwen4_mtp_draft_rows(void) {
     /* read per cycle so the A/B harnesses can switch it per step */
     const char *env = getenv("DS4_QWEN4_MTP_DRAFT_ROWS");
-    const long long v = env && env[0] ? strtoll(env, NULL, 10) : 0;
+    if (!env || !env[0]) return g_qwen4_draft_short ? (uint32_t)QWEN4_MTP_DRAFT_SHORT : DS4_N_VOCAB;
+    const long long v = strtoll(env, NULL, 10);
     return v > 0 && v < (long long)DS4_N_VOCAB ? (uint32_t)v : DS4_N_VOCAB;
 }
 /* top-k blocks per query: radix select (DS4_QWEN4_NO_IDX_SELECT=1 restores the argsort path) */
@@ -64654,14 +64662,16 @@ static uint32_t qwen4_env_u32(const char *name, uint32_t fallback) {
  * front 33 us, a layer's experts 29 us, the attention query projection 23 us, the head 450 us).
  * DS4_QWEN4_TP_DECODE is a mask: 1 routed experts, 2 the GDN front's gate rows, 4 the attention query projection,
  * 8 the output head, 16 the experts of drafted rows, 32 a wide verify block's rows divided between the cards
- * (qwen4_rs_layer, further down). Default: all, 63; measured steady 182 tokens a second against 162 on one card
- * for plain tokens, the same logits. DS4_QWEN4_TPD_ROWS_PCT (default 60): the share of the query projection's rows
+ * (qwen4_rs_layer, further down), 64 a layer's output projection (GDN output, attention output) by output rows
+ * for a single token. Default: 63, all but the last: measured steady 183 tokens a second against 160 on one card
+ * for plain tokens, the same logits; with bit 64 as well 184 (17 MB of weights a product: the hand-over takes what
+ * the halved read gives), so it is left off. DS4_QWEN4_TPD_ROWS_PCT (default 60): the share of the query projection's rows
  * the first card keeps; DS4_QWEN4_TPD_HEAD_PCT (default 50) for the head; DS4_QWEN4_TPD_MOE_SLOTS (default 6): the
  * routed experts the first card keeps (the helper takes the others and the shared expert). */
 enum { QWEN4_TPD_MOE = 1, QWEN4_TPD_GDN = 2, QWEN4_TPD_ATTN = 4, QWEN4_TPD_HEAD = 8, QWEN4_TPD_ROWS = 16,
-       QWEN4_TPD_BLOCK = 32 };
+       QWEN4_TPD_BLOCK = 32, QWEN4_TPD_OUT = 64 };
 enum { QWEN4_TPD_ALL = QWEN4_TPD_MOE | QWEN4_TPD_GDN | QWEN4_TPD_ATTN | QWEN4_TPD_HEAD | QWEN4_TPD_ROWS |
-                       QWEN4_TPD_BLOCK };
+                       QWEN4_TPD_BLOCK };   /* the default; QWEN4_TPD_OUT gave nothing and stays a switch */
 enum { QWEN4_TPD_MARK_GO = 150, QWEN4_TPD_MARK_BACK = 151 };
 enum {
 #define QWEN4_IDX_FIELD(field_) QWEN4_SET_##field_,
@@ -64761,6 +64771,19 @@ static bool qwen4_tpd_gemv2(const ds4_model *m, const ds4_gpu_tensor *x, ds4_gpu
                                      o1, (uint64_t)c1 * fs, o1_theirs, (uint64_t)c1 * fs, b1);
     return ok && qwen4_tpd_rows(m, w0, o0, x, 0, c0) && (!w1 || qwen4_tpd_rows(m, w1, o1, x, 0, c1)) &&
            qwen4_tpd_join();
+}
+
+/* out = w x for one token with the upper half of the rows on the helper, where `what` is switched on; the plain
+ * product otherwise. x_theirs / out_theirs: the helper's tensors of the same transients. */
+static bool qwen4_tpd_gemv_or(ds4_qwen4_gpu_graph *g, const ds4_model *m, uint32_t what, const ds4_tensor *w,
+                              ds4_gpu_tensor *out, uint32_t out_set, const ds4_gpu_tensor *x, uint32_t x_set,
+                              uint32_t T) {
+    if (qwen4_tpd_use(g, T, what)) {
+        static int pct = -1;
+        if (pct < 0) pct = (int)qwen4_env_u32("DS4_QWEN4_TPD_OUT_PCT", 50u);
+        return qwen4_tpd_gemv2(m, x, g->other_set[x_set], w, out, g->other_set[out_set], NULL, NULL, NULL, (uint32_t)pct);
+    }
+    return qwen4_gemv(out, m, w, x, T);
 }
 
 /* A few rows at once (the MTP verify rows: the accepted token and its drafts). The dense matrices of a layer are read
@@ -65142,6 +65165,10 @@ static bool qwen4_graph_linear_ex(ds4_qwen4_gpu_graph *g, const ds4_model *m, co
         ok = ds4_gpu_qwen4_gdn_out_tensor(g->lin_o, g->z, m->map, m->size, l->lin_norm->abs_offset, T,
                                           DS4_N_LIN_V_HEAD, DS4_N_LIN_HEAD_DIM, DS4_RMS_EPS) != 0;
     }
+#ifdef QWEN4_SPLIT_BUILD
+    if (ok && out_rows >= T)   /* one token on both cards: the upper output rows on the helper */
+        return qwen4_tpd_gemv_or(g, m, QWEN4_TPD_OUT, l->lin_out, g->blk, QWEN4_SET_blk, g->lin_o, QWEN4_SET_lin_o, T);
+#endif
     if (ok && out_rows) ok = qwen4_gemv(g->blk, m, l->lin_out, g->lin_o, out_rows < T ? out_rows : T);
     return ok;
 }
@@ -65365,7 +65392,11 @@ static bool qwen4_graph_attention(ds4_qwen4_gpu_graph *g, const ds4_model *m, co
                                   uint32_t il, uint32_t pos0, uint32_t T) {
     return qwen4_graph_attention_cache(g, m, l, il, pos0, T, false) &&
            qwen4_graph_attention_core_rows(g, il, pos0, T) &&
+#ifdef QWEN4_SPLIT_BUILD
+           qwen4_tpd_gemv_or(g, m, QWEN4_TPD_OUT, l->attn_output, g->blk, QWEN4_SET_blk, g->attn_o, QWEN4_SET_attn_o, T);
+#else
            qwen4_gemv(g->blk, m, l->attn_output, g->attn_o, T);
+#endif
 }
 
 /* T rows append their K/V and indexer keys; only the last row attends and
@@ -66284,6 +66315,20 @@ static bool qwen4_rs_layer(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4
 }
 #endif
 
+/* An MTP draft's head over its first `rows` rows. Over the whole vocabulary it is the output head of a single token,
+ * shared with the helper where that is (bit 8 of DS4_QWEN4_TP_DECODE). */
+static bool qwen4_mtp_draft_head(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w, uint32_t rows) {
+#ifdef QWEN4_SPLIT_BUILD
+    if (rows >= DS4_N_VOCAB && g->tw_logits && qwen4_tpd_use(g, 1u, QWEN4_TPD_HEAD)) {
+        static int pct = -1;
+        if (pct < 0) pct = (int)qwen4_env_u32("DS4_QWEN4_TPD_HEAD_PCT", 50u);
+        return qwen4_tpd_gemv2(m, g->mixed, g->other_set[QWEN4_SET_mixed], w->output, g->logits, g->tw_logits,
+                               NULL, NULL, NULL, (uint32_t)pct);
+    }
+#endif
+    return qwen4_gemv_rows(g->logits, m, w->output, g->mixed, 1, rows);
+}
+
 /* Forward T tokens at g->pos..; logits (optional) receive the last token's
  * row, or all T rows with all_rows (T <= n_logit_rows).  T <= cap_tokens;
  * everything is causal by construction because the recurrent kernels walk
@@ -67049,7 +67094,7 @@ static bool qwen4_graph_mtp_steps(ds4_qwen4_gpu_graph *g, const ds4_model *m, co
         ok = last && qwen4_graph_hc_mix(g, m, l->nextn_hc_head_norm, l->nextn_hc_head_down, l->nextn_hc_head_up, NULL, 1) &&
              (gathered ? ds4_gpu_qwen4_matmul_q8_0_weights_tensor(g->logits, g->draft_head, (uint32_t)w->output->dim[0],
                                                                   head_rows, g->mixed) != 0
-                       : qwen4_gemv_rows(g->logits, m, w->output, g->mixed, 1, head_rows));
+                       : qwen4_mtp_draft_head(g, m, w, head_rows));
     }
     g->R = R_save;
     if (ok && gpu_argmax) ok = ds4_gpu_qwen4_argmax_tensor(g->mtp_argmax, g->mtp_argmax_tmp,
@@ -67151,7 +67196,7 @@ static bool qwen4_graph_mtp_chain_step(ds4_qwen4_gpu_graph *g, const ds4_model *
         last = ds4_gpu_tensor_view(g->mtp_R, 0, hc * emb_bytes);
         g->R = last;
         ok = last && qwen4_graph_hc_mix(g, m, l->nextn_hc_head_norm, l->nextn_hc_head_down, l->nextn_hc_head_up, NULL, 1) &&
-             qwen4_gemv_rows(g->logits, m, w->output, g->mixed, 1, chain_head_rows);
+             qwen4_mtp_draft_head(g, m, w, chain_head_rows);
     }
     g->R = R_save;
     if (ok) ok = ds4_gpu_qwen4_argmax_tensor(g->mtp_argmax, g->mtp_argmax_tmp, g->logits, chain_head_rows) != 0;
@@ -87801,6 +87846,10 @@ static void qwen4_spec_note_first_draft(ds4_session *s, bool accepted_first) {
     s->qwen4_depth_window = (s->qwen4_depth_window << 1u) | (accepted_first ? 1u : 0u);
     s->qwen4_depth_cycles++;
     if (accepted_first) s->qwen4_depth_accepted++;
+    /* the next draft's head: short while drafts keep being accepted (qwen4_mtp_draft_rows) */
+    uint32_t bits = 0;
+    for (uint32_t i = 0; i < 8u; i++) bits += (s->qwen4_depth_window >> i) & 1u;
+    g_qwen4_draft_short = s->qwen4_depth_cycles >= 8u && bits >= 7u;
 }
 
 /* One Qwen3.8 MTP cycle: evaluate first_token, or verify [first_token, draft]
