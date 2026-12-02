@@ -72748,10 +72748,20 @@ static bool qwen4_gpu_verify_enabled(void) {
 #ifdef DS4_HAS_QWEN4_METAL
     return false;
 #else
-    /* Two cards keep the host download, like the tensor-parallel heads: the frontier tensors here come from
-     * ds4_gpu_tensor_alloc (the first card) and are swapped with or copied from the graph's logits, which live on
-     * the card of the last layer and have a twin on the other card when both cards run a prompt pass. */
-    return !qwen4_two_cards();
+    /* The layer split keeps the host download: the frontier tensors here come from ds4_gpu_tensor_alloc (the first
+     * card) and are swapped with or copied from the graph's logits, which there live on the second card. With every
+     * weight on both cards (DS4_CUDA_TP2) a decode step's logits are the first card's, the helper's half of the head
+     * arrives before the next kernel of the first card runs, and a prompt pass that ended on the other card leaves
+     * its logits on the host: the token is chosen on the card as with one card. DS4_QWEN4_TP_DEVICE_TOP=0 keeps the
+     * host download. */
+    if (!qwen4_two_cards()) return true;
+#ifdef QWEN4_SPLIT_BUILD
+    static int tp_top = -1;
+    if (tp_top < 0) tp_top = qwen4_env_u32("DS4_QWEN4_TP_DEVICE_TOP", 1u) != 0u;
+    return g_qwen4_tp2 && tp_top;
+#else
+    return false;
+#endif
 #endif
 }
 
