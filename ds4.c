@@ -66168,15 +66168,39 @@ static uint32_t qwen4_rs_rows(const ds4_qwen4_gpu_graph *g, uint32_t T, bool wid
     return r0;
 }
 
-/* The helper's rows of the residual streams: to it before the first divided layer (back = false), from it after
- * the last (back = true; the first card then waits for them). */
-static bool qwen4_rs_residual(ds4_qwen4_gpu_graph *g, uint32_t T, uint32_t r0, bool back) {
+/* The helper's rows of the residual streams go to it before the first divided layer. */
+static bool qwen4_rs_residual(ds4_qwen4_gpu_graph *g, uint32_t T, uint32_t r0) {
     const uint64_t row = (uint64_t)DS4_N_EMBD * DS4_N_HC * sizeof(float), n1 = T - r0;
-    ds4_gpu_tensor *f_R = g->R, *h_R = g->other_set[QWEN4_SET_R];
-    if (!back) return ds4_gpu_pair_send(QWEN4_TPD_MARK_GO, h_R, 0, f_R, r0 * row, n1 * row, NULL, 0, NULL, 0, 0) != 0;
+    return ds4_gpu_pair_send(QWEN4_TPD_MARK_GO, g->other_set[QWEN4_SET_R], 0, g->R, r0 * row, n1 * row,
+                             NULL, 0, NULL, 0, 0) != 0;
+}
+
+/* After the last layer of a divided block: the helper's residual rows return to the first card (the predictor and a
+ * later step read them there). head: the block's logits are wanted for every row, so each card also runs the output
+ * mixer and the output head for its own rows (16 rows of a 248,320-row head are 9% of a block on one card), and the
+ * helper's rows of the logits cross to the first card's tensor, where the rows' first choices are taken as before.
+ * The first card then waits for all of it. DS4_QWEN4_TPD_BLOCK_HEAD=0: the head for all rows on the first card. */
+static bool qwen4_rs_finish(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w, uint32_t T, uint32_t r0,
+                            bool head) {
+    const uint32_t n1 = T - r0;
+    const uint64_t fs = sizeof(float), row = (uint64_t)DS4_N_EMBD * DS4_N_HC * fs, row_v = (uint64_t)DS4_N_VOCAB * fs;
+    ds4_gpu_tensor *f_R = g->R, *h_R = g->other_set[QWEN4_SET_R], *f_logits = g->logits, *h_logits = g->tw_logits;
+    qwen4_scratch_swap(g);
     bool ok = ds4_gpu_set_current_device(1) == 0 &&
               ds4_gpu_pair_send(QWEN4_TPD_MARK_BACK, f_R, r0 * row, h_R, 0, n1 * row, NULL, 0, NULL, 0, 0) != 0;
+    if (ok && head) {
+        g->logits = h_logits;
+        ok = qwen4_graph_hc_mix(g, m, w->output_hc_norm, w->output_hc_down, w->output_hc_up, NULL, n1) &&
+             qwen4_gemv(g->logits, m, w->output, g->mixed, n1);
+        g->logits = f_logits;
+        ok = ok && ds4_gpu_pair_send(QWEN4_TPD_MARK_BACK, f_logits, r0 * row_v, h_logits, 0, n1 * row_v,
+                                     NULL, 0, NULL, 0, 0) != 0;
+    }
+    qwen4_scratch_swap(g);
     ok = ds4_gpu_set_current_device(0) == 0 && ok;
+    if (ok && head)
+        ok = qwen4_graph_hc_mix(g, m, w->output_hc_norm, w->output_hc_down, w->output_hc_up, NULL, r0) &&
+             qwen4_gemv(g->logits, m, w->output, g->mixed, r0);
     return ok && ds4_gpu_pair_wait(QWEN4_TPD_MARK_BACK) != 0;
 }
 
@@ -66363,9 +66387,8 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
         const ds4_layer_weights *l = &w->layer[il];
 #ifdef QWEN4_SPLIT_BUILD
         if (rs_on && il >= rs_first) {
-            if (il == rs_first) ok = qwen4_rs_residual(g, T, rs_r0, false);
+            if (il == rs_first) ok = qwen4_rs_residual(g, T, rs_r0);
             ok = ok && qwen4_rs_layer(g, m, l, il, pos0, T, rs_r0, il == rs_first);
-            if (ok && il + 1u == il_end) ok = qwen4_rs_residual(g, T, rs_r0, true);
             continue;
         }
 #endif
@@ -66495,7 +66518,18 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
                 1000.0 * prof[2], 1000.0 * prof[3], 1000.0 * prof[4], 1000.0 * prof[5]);
     }
 #undef QWEN4_PROF
-    if (ok && (logits_out || g->gpu_logits_only) && all_rows) {
+    bool rs_head = false;
+#ifdef QWEN4_SPLIT_BUILD
+    if (rs_on) {   /* a divided block: the helper's residual rows back; with all rows' logits wanted, the head too */
+        static int head_env = -1;
+        if (head_env < 0) head_env = qwen4_env_u32("DS4_QWEN4_TPD_BLOCK_HEAD", 1u) != 0u;
+        rs_head = ok && head_env && all_rows && (logits_out || g->gpu_logits_only) && g->tw_logits != NULL;
+        if (ok) ok = qwen4_rs_finish(g, m, w, T, rs_r0, rs_head);
+    }
+#endif
+    if (rs_head) {
+        /* both cards ran the output mixer and head for their rows (qwen4_rs_finish) */
+    } else if (ok && (logits_out || g->gpu_logits_only) && all_rows) {
         ok = qwen4_graph_hc_mix(g, m, w->output_hc_norm, w->output_hc_down, w->output_hc_up, NULL, T) &&
              qwen4_gemv(g->logits, m, w->output, g->mixed, T);
     } else if (ok && (logits_out || g->gpu_logits_only)) {
