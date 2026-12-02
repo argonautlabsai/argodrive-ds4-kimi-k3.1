@@ -66152,17 +66152,28 @@ static void qwen4_scratch_swap(ds4_qwen4_gpu_graph *g) {   /* the transients onl
     }
 }
 
-/* The rows the first card keeps of a block of T rows; 0: the block is not divided. */
+/* The rows the first card keeps of a block of T rows; 0: the block is not divided.
+ * Two kinds of step are divided: a wide verify block (4 to 16 rows of copied drafts), and, with
+ * DS4_QWEN4_TPD_MTP_ROWS=1, an MTP verify step (2 or 3 rows: the accepted token and its drafts; known by the
+ * snapshot it asks for after its first row), where the first card keeps DS4_QWEN4_TPD_MTP_KEEP rows (default 1) and
+ * the helper runs the drafts' rows. A 2- or 3-row step's kernels round every row like a single-token step whatever
+ * the row count, so a row may be run alone. Off by default: measured 2 Dec with identical answers, it is slower
+ * than sharing the step's pieces (prose 198 -> 190 tokens a second, code 260 -> 257; two rows kept: 250), because
+ * a 2-row step's kernels are bound by one read of the weights, not by the rows' arithmetic. */
 static uint32_t qwen4_rs_rows(const ds4_qwen4_gpu_graph *g, uint32_t T, bool wide_exact) {
-    static int mask = -1, min_rows = -1, pct = -1;
+    static int mask = -1, min_rows = -1, pct = -1, mtp_rows = -1, mtp_keep = -1;
     if (mask < 0) {
         mask = (int)qwen4_env_u32("DS4_QWEN4_TP_DECODE", QWEN4_TPD_ALL);
         min_rows = (int)qwen4_env_u32("DS4_QWEN4_TPD_BLOCK_ROWS", 4u);
         pct = (int)qwen4_env_u32("DS4_QWEN4_TPD_BLOCK_PCT", 50u);
+        mtp_rows = (int)qwen4_env_u32("DS4_QWEN4_TPD_MTP_ROWS", 0u);
+        mtp_keep = (int)qwen4_env_u32("DS4_QWEN4_TPD_MTP_KEEP", 1u);
     }
-    if (!g_qwen4_tp2 || !(mask & QWEN4_TPD_BLOCK) || !wide_exact || !g->other_set || g->tier != 0 || g->tp_active ||
-        g->ssd_streaming || g->part_end || g->steer_dirs || g->dump_prompt_rows || min_rows < 2 ||
-        T < (uint32_t)min_rows || T > QWEN4_EXACT_ROWS_MAX) return 0u;
+    if (!g_qwen4_tp2 || !(mask & QWEN4_TPD_BLOCK) || !g->other_set || g->tier != 0 || g->tp_active ||
+        g->ssd_streaming || g->part_end || g->steer_dirs || g->dump_prompt_rows) return 0u;
+    if (mtp_rows && !wide_exact && g->snap_after_first && T >= 2u && T <= 3u)
+        return mtp_keep >= 1 && (uint32_t)mtp_keep < T ? (uint32_t)mtp_keep : 1u;
+    if (!wide_exact || min_rows < 2 || T < (uint32_t)min_rows || T > QWEN4_EXACT_ROWS_MAX) return 0u;
     uint32_t r0 = (T * (uint32_t)(pct < 5 ? 5 : pct > 95 ? 95 : pct) + 99u) / 100u;
     if (r0 < 1u) r0 = 1u;
     if (r0 > T - 1u) r0 = T - 1u;
