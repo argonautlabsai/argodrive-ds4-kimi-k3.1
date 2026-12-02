@@ -66221,12 +66221,16 @@ static bool qwen4_rs_layer(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4
     ok = ok && qwen4_graph_hc_mix(g, m, l->hc_attn_norm, l->hc_attn_down, l->hc_attn_up, l->hc_attn_inject, r0);
     if (ok && linear && proj) ok = qwen4_gemv_pair(g->qkv, g->z, m, l->lin_qkv, l->lin_gate, g->mixed, r0);
     ok = ok && ds4_gpu_pair_wait(QWEN4_TPD_MARK_BACK) != 0;
-    if (ok && linear) ok = qwen4_graph_linear_ex(g, m, l, il, T, proj, proj ? r0 : T);
+    if (ok && linear) ok = qwen4_graph_linear_ex(g, m, l, il, T, proj, proj ? 0u : T);
     else if (ok) ok = qwen4_graph_attention_cache(g, m, l, il, pos0, T, false) &&
                       qwen4_graph_attention_core_rows(g, il, pos0, T) &&
-                      qwen4_gemv(g->blk, m, l->attn_output, g->attn_o, proj ? r0 : T);
-    ok = ok && (proj ? ds4_gpu_pair_send(QWEN4_TPD_MARK_GO, h_in, 0, f_in, r0 * row_in, n1 * row_in, NULL, 0, NULL, 0, 0)
-                     : ds4_gpu_pair_send(QWEN4_TPD_MARK_GO, h_blk, 0, f_blk, r0 * row, n1 * row, NULL, 0, NULL, 0, 0)) != 0;
+                      (proj || qwen4_gemv(g->blk, m, l->attn_output, g->attn_o, T));
+    /* the helper's rows leave before the first card projects its own, so both project at the same time (sent after,
+     * the helper started a projection late and the first card then waited for it at the next layer: 4.6% of its
+     * time, measured) */
+    ok = ok && (proj ? ds4_gpu_pair_send(QWEN4_TPD_MARK_GO, h_in, 0, f_in, r0 * row_in, n1 * row_in, NULL, 0, NULL, 0, 0) != 0 &&
+                       qwen4_gemv(g->blk, m, w_out, f_in, r0)
+                     : ds4_gpu_pair_send(QWEN4_TPD_MARK_GO, h_blk, 0, f_blk, r0 * row, n1 * row, NULL, 0, NULL, 0, 0) != 0);
     /* the helper: the output projection, the residual combine, the FFN-side mixer, the router, the experts and
      * their sum for its rows */
     qwen4_scratch_swap(g);
