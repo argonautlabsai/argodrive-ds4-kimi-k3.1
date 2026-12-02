@@ -12,8 +12,8 @@ documents what this fork adds for NVIDIA cards:
 - **A lookup drafter** that copies drafts from the context and verifies them in one wide step, beside the model's own
   MTP drafter.
 - **The n-gram table in free VRAM**, for prompts of text not read before.
-- **Tom Fairfield's Qwen kernel work** ([fairfieldt/ds4](https://github.com/fairfieldt/ds4), MIT), merged with its
-  history: dependent launch (PDL) for every Qwen kernel, fused decode and prefill kernels, session batches on CUDA.
+- **Tom Fairfield's Qwen kernel work** ([fairfieldt/ds4](https://github.com/fairfieldt/ds4), MIT), adapted to two
+  cards: dependent launch (PDL) for every Qwen kernel, fused decode and prefill kernels, session batches on CUDA.
 
 **The rule for everything on this page: the output is the output of plain decoding on one card.** No weight is
 re-quantized, no expert is skipped or approximated, and a draft is kept only when it equals the model's own first
@@ -254,5 +254,5 @@ Qwen3.8-Flash-Next support, the GGUF packs and the MTP drafter are Salvatore San
 [ds4](https://github.com/antirez/ds4). The dependent-launch kernels, the fused decode and prefill kernels, CUDA
 session batches, device-side argmax and the tensor-core vision encoder are Tom Fairfield's
 ([fairfieldt/ds4](https://github.com/fairfieldt/ds4), branches `qwen-1-ngram` to `qwen-12-prefill-fusion` and
-`nvidia-discrete-gpu-fixes`, MIT), merged here with their history. The end-of-turn fix for the server's chat cache is
+`nvidia-discrete-gpu-fixes`, 69 commits as of 1 December 2026, MIT). The end-of-turn fix for the server's chat cache is
 upstream's pull request 1325.

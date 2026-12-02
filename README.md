@@ -93,7 +93,6 @@ tag, [k31-cuda-20261125](https://github.com/argonautlabsai/argodrive-ds4-kimi-k3
 ## Credits
 
 Built on [Salvatore Sanfilippo’s ds4](https://github.com/antirez/ds4); the Kimi port started from its commit c97964b. The
-Qwen3.8 kernels include Tom Fairfield's work from [fairfieldt/ds4](https://github.com/fairfieldt/ds4) (MIT), merged with
-its history. The
-original README, model instructions and acknowledgements are in [UPSTREAM_README.md](UPSTREAM_README.md), and the
+Qwen3.8 kernels include Tom Fairfield's work from [fairfieldt/ds4](https://github.com/fairfieldt/ds4) (MIT). The original
+README, model instructions and acknowledgements are in [UPSTREAM_README.md](UPSTREAM_README.md), and the
 [license](LICENSE) is unchanged.
