@@ -64653,8 +64653,9 @@ static uint32_t qwen4_env_u32(const char *name, uint32_t fallback) {
  * rate only where a hand-over (2-3 us with counter marks, ds4_gpu_pair_send) is small against the piece (the GDN
  * front 33 us, a layer's experts 29 us, the attention query projection 23 us, the head 450 us).
  * DS4_QWEN4_TP_DECODE is a mask: 1 routed experts, 2 the GDN front's gate rows, 4 the attention query projection,
- * 8 the output head, 16 the experts of drafted rows (default: all, 31; measured steady 182 tokens a second against
- * 162 on one card, the same logits). DS4_QWEN4_TPD_ROWS_PCT (default 60): the share of the query projection's rows
+ * 8 the output head, 16 the experts of drafted rows, 32 a wide verify block's rows divided between the cards
+ * (qwen4_rs_layer, further down). Default: all, 63; measured steady 182 tokens a second against 162 on one card
+ * for plain tokens, the same logits. DS4_QWEN4_TPD_ROWS_PCT (default 60): the share of the query projection's rows
  * the first card keeps; DS4_QWEN4_TPD_HEAD_PCT (default 50) for the head; DS4_QWEN4_TPD_MOE_SLOTS (default 6): the
  * routed experts the first card keeps (the helper takes the others and the shared expert). */
 enum { QWEN4_TPD_MOE = 1, QWEN4_TPD_GDN = 2, QWEN4_TPD_ATTN = 4, QWEN4_TPD_HEAD = 8, QWEN4_TPD_ROWS = 16,
