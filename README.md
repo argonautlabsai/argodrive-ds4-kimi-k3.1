@@ -1,12 +1,13 @@
 <p align="center"><a href="https://argonautlabs.ai/"><img src="tools/kimi-k3/images/argodrive-mark.svg" width="112" alt="Argonaut Labs"></a></p>
 
-# Argodrive DS4 — Kimi K3.1 Pro and DeepSeek V4.1 Flash 1017
+# Argodrive DS4 — Kimi K3.1 Pro, DeepSeek V4.1 Flash 1017 and Qwen3.8-Flash-Next
 
 Run Kimi K3.1 Pro (2.8T) and DeepSeek V4.1 Flash 1017 locally, on one or two NVIDIA RTX PRO 6000 cards or on a MacBook Pro
 M5 Max, with the experts streamed from NVMe drives. On two cards Kimi decodes at 5.55 tok/s with a small drafter, and
-DeepSeek writes JSON at 111 tok/s with its own. The engine is built on Salvatore Sanfilippo's
-[ds4](https://github.com/antirez/ds4) and includes the CUDA and Metal ports, the expert caches and the weight-preparation
-tools. It is a source release: model weights, drivers and build tools are separate.
+DeepSeek writes JSON at 111 tok/s with its own. Qwen3.8-Flash-Next, which fits one card, decodes at 199 tok/s on two
+cards with its own drafter, and at 477 when most of the answer is a copy of the prompt. The engine is built on Salvatore
+Sanfilippo's [ds4](https://github.com/antirez/ds4) and includes the CUDA and Metal ports, the expert caches and the
+weight-preparation tools. It is a source release: model weights, drivers and build tools are separate.
 
 ## Results
 
@@ -37,6 +38,21 @@ All runs, switches and older results: [DeepSeek README](tools/deepseek-v41/READM
 [Kimi K3.1 Pro on one and two GPUs](https://argonautlabs.ai/research/kimi-k31-single-gpu.html) and
 [DeepSeek V4.1 Flash at 111 tokens per second on two GPUs](https://argonautlabs.ai/research/deepseek-v41-two-gpus.html).
 
+**Qwen3.8-Flash-Next (165 GiB Q4 pack, weights resident in VRAM). Same output as plain decoding on one card.**
+
+| Hardware | Workload | Prefill tok/s | Decode tok/s | Date |
+|---|---|---|---|---|
+| **2× RTX PRO 6000** (192 GB, CUDA) | Code rewrite, 2,863 output, MTP + lookup drafters | – | **476.5** | [2 Dec](tools/qwen38/README.md#results-2-december-2026) |
+| 2× RTX PRO 6000 | Same, MTP drafter / no drafter | – | 258.1 / 170.7 | [2 Dec](tools/qwen38/README.md#results-2-december-2026) |
+| 2× RTX PRO 6000 | 23,936-token prompt, 512-token summary, MTP drafter / no drafter | 6,879 | 198.9 / 169.3 | [2 Dec](tools/qwen38/README.md#results-2-december-2026) |
+| 2× RTX PRO 6000, layers split | Same prompt, MTP drafter | **7,502** | 177.8 | [2 Dec](tools/qwen38/README.md#the-layer-split) |
+| 1× RTX PRO 6000 (96 GB, CUDA) | Code rewrite, MTP + lookup / MTP / no drafter | – | 319.0 / 212.9 / 144.1 | [2 Dec](tools/qwen38/README.md#results-2-december-2026) |
+| 1× RTX PRO 6000 | 23,936-token prompt, summary, MTP drafter / no drafter | 5,139 | 164.3 / 144.3 | [2 Dec](tools/qwen38/README.md#results-2-december-2026) |
+
+Medians of three runs; a short prompt's prefill is "–".
+
+All runs, the card modes and the switches: [Qwen README](tools/qwen38/README.md).
+
 <p align="center"><img src="tools/kimi-k3/images/workstation.jpg" width="760" alt="Inside the workstation: two NVIDIA RTX PRO 6000 Blackwell cards above a Hyper M.2 x16 Gen5 card"></p>
 <p align="center"><em>The workstation behind these numbers: two RTX PRO 6000 Blackwell cards (96 GB each) above an M.2 card for the NVMe drives.</em></p>
 
@@ -45,8 +61,9 @@ All runs, switches and older results: [DeepSeek README](tools/deepseek-v41/READM
 **Kimi K3.1 Pro:** the [installation guide](https://argonautlabs.ai/guides/install-kimi-k31.html) covers the build, the
 weight download and preparation, the first run and troubleshooting; switches and tools are in the
 [Kimi README](tools/kimi-k3/README.md). **DeepSeek V4.1 Flash 1017:** the model file, the streaming switches and the
-two-card setup are in the [DeepSeek README](tools/deepseek-v41/README.md). No separate ds4 install or Argodrive Mac app
-is needed.
+two-card setup are in the [DeepSeek README](tools/deepseek-v41/README.md). **Qwen3.8-Flash-Next:** the download, the
+commands for one card, both cards and the layer split, and the switches are in the
+[Qwen README](tools/qwen38/README.md). No separate ds4 install or Argodrive Mac app is needed.
 
     git clone --branch main https://github.com/argonautlabsai/argodrive-ds4-kimi-k3.1.git
     cd argodrive-ds4-kimi-k3.1
@@ -66,7 +83,9 @@ What Kimi needs:
 Kimi starts in [`ds4_kimi_k3.c`](ds4_kimi_k3.c) and [`ds4_kimi_k3.h`](ds4_kimi_k3.h); the [server](ds4_k3_serve.c) and
 [draft verification](ds4_k3_draft.cuh) are in the `ds4_k3_*` files, and the Metal port is
 [`ds4_metal_k3.inc`](ds4_metal_k3.inc) with [`metal/k3.metal`](metal/k3.metal). DeepSeek V4.1 Flash runs on ds4's own
-engine with this fork's streaming switches. The default branch is `main`; for a fixed reproduction target use a release
+engine with this fork's streaming switches. Qwen3.8-Flash-Next runs on ds4's Qwen graph; the two-card modes, the
+lookup drafter and CUDA expert streaming are in [`ds4.c`](ds4.c), [`ds4_cuda.cu`](ds4_cuda.cu) and
+[`ds4_qwen4_cuda.cuh`](ds4_qwen4_cuda.cuh). The default branch is `main`; for a fixed reproduction target use a release
 tag, [k31-cuda-20261125](https://github.com/argonautlabsai/argodrive-ds4-kimi-k3.1/tree/k31-cuda-20261125) on CUDA or
 [k31-metal-20261111](https://github.com/argonautlabsai/argodrive-ds4-kimi-k3.1/tree/k31-metal-20261111) on a Mac.
 [Updating an old `kimi-k3` clone](tools/kimi-k3/BRANCH-MIGRATION.md).
@@ -74,5 +93,7 @@ tag, [k31-cuda-20261125](https://github.com/argonautlabsai/argodrive-ds4-kimi-k3
 ## Credits
 
 Built on [Salvatore Sanfilippo’s ds4](https://github.com/antirez/ds4); the Kimi port started from its commit c97964b. The
+Qwen3.8 kernels include Tom Fairfield's work from [fairfieldt/ds4](https://github.com/fairfieldt/ds4) (MIT), merged with
+its history. The
 original README, model instructions and acknowledgements are in [UPSTREAM_README.md](UPSTREAM_README.md), and the
 [license](LICENSE) is unchanged.
