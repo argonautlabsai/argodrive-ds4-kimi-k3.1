@@ -63687,6 +63687,9 @@ typedef struct ds4_qwen4_gpu_graph {
     int tier;
     ds4_gpu_tensor **other_set;
     ds4_gpu_tensor *pos3_other;
+    /* a wide verify block whose rows are divided between the cards (qwen4_rs_layer): the pieces of a step that the
+     * cards share one by one (qwen4_tpd_*) stay off for its forward */
+    bool rows_split;
     /* Both cards on a prompt pass (DS4_CUDA_TP2, every weight on both): the other card's copies ("twins") of the
      * recurrent state, the caches, the PLE history and the logits. qwen4_set_swap exchanges them with the fields
      * above, so the fields always name the card the graph works on. tp_active: a chunk of a pair is being encoded
@@ -64654,8 +64657,10 @@ static uint32_t qwen4_env_u32(const char *name, uint32_t fallback) {
  * 162 on one card, the same logits). DS4_QWEN4_TPD_ROWS_PCT (default 60): the share of the query projection's rows
  * the first card keeps; DS4_QWEN4_TPD_HEAD_PCT (default 50) for the head; DS4_QWEN4_TPD_MOE_SLOTS (default 6): the
  * routed experts the first card keeps (the helper takes the others and the shared expert). */
-enum { QWEN4_TPD_MOE = 1, QWEN4_TPD_GDN = 2, QWEN4_TPD_ATTN = 4, QWEN4_TPD_HEAD = 8, QWEN4_TPD_ROWS = 16 };
-enum { QWEN4_TPD_ALL = QWEN4_TPD_MOE | QWEN4_TPD_GDN | QWEN4_TPD_ATTN | QWEN4_TPD_HEAD | QWEN4_TPD_ROWS };
+enum { QWEN4_TPD_MOE = 1, QWEN4_TPD_GDN = 2, QWEN4_TPD_ATTN = 4, QWEN4_TPD_HEAD = 8, QWEN4_TPD_ROWS = 16,
+       QWEN4_TPD_BLOCK = 32 };
+enum { QWEN4_TPD_ALL = QWEN4_TPD_MOE | QWEN4_TPD_GDN | QWEN4_TPD_ATTN | QWEN4_TPD_HEAD | QWEN4_TPD_ROWS |
+                       QWEN4_TPD_BLOCK };
 enum { QWEN4_TPD_MARK_GO = 150, QWEN4_TPD_MARK_BACK = 151 };
 enum {
 #define QWEN4_IDX_FIELD(field_) QWEN4_SET_##field_,
@@ -64668,7 +64673,7 @@ static bool qwen4_tpd_use_upto(const ds4_qwen4_gpu_graph *g, uint32_t T, uint32_
     static int mask = -1;
     if (mask < 0) mask = (int)qwen4_env_u32("DS4_QWEN4_TP_DECODE", QWEN4_TPD_ALL);
     return g_qwen4_tp2 && (mask & (int)what) && g->other_set && g->tier == 0 && !g->tp_active && T >= 1u &&
-           T <= max_rows && !g->ssd_streaming;
+           T <= max_rows && !g->ssd_streaming && !g->rows_split;
 }
 
 static bool qwen4_tpd_use(const ds4_qwen4_gpu_graph *g, uint32_t T, uint32_t what) {
@@ -64767,7 +64772,7 @@ static bool qwen4_tpd_rows_use(const ds4_qwen4_gpu_graph *g, uint32_t T) {
     static int mask = -1;
     if (mask < 0) mask = (int)qwen4_env_u32("DS4_QWEN4_TP_DECODE", QWEN4_TPD_ALL);
     return g_qwen4_tp2 && (mask & QWEN4_TPD_ROWS) && g->other_set && g->tier == 0 && !g->tp_active &&
-           T >= 2u && T <= QWEN4_EXACT_ROWS_MAX && !g->ssd_streaming;
+           T >= 2u && T <= QWEN4_EXACT_ROWS_MAX && !g->ssd_streaming && !g->rows_split;
 }
 
 static bool qwen4_tpd_moe_rows(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l, uint32_t T) {
@@ -66074,6 +66079,102 @@ static void qwen4_graph_read_ahead(ds4_qwen4_gpu_graph *g, const ds4_model *m, u
 #endif
 }
 
+#ifdef QWEN4_SPLIT_BUILD
+/* ---- A wide verify block's rows on both cards (bit 32 of DS4_QWEN4_TP_DECODE; 2 Dec 2026) ----
+ * A block of 4 to 16 drafted rows (drafts copied from the context) runs each product in passes of a few rows, so its
+ * time is the rows' arithmetic, not one read of the weights, and all of it was the first card's but half the rows'
+ * experts: the helper stood idle three quarters of the time (measured). Most of a layer treats every row on its
+ * own: the two hyper-connection mixers (norm, low-rank gate, mix), the router, the experts and their sum. From the
+ * layer after the n-gram layer on, the helper runs those for the rows from r0 up on its own set of transients and
+ * keeps those rows' residual streams from layer to layer; the first card runs them for the rows below r0. What
+ * carries state from row to row and from step to step (the GDN conv and scan, attention and its caches) still runs
+ * over all rows on the first card, which keeps all state. A layer costs two small copies: the helper's mixed rows to
+ * the first card before the GDN/attention part, the block output's rows to the helper after it. The helper's
+ * residual rows return after the last layer, before the output head.
+ * Every row goes through the kernels a wide block uses for it (their choice is made as for three rows whatever the
+ * row count, qwen4_set_select_rows), so the block's logits are those of the one-card block.
+ * DS4_QWEN4_TPD_BLOCK_ROWS: the narrowest block divided (default 4; 0: none). DS4_QWEN4_TPD_BLOCK_PCT: the share of
+ * the rows the first card keeps (default 50). */
+static void qwen4_scratch_swap(ds4_qwen4_gpu_graph *g) {   /* the transients only: state stays with its card */
+    ds4_gpu_tensor **fields[] = {
+#define QWEN4_SET_PTR(field_) &g->field_,
+        DS4_QWEN4_SCRATCH_FIELDS(QWEN4_SET_PTR)
+#undef QWEN4_SET_PTR
+    };
+    for (int i = 0; i < QWEN4_SCRATCH_COUNT; i++) {
+        ds4_gpu_tensor *t = *fields[i];
+        *fields[i] = g->other_set[i];
+        g->other_set[i] = t;
+    }
+}
+
+/* The rows the first card keeps of a block of T rows; 0: the block is not divided. */
+static uint32_t qwen4_rs_rows(const ds4_qwen4_gpu_graph *g, uint32_t T, bool wide_exact) {
+    static int mask = -1, min_rows = -1, pct = -1;
+    if (mask < 0) {
+        mask = (int)qwen4_env_u32("DS4_QWEN4_TP_DECODE", QWEN4_TPD_ALL);
+        min_rows = (int)qwen4_env_u32("DS4_QWEN4_TPD_BLOCK_ROWS", 4u);
+        pct = (int)qwen4_env_u32("DS4_QWEN4_TPD_BLOCK_PCT", 50u);
+    }
+    if (!g_qwen4_tp2 || !(mask & QWEN4_TPD_BLOCK) || !wide_exact || !g->other_set || g->tier != 0 || g->tp_active ||
+        g->ssd_streaming || g->part_end || g->steer_dirs || g->dump_prompt_rows || min_rows < 2 ||
+        T < (uint32_t)min_rows || T > QWEN4_EXACT_ROWS_MAX) return 0u;
+    uint32_t r0 = (T * (uint32_t)(pct < 5 ? 5 : pct > 95 ? 95 : pct) + 99u) / 100u;
+    if (r0 < 1u) r0 = 1u;
+    if (r0 > T - 1u) r0 = T - 1u;
+    return r0;
+}
+
+/* The helper's rows of the residual streams: to it before the first divided layer (back = false), from it after
+ * the last (back = true; the first card then waits for them). */
+static bool qwen4_rs_residual(ds4_qwen4_gpu_graph *g, uint32_t T, uint32_t r0, bool back) {
+    const uint64_t row = (uint64_t)DS4_N_EMBD * DS4_N_HC * sizeof(float), n1 = T - r0;
+    ds4_gpu_tensor *f_R = g->R, *h_R = g->other_set[QWEN4_SET_R];
+    if (!back) return ds4_gpu_pair_send(QWEN4_TPD_MARK_GO, h_R, 0, f_R, r0 * row, n1 * row, NULL, 0, NULL, 0, 0) != 0;
+    bool ok = ds4_gpu_set_current_device(1) == 0 &&
+              ds4_gpu_pair_send(QWEN4_TPD_MARK_BACK, f_R, r0 * row, h_R, 0, n1 * row, NULL, 0, NULL, 0, 0) != 0;
+    ok = ds4_gpu_set_current_device(0) == 0 && ok;
+    return ok && ds4_gpu_pair_wait(QWEN4_TPD_MARK_BACK) != 0;
+}
+
+/* One layer of a divided block. first: the helper's residual rows were just sent (qwen4_rs_residual). */
+static bool qwen4_rs_layer(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
+                           uint32_t pos0, uint32_t T, uint32_t r0, bool first) {
+    const uint32_t n1 = T - r0;
+    const uint64_t row = (uint64_t)DS4_N_EMBD * sizeof(float);
+    ds4_gpu_tensor *f_mixed = g->mixed, *h_mixed = g->other_set[QWEN4_SET_mixed];
+    ds4_gpu_tensor *f_blk = g->blk, *h_blk = g->other_set[QWEN4_SET_blk];
+    bool ok = true;
+    /* the helper: its rows through the attention-side mixer; their mixed rows go to the first card */
+    qwen4_scratch_swap(g);
+    ok = ds4_gpu_set_current_device(1) == 0;
+    if (ok && first) ok = ds4_gpu_pair_wait(QWEN4_TPD_MARK_GO) != 0;
+    ok = ok && qwen4_graph_hc_mix(g, m, l->hc_attn_norm, l->hc_attn_down, l->hc_attn_up, l->hc_attn_inject, n1) &&
+         ds4_gpu_pair_send(QWEN4_TPD_MARK_BACK, f_mixed, r0 * row, h_mixed, 0, n1 * row, NULL, 0, NULL, 0, 0) != 0;
+    qwen4_scratch_swap(g);
+    ok = ds4_gpu_set_current_device(0) == 0 && ok;
+    /* the first card: its rows through the mixer, then GDN or attention over all rows; the helper's rows of the
+     * block output follow it */
+    ok = ok && qwen4_graph_hc_mix(g, m, l->hc_attn_norm, l->hc_attn_down, l->hc_attn_up, l->hc_attn_inject, r0) &&
+         ds4_gpu_pair_wait(QWEN4_TPD_MARK_BACK) != 0 &&
+         (ds4_qwen4_layer_is_linear(il) ? qwen4_graph_linear(g, m, l, il, T)
+                                        : qwen4_graph_attention(g, m, l, il, pos0, T)) &&
+         ds4_gpu_pair_send(QWEN4_TPD_MARK_GO, h_blk, 0, f_blk, r0 * row, n1 * row, NULL, 0, NULL, 0, 0) != 0;
+    /* the helper: the residual combine, the FFN-side mixer, the router, the experts and their sum for its rows */
+    qwen4_scratch_swap(g);
+    ok = ds4_gpu_set_current_device(1) == 0 && ok;
+    ok = ok && ds4_gpu_pair_wait(QWEN4_TPD_MARK_GO) != 0 &&
+         qwen4_graph_hc_mix_comb(g, m, l->hc_ffn_norm, l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject, n1, g->blk) &&
+         qwen4_graph_moe(g, m, l, il, n1);
+    qwen4_scratch_swap(g);
+    ok = ds4_gpu_set_current_device(0) == 0 && ok;
+    /* the first card: the same for its rows */
+    return ok &&
+           qwen4_graph_hc_mix_comb(g, m, l->hc_ffn_norm, l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject, r0, g->blk) &&
+           qwen4_graph_moe(g, m, l, il, r0);
+}
+#endif
+
 /* Forward T tokens at g->pos..; logits (optional) receive the last token's
  * row, or all T rows with all_rows (T <= n_logit_rows).  T <= cap_tokens;
  * everything is causal by construction because the recurrent kernels walk
@@ -66176,8 +66277,25 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
     } while (0)
     /* the layer split's prompt pipeline runs a card's own layers of the chunk; everything else, all of them */
     const uint32_t il_begin = g->part_end ? g->part_begin : 0u, il_end = g->part_end ? g->part_end : n_trunk;
+#ifdef QWEN4_SPLIT_BUILD
+    /* a wide verify block on both cards: the rows from rs_r0 up are the helper's from layer rs_first on (the n-gram
+     * layer, which carries history from row to row in the residual streams, comes before) */
+    const uint32_t rs_r0 = !tp_chunk && !timing ? qwen4_rs_rows(g, T, wide_exact) : 0u;
+    uint32_t rs_first = il_begin;
+    for (uint32_t il = il_begin; il < il_end; il++) if (ds4_qwen4_layer_is_ple(il)) rs_first = il + 1u;
+    const bool rs_on = rs_r0 != 0u && rs_first < il_end;
+    if (rs_on) g->rows_split = true;
+#endif
     for (uint32_t il = il_begin; il < il_end && ok; il++) {
         const ds4_layer_weights *l = &w->layer[il];
+#ifdef QWEN4_SPLIT_BUILD
+        if (rs_on && il >= rs_first) {
+            if (il == rs_first) ok = qwen4_rs_residual(g, T, rs_r0, false);
+            ok = ok && qwen4_rs_layer(g, m, l, il, pos0, T, rs_r0, il == rs_first);
+            if (ok && il + 1u == il_end) ok = qwen4_rs_residual(g, T, rs_r0, true);
+            continue;
+        }
+#endif
         /* two cards: this layer runs on the other one; the hidden state of the T rows follows */
         if (!tp_chunk && qwen4_layer_tier(il) != g->tier && !qwen4_tier_enter(g, qwen4_layer_tier(il), T)) { ok = false; break; }
 #ifdef QWEN4_SPLIT_BUILD
@@ -66274,6 +66392,9 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
         if (ok && flush_layer && (il + 1u == flush_layer || second_flush))
             ok = ds4_gpu_flush_commands() != 0;
     }
+#ifdef QWEN4_SPLIT_BUILD
+    g->rows_split = false;
+#endif
     if (hprof_on) {
         static double one[7];
         static unsigned n_one;
