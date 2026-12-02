@@ -3,9 +3,10 @@
 # Argodrive DS4 — Kimi K3.1 Pro, DeepSeek V4.1 Flash 1017 and Qwen3.8-Flash-Next
 
 Run Kimi K3.1 Pro (2.8T) and DeepSeek V4.1 Flash 1017 locally, on one or two NVIDIA RTX PRO 6000 cards or on a MacBook Pro
-M5 Max, with the experts streamed from NVMe drives. On two cards Kimi decodes at 5.55 tok/s with a small drafter, and
-DeepSeek writes JSON at 111 tok/s with its own. Qwen3.8-Flash-Next, which fits one card, decodes at 203 tok/s on two
-cards with its own drafter, and at 476 when most of the answer is a copy of the prompt. The engine is built on Salvatore
+M5 Max, with the experts streamed from NVMe drives, and run Qwen3.8-Flash-Next on one or two RTX PRO 6000 cards. On
+two cards Kimi decodes at 5.55 tok/s with a small drafter, and DeepSeek writes JSON at 111 tok/s with its own.
+Qwen3.8-Flash-Next fits one card; with both cards working on every token (tensor parallel) it decodes at 203 tok/s
+with its own drafter, and at 476 when most of the answer is a copy of the prompt. The engine is built on Salvatore
 Sanfilippo's [ds4](https://github.com/antirez/ds4) and includes the CUDA and Metal ports, the expert caches and the
 weight-preparation tools. It is a source release: model weights, drivers and build tools are separate.
 
@@ -68,6 +69,16 @@ commands for one card, both cards and the layer split, and the switches are in t
     git clone --branch main https://github.com/argonautlabsai/argodrive-ds4-kimi-k3.1.git
     cd argodrive-ds4-kimi-k3.1
     make ds4 CUDA_ARCH=sm_120      # on a Mac with Apple silicon: make ds4
+
+Run Qwen3.8-Flash-Next on two cards, with both drafters (leave out the two `DS4_CUDA_` variables and the `--gpu`
+options for one card):
+
+    ./download_model.sh qwen38-q4k
+    DS4_CUDA_STREAM_SPLIT=auto DS4_CUDA_TP2=1 DS4_QWEN4_COPY=1 ./ds4 -m gguf/Qwen3.8-Flash-Next-Q4.gguf \
+        --gpu-devices 0,1 --gpu-vram auto --ctx 32768 --mtp --prompt-file P -n 512
+
+Qwen needs the 165 GiB Q4 file and one 96 GB card: 70 GiB of weights stay in VRAM and the 95 GiB n-gram table is read
+from NVMe. A second card makes it faster.
 
 What Kimi needs:
 
