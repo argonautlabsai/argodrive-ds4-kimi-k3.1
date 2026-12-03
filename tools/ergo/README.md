@@ -36,9 +36,22 @@ branch `h = sigmoid(w) * branch + sqrt(1 + sigmoid(w)) * exp(-softplus(w) / 2) *
 
 ## Running
 
+Needed: a Mac with Apple silicon and 128 GB of memory (the engine keeps 39 GiB of the model and a pool of experts
+locked in memory), the Xcode command line tools, Python 3, and the 4-bit build of the model from Hugging Face
+(`Amazon-FMR/Ergo`, 583 GiB) on a fast drive. Nothing is converted.
+
 ```
 make ergo-ref ds4-ergo
-M=~/Models/Amazon-Ergo/Ergo-mxfp4
+M=~/Models/Amazon-Ergo/Ergo-mxfp4                     # the directory with the 65 shards and tokenizer.json
+
+python3 tools/ergo/ergo_chat.py $M "What is the capital of France?"       # one turn
+python3 tools/ergo/ergo_chat.py $M                                        # a conversation: type a line a turn
+python3 tools/ergo/ergo_chat.py $M --mirror /Volumes/NVME2/Ergo-mxfp4     # a second copy of the shards on another drive
+```
+
+The reply is printed as it is generated, the model's reasoning first. With token ids instead of text:
+
+```
 IDS=$(python3 tools/ergo/ergo_tok.py $M chat "What is the capital of France?")
 ./ds4-ergo $M --ids "$IDS" --gen 64 > out.ids
 python3 tools/ergo/ergo_tok.py $M decode "$(cat out.ids)"
