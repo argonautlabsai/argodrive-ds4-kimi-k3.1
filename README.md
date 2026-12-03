@@ -10,6 +10,10 @@ with its own drafter, and at 476 when most of the answer is a copy of the prompt
 Sanfilippo's [ds4](https://github.com/antirez/ds4) and includes the CUDA and Metal ports, the expert caches and the
 weight-preparation tools. It is a source release: model weights, drivers and build tools are separate.
 
+New on 3 December 2026: a first engine for Amazon Ergo (1.1T parameters). It runs the released 4-bit files as they
+are, on a MacBook Pro M5 Max, at 2.4 tok/s with the experts read from three NVMe drives. It is a separate Metal
+program for now; see the [Ergo README](tools/ergo/README.md).
+
 ## Results
 
 **Kimi K3.1 Pro (2.8T, 1.45 TB of experts streamed from NVMe). Same output as plain decoding.**
@@ -54,6 +58,23 @@ Medians of three runs; a short prompt's prefill is "–".
 
 All runs, the card modes and the switches: [Qwen README](tools/qwen38/README.md).
 
+**Amazon Ergo (1.1T, 583 GiB of released safetensors read in place, 535 GiB of them MXFP4 experts). The same output
+in every run.**
+
+| Hardware | Workload | Prefill tok/s | Decode tok/s | Date |
+|---|---|---|---|---|
+| **MacBook Pro M5 Max** (128 GB, Metal), internal SSD and two Thunderbolt NVMe drives | Chat, 65-token prompt, 47 output, from a cold start; 60 GiB of experts in memory | 4.1 | **2.40–2.41** |
+| MacBook Pro M5 Max, the same three drives | Same; 56 GiB of experts in memory (the default) | 4.1 | 2.32–2.33 | [3 Dec](tools/ergo/README.md#measured-macbook-pro-m5-max-128-gb) |
+| MacBook Pro M5 Max, internal SSD and one Thunderbolt NVMe drive | Same; 56 GiB | 3.3 | 1.90–1.91 | [3 Dec](tools/ergo/README.md#measured-macbook-pro-m5-max-128-gb) |
+| MacBook Pro M5 Max, internal SSD only | Same; 56 GiB | 2.5 | 1.40 | [3 Dec](tools/ergo/README.md#measured-macbook-pro-m5-max-128-gb) |
+| MacBook Pro M5 Max | A token whose experts are already in memory | – | 5.4 | [3 Dec](tools/ergo/README.md#measured-macbook-pro-m5-max-128-gb) |
+
+Each line measured twice. The model is larger than the machine: a generated token reads about 7 GiB of experts from
+the drives, which is most of its time. The engine is a separate program (`ds4-ergo`, Metal only) that takes token
+ids; a CUDA port and the model's drafter are not built yet. Its tokens agree with our CPU reference, which follows the
+published `transformers` implementation; it has not been compared with a run of Amazon's own. What was measured,
+tried and left out: [Ergo README](tools/ergo/README.md).
+
 <p align="center"><img src="tools/kimi-k3/images/workstation.jpg" width="760" alt="Inside the workstation: two NVIDIA RTX PRO 6000 Blackwell cards above a Hyper M.2 x16 Gen5 card"></p>
 <p align="center"><em>The workstation behind these numbers: two RTX PRO 6000 Blackwell cards (96 GB each) above an M.2 card for the NVMe drives.</em></p>
 
@@ -64,7 +85,9 @@ weight download and preparation, the first run and troubleshooting; switches and
 [Kimi README](tools/kimi-k3/README.md). **DeepSeek V4.1 Flash 1017:** the model file, the streaming switches and the
 two-card setup are in the [DeepSeek README](tools/deepseek-v41/README.md). **Qwen3.8-Flash-Next:** the download, the
 commands for one card, both cards and the layer split, and the switches are in the
-[Qwen README](tools/qwen38/README.md). No separate ds4 install or Argodrive Mac app is needed.
+[Qwen README](tools/qwen38/README.md). **Amazon Ergo:** `make ergo-ref ds4-ergo` builds the CPU reference and the
+Metal engine, which read the released shards where they are; the commands are in the
+[Ergo README](tools/ergo/README.md). No separate ds4 install or Argodrive Mac app is needed.
 
     git clone --branch main https://github.com/argonautlabsai/argodrive-ds4-kimi-k3.1.git
     cd argodrive-ds4-kimi-k3.1
@@ -96,7 +119,9 @@ Kimi starts in [`ds4_kimi_k3.c`](ds4_kimi_k3.c) and [`ds4_kimi_k3.h`](ds4_kimi_k
 [`ds4_metal_k3.inc`](ds4_metal_k3.inc) with [`metal/k3.metal`](metal/k3.metal). DeepSeek V4.1 Flash runs on ds4's own
 engine with this fork's streaming switches. Qwen3.8-Flash-Next runs on ds4's Qwen graph; the two-card modes, the
 lookup drafter and CUDA expert streaming are in [`ds4.c`](ds4.c), [`ds4_cuda.cu`](ds4_cuda.cu) and
-[`ds4_qwen4_cuda.cuh`](ds4_qwen4_cuda.cuh). The default branch is `main`; for a fixed reproduction target use a release
+[`ds4_qwen4_cuda.cuh`](ds4_qwen4_cuda.cuh). Amazon Ergo is on its own for now: [`ds4_ergo.h`](ds4_ergo.h) reads the
+released safetensors and holds the model's arithmetic, [`ds4_ergo_metal.m`](ds4_ergo_metal.m) is the Metal engine and
+[`tools/ergo`](tools/ergo) has the CPU reference, the tokenizer and the chat command. The default branch is `main`; for a fixed reproduction target use a release
 tag, [k31-cuda-20261125](https://github.com/argonautlabsai/argodrive-ds4-kimi-k3.1/tree/k31-cuda-20261125) on CUDA or
 [k31-metal-20261111](https://github.com/argonautlabsai/argodrive-ds4-kimi-k3.1/tree/k31-metal-20261111) on a Mac.
 [Updating an old `kimi-k3` clone](tools/kimi-k3/BRANCH-MIGRATION.md).

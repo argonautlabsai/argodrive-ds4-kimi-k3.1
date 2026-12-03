@@ -1580,7 +1580,18 @@ ds4_test.o ds4_agent_test.o \
 ds4_cpu_test_hooks.o ds4_cuda_test_hooks.o tests/test_session_state.o \
 tests/test_session_state_gpu.o: ds4_tool_text.h
 
+# Amazon Ergo (1.1T parameters, MXFP4 safetensors read in place): its own programs until the family is wired into
+# ds4. See tools/ergo/README.md.
+ergo-ref: tools/ergo/ergo_ref.c ds4_ergo.h
+	$(CC) -O3 -Wall -Wextra -I. -o $@ tools/ergo/ergo_ref.c -lm
+
+ifeq ($(UNAME_S),Darwin)
+ds4-ergo: ds4_ergo_metal.m ds4_ergo.h
+	$(CC) -O2 -fobjc-arc -Wall -Wextra -I. -o $@ ds4_ergo_metal.m -framework Foundation -framework Metal -lm
+endif
+
 clean:
+	rm -f ergo-ref ds4-ergo
 	rm -f tests/test_mmvq_cuda tests/test_mmvq_rocm
 	rm -f tests/test_qwen4_ngrams
 	rm -f tests/test_qwen4_memory tests/test_qwen4_mtp_policy tests/test_qwen4_ssd_experts
