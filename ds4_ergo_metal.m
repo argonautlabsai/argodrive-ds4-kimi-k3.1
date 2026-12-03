@@ -43,6 +43,11 @@ static NSString *const kKernels = @
 "using namespace metal;\n"
 "/* flags: 1 = round the result to bfloat16; 2 = then relu(x)^2, rounded again */\n"
 "struct Args { uint n_in; uint n_out; uint flags; uint pad; };\n"
+"/* Which terms of a row a lane adds. By default lane l adds the l-th 32nd of the row, in order. With\n"
+"   LANES_INTERLEAVED (DS4_ERGO_LANES=interleaved, an experiment) of every 256 elements (bfloat16) lane l takes 8,\n"
+"   the l-th eight, and of every 32 blocks of 32 elements (MXFP4) the l-th block, so that the 32 threads of a row\n"
+"   read one contiguous stretch of memory at every step: 15 to 25 % less GPU time, but the sums are added in another\n"
+"   order, so results differ in the last bit from the default and a reply can take another wording. */\n"
 "static inline float round_bf16(float f) {\n"
 "    uint u = as_type<uint>(f);\n"
 "    u += 0x7fffu + ((u >> 16) & 1u);\n"
@@ -75,11 +80,15 @@ static NSString *const kKernels = @
 "                        ushort sg [[simdgroup_index_in_threadgroup]]) {\n"
 "    const uint row = group.x * ROWS_PER_GROUP + sg;\n"
 "    if (row >= a.n_out) return;\n"
-"    const uint per = a.n_in / 32;\n"
-"    const device ushort *p = w + (ulong)row * (ulong)a.n_in + lane * per;\n"
-"    const device float *xp = x + lane * per;\n"
+"#ifndef LANES_INTERLEAVED\n"
+"    const uint per = a.n_in / 32, step = 8, first = lane * per;\n"
+"#else\n"
+"    const uint per = a.n_in, step = 256, first = lane * 8;\n"
+"#endif\n"
+"    const device ushort *p = w + (ulong)row * (ulong)a.n_in + first;\n"
+"    const device float *xp = x + first;\n"
 "    float4 s0 = 0.0f, s1 = 0.0f;\n"
-"    for (uint i = 0; i < per; i += 8) {\n"
+"    for (uint i = 0; i < per; i += step) {\n"
 "        const uint4 u0 = uint4(((const device packed_ushort4 *)(p + i))[0]) << 16;\n"
 "        const uint4 u1 = uint4(((const device packed_ushort4 *)(p + i + 4))[0]) << 16;\n"
 "        s0 += as_type<float4>(u0) * float4(((const device packed_float4 *)(xp + i))[0]);\n"
@@ -101,11 +110,17 @@ static NSString *const kKernels = @
 "    const uint row = group.x * ROWS_PER_GROUP + sg;\n"
 "    if (row >= a.n_out) return;\n"
 "    const uint blocks = a.n_in / 1024;                     /* 32-element blocks a thread */\n"
-"    const device uchar *q = nib + (ulong)row * (ulong)(a.n_in / 2) + lane * blocks * 16;\n"
-"    const device uchar *srow = scale + (ulong)row * (ulong)(a.n_in / 32) + lane * blocks;\n"
-"    const device float *xp = x + lane * blocks * 32;\n"
+"#ifndef LANES_INTERLEAVED\n"
+"    const uint first = lane * blocks, stride = 1;\n"
+"#else\n"
+"    const uint first = lane, stride = 32;\n"
+"#endif\n"
+"    const device uchar *q = nib + (ulong)row * (ulong)(a.n_in / 2) + first * 16;\n"
+"    const device uchar *srow = scale + (ulong)row * (ulong)(a.n_in / 32) + first;\n"
+"    const device float *xp = x + first * 32;\n"
 "    float sum = 0.0f;\n"
-"    for (uint b = 0; b < blocks; b++) {\n"
+"    for (uint bb = 0; bb < blocks; bb++) {\n"
+"        const uint b = bb * stride;\n"
 "        float4 acc = 0.0f;\n"
 "        for (uint j = 0; j < 16; j += 2) {\n"
 "            const uint v0 = q[b * 16 + j], v1 = q[b * 16 + j + 1];\n"
@@ -130,16 +145,20 @@ static NSString *const kKernels = @
 "                            ushort sg [[simdgroup_index_in_threadgroup]]) {\n"
 "    const uint row = group.x * ROWS_PER_GROUP + sg;\n"
 "    if (row >= a.n_out) return;\n"
-"    const uint per = a.n_in / 32;\n"
+"#ifndef LANES_INTERLEAVED\n"
+"    const uint per = a.n_in / 32, step = 8, first = lane * per;\n"
+"#else\n"
+"    const uint per = a.n_in, step = 256, first = lane * 8;\n"
+"#endif\n"
 "    const uint n_tok = a.pad;\n"
-"    const device ushort *p = w + (ulong)row * (ulong)a.n_in + lane * per;\n"
+"    const device ushort *p = w + (ulong)row * (ulong)a.n_in + first;\n"
 "    float4 s0[MAX_TOK], s1[MAX_TOK];\n"
 "    for (uint t = 0; t < n_tok; t++) { s0[t] = 0.0f; s1[t] = 0.0f; }\n"
-"    for (uint i = 0; i < per; i += 8) {\n"
+"    for (uint i = 0; i < per; i += step) {\n"
 "        const float4 w0 = as_type<float4>(uint4(((const device packed_ushort4 *)(p + i))[0]) << 16);\n"
 "        const float4 w1 = as_type<float4>(uint4(((const device packed_ushort4 *)(p + i + 4))[0]) << 16);\n"
 "        for (uint t = 0; t < n_tok; t++) {\n"
-"            const device float *xp = v + where.at[2 * t] + lane * per;\n"
+"            const device float *xp = v + where.at[2 * t] + first;\n"
 "            s0[t] += w0 * float4(((const device packed_float4 *)(xp + i))[0]);\n"
 "            s1[t] += w1 * float4(((const device packed_float4 *)(xp + i + 4))[0]);\n"
 "        }\n"
@@ -160,18 +179,24 @@ static NSString *const kKernels = @
 "    if (row >= a.n_out) return;\n"
 "    const uint blocks = a.n_in / 1024;\n"
 "    const uint n_tok = a.pad;\n"
-"    const device uchar *q = nib + (ulong)row * (ulong)(a.n_in / 2) + lane * blocks * 16;\n"
-"    const device uchar *srow = scale + (ulong)row * (ulong)(a.n_in / 32) + lane * blocks;\n"
+"#ifndef LANES_INTERLEAVED\n"
+"    const uint first = lane * blocks, stride = 1;\n"
+"#else\n"
+"    const uint first = lane, stride = 32;\n"
+"#endif\n"
+"    const device uchar *q = nib + (ulong)row * (ulong)(a.n_in / 2) + first * 16;\n"
+"    const device uchar *srow = scale + (ulong)row * (ulong)(a.n_in / 32) + first;\n"
 "    float sum[MAX_TOK];\n"
 "    for (uint t = 0; t < n_tok; t++) sum[t] = 0.0f;\n"
-"    for (uint b = 0; b < blocks; b++) {\n"
+"    for (uint bb = 0; bb < blocks; bb++) {\n"
+"        const uint b = bb * stride;\n"
 "        float4 acc[MAX_TOK];\n"
 "        for (uint t = 0; t < n_tok; t++) acc[t] = 0.0f;\n"
 "        for (uint j = 0; j < 16; j += 2) {\n"
 "            const uint v0 = q[b * 16 + j], v1 = q[b * 16 + j + 1];\n"
 "            const float4 wv = float4(MXFP4_TWICE[v0 & 15u], MXFP4_TWICE[v0 >> 4], MXFP4_TWICE[v1 & 15u], MXFP4_TWICE[v1 >> 4]);\n"
 "            for (uint t = 0; t < n_tok; t++)\n"
-"                acc[t] += wv * float4(((const device packed_float4 *)(v + where.at[2 * t] + lane * blocks * 32 + b * 32 + 2 * j))[0]);\n"
+"                acc[t] += wv * float4(((const device packed_float4 *)(v + where.at[2 * t] + first * 32 + b * 32 + 2 * j))[0]);\n"
 "        }\n"
 "        const float sc = as_type<float>(((uint)srow[b] - 1u) << 23);\n"
 "        for (uint t = 0; t < n_tok; t++) sum[t] += ((acc[t].x + acc[t].y) + (acc[t].z + acc[t].w)) * sc;\n"
@@ -900,6 +925,10 @@ static int g_prompt_tok, g_prompt_expert_tok;
  * layer's input (before its attention) / experts that guess would have had read / of them used */
 static uint64_t g_pl_need, g_pl_need_named, g_pl_extra, g_pl_extra_used;
 static double g_pl_guess_s, g_pl_attn_s;
+/* where the prompt pass's own (CPU) time goes: the stages between the GPU's batches */
+enum { H_INPUT, H_MIX, H_FINISH, H_ROUTE, H_PLAN, H_ENCODE, H_COMBINE, H_KINDS };
+static double g_t_host[H_KINDS];
+static const char *const H_NAME[H_KINDS] = {"attention input", "attention over keys and values", "attention finish and MLP input", "router", "planning the reads", "encoding GPU work", "experts' combine"};
 
 static void prompt_by_layer(const model *m, state *st, const int *prompt, int pos0, int n, float *h_last) {
     static float branch[HID];
@@ -963,17 +992,26 @@ static void prompt_by_layer(const model *m, state *st, const int *prompt, int po
                 g_pl_guess_s += now_s() - t_layer;
             }
             const double t_attn = now_s();
+            double th = now_s();
+            #define HOST(kind) do { const double t_now = now_s(); g_t_host[kind] += t_now - th; th = t_now; } while (0)
             for (int t = 0; t < wn; t++) attn_input(L, H + (size_t)(w0 + t) * HID, P + AT(t, P_X));
+            HOST(H_INPUT);
             BF16_ALL(g_wqkv[il], g_wqkv_off[il], P_X, P_QKV, QKV_OUT, HID, F_ROUND)
+            HOST(H_ENCODE);
             sent_wait(W_QKV);
+            th = now_s();
             for (int t = 0; t < wn; t++) attn_mix(L, st, il, pos0 + w0 + t, P + AT(t, P_QKV), P + AT(t, P_MIX));
+            HOST(H_MIX);
             BF16_ALL(g_wo[il], g_wo_off[il], P_MIX, P_PROJ, HID, HID, F_ROUND)
+            HOST(H_ENCODE);
             sent_wait(W_OUT);
+            th = now_s();
             for (int t = 0; t < wn; t++) {
                 float *h = H + (size_t)(w0 + t) * HID;
                 attn_finish(L, P + AT(t, P_PROJ), h);
                 ffn_input(L, h, P + AT(t, P_X));
             }
+            HOST(H_FINISH);
             if (L->dense) {
                 BF16_ALL(g_up0, g_up0_off, P_X, P_MID, DENSE_FF, HID, F_ROUND | F_RELU2)
                 BF16_ALL(g_down0, g_down0_off, P_MID, P_PROJ, HID, DENSE_FF, F_ROUND)
@@ -989,6 +1027,7 @@ static void prompt_by_layer(const model *m, state *st, const int *prompt, int po
                 note_route(st, il, pos0 + w0 + t, pick + t * TOP_K, weight + t * TOP_K);
                 for (int k = 0; k < TOP_K; k++) g_uses[il][pick[t * TOP_K + k]]++;
             }
+            HOST(H_ROUTE);
             /* every expert the window needs, once, and which (token, place) pairs use each */
             int all[N_EXPERT], was_in[N_EXPERT], index_of[N_EXPERT], first[N_EXPERT + 1], fill[N_EXPERT], n_all = 0;
             memset(index_of, -1, sizeof(index_of));
@@ -1010,6 +1049,7 @@ static void prompt_by_layer(const model *m, state *st, const int *prompt, int po
                     if (guessed[e] && !g_slab_of[il][e]) { g_pl_extra++; g_pl_extra_used += used[e]; }
             }
             experts_begin(L, il, all, n_all, was_in);       /* the reads start */
+            HOST(H_PLAN);
             const NSUInteger side0 = (NSUInteger)((const uint8_t *)side_shared_up(il) - (const uint8_t *)g_side_map);
             BF16_ALL(g_side, side0, P_X, P_SMID, SHARED_FF, HID, F_ROUND | F_RELU2)
             BF16_ALL(g_side, side0 + SIDE_SQUARE, P_SMID, P_SH, HID, SHARED_FF, F_ROUND)
@@ -1038,12 +1078,16 @@ static void prompt_by_layer(const model *m, state *st, const int *prompt, int po
                     }
                     send(cb, enc);
                 }
+            HOST(H_ENCODE);                                 /* includes the waits for experts to arrive */
             experts_end();
             sent_wait(W_FFN);
+            th = now_s();
             for (int t = 0; t < wn; t++) {
                 moe_combine(L, pick + t * TOP_K, weight + t * TOP_K, P + AT(t, P_Y), P + AT(t, P_SH), branch);
                 ffn_finish(L, branch, H + (size_t)(w0 + t) * HID);
             }
+            HOST(H_COMBINE);
+            #undef HOST
             #undef BF16_ALL
             #undef FOR_ALL_TOKENS
             #undef AT
@@ -1158,6 +1202,7 @@ int main(int argc, char **argv) {
         NSError *err = nil;
         MTLCompileOptions *opt = [MTLCompileOptions new];
         opt.mathMode = MTLMathModeSafe;                     /* the sums are added in the order the kernels write them */
+        if (getenv("DS4_ERGO_LANES") && !strcmp(getenv("DS4_ERGO_LANES"), "interleaved")) opt.preprocessorMacros = @{@"LANES_INTERLEAVED": @1};
         id<MTLLibrary> lib = [g_dev newLibraryWithSource:kKernels options:opt error:&err];
         if (!lib) die("kernels: %s", err.localizedDescription.UTF8String);
         g_bf16 = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"matvec_bf16"] error:&err];
@@ -1350,6 +1395,12 @@ int main(int argc, char **argv) {
             fprintf(stderr, "ds4-ergo: pass %d: GPU time by work: query/key/value projections %.2f s, attention outputs %.2f s, MLP and experts %.2f s, output head %.2f s\n",
                     pass + 1, g_t_kind[W_QKV], g_t_kind[W_OUT], g_t_kind[W_FFN], g_t_kind[W_HEAD]);
             memset(g_t_kind, 0, sizeof(g_t_kind));
+            if (getenv("DS4_ERGO_HOST_STATS")) {
+                fprintf(stderr, "ds4-ergo: pass %d: the prompt's CPU time by work:", pass + 1);
+                for (int k = 0; k < H_KINDS; k++) fprintf(stderr, "%s %s %.2f s", k ? "," : "", H_NAME[k], g_t_host[k]);
+                fprintf(stderr, "\n");
+            }
+            memset(g_t_host, 0, sizeof(g_t_host));
             if (pass == 0) { memcpy(first_pass, generated, (size_t)n_generated * sizeof(int)); n_first = n_generated; }
             else if (n_generated != n_first || memcmp(first_pass, generated, (size_t)n_generated * sizeof(int)) != 0)
                 die("pass %d generated other tokens than the first pass", pass + 1);

@@ -1,19 +1,27 @@
 # Amazon Ergo
 
 Amazon Ergo (Hugging Face `Amazon-FMR/Ergo`, released 1 December 2026) is a mixture-of-experts model of
-1.1 trillion parameters, 55 billion of them used by a token. This directory and two files at the top of the tree run
-its 4-bit build straight from the released files, on a CPU and on Apple Metal. It is not yet a model family of the
-`ds4` program: the two programs below are their own, and take token ids.
+1.1 trillion parameters, 55 billion of them used by a token. This directory and a few files at the top of the tree
+run its 4-bit build straight from the released files, on a CPU, on Apple Metal and on NVIDIA cards (one or two). It
+is not yet a model family of the `ds4` program: the programs below are their own, and take token ids; a chat command
+and an OpenAI-style endpoint sit on top of them.
 
 | File | What it is |
 |---|---|
-| `ds4_ergo.h` | The reader for the released files and the model's arithmetic, in stages. Shared by the two programs. |
+| `ds4_ergo.h` | The reader for the released files and the model's arithmetic, in stages. Shared by all the programs. |
 | `tools/ergo/ergo_ref.c` | The reference: the whole model on the CPU, one token at a time. `make ergo-ref` |
 | `ds4_ergo_metal.m` | The engine on Apple Metal. `make ds4-ergo` |
+| `ds4_ergo_cuda_host.c`, `ds4_ergo_cuda.cu`, `ds4_ergo_cuda.h` | The engine on NVIDIA cards (Linux), one card or two. `make ds4-ergo-cuda` |
+| `ds4_ergo_dspark.h` | The model's drafter (`Amazon-FMR/Ergo-dspark`) for the CUDA engine, with exact verification. |
+| `ds4_ergo_cuda_mock.c` | The CUDA engine without a card: its kernels on the CPU in their documented order. `make ds4-ergo-cuda-mock` |
+| `tools/ergo/ergo_cuda_test.c`, `ergo_cuda_verify.sh` | The kernels against the CPU; the engine's tokens against reference token files. |
+| `tools/ergo/ergo_dspark_test.c`, `ergo_dspark_compare.py` | The drafter on its own, from an export of the model's streams. |
+| `tools/ergo/ergo_read_test.c` | What the drives give the engine's kind of reads, without the engine. `make ergo-read-test` |
 | `tools/ergo/ergo_tok.py` | The tokenizer and the chat prompt in plain Python (no packages). |
 | `tools/ergo/ergo_cache_sim.py` | How many experts a token reads from disk for a given amount of memory, from a run's routes. |
 | `tools/ergo/ergo_hot_sim.py`, `ergo_block_sim.py` | Replays behind two entries of "Tried and left out": a hot list made beforehand, and drafted blocks. |
 | `tools/ergo/ergo_chat.py` | `ergo_chat.py MODEL_DIR ["message"]`: one turn, or a conversation with the engine kept up; the reply is printed as it is generated. |
+| `tools/ergo/ergo_server.py` | An OpenAI-style chat endpoint over one engine that stays up. Standard library only. |
 
 ## The model as the files hold it
 
@@ -92,6 +100,27 @@ differs. `ergo_chat.py MODEL_DIR` without a message is a conversation over it.
 Second turn of a two-turn chat, two drives: its 18 new prompt tokens took 8.3 s with the 112 positions before them
 kept; a fresh engine given the same 130 tokens took 28.6 s after 15 s of starting up. The same tokens and the same
 stream hash as the fresh run.
+
+## An API over it
+
+```
+python3 tools/ergo/ergo_server.py MODEL_DIR [--mirror DIR]... [--port 8091] [--ctx 8192] [--engine PATH]
+curl http://127.0.0.1:8091/v1/chat/completions -H 'Content-Type: application/json' \
+     -d '{"messages": [{"role": "user", "content": "What is the capital of France?"}], "max_tokens": 200}'
+```
+
+`POST /v1/chat/completions` (with `"stream": true` the reply comes as server-sent events), `GET /v1/models`,
+`GET /health`. The server starts one engine with `--serve` and passes it each request's whole conversation; the
+engine computes only what the requests before did not.
+
+- Generation is greedy; `temperature`, `top_p` and `seed` are accepted and ignored.
+- The reasoning comes back as `reasoning_content` beside `content`. An assistant message sent back WITH its
+  `reasoning_content` is recognised by the engine as already computed (second turn of a test chat: 13 new prompt
+  tokens read, 108 positions kept); without it the earlier reply is rendered with an empty reasoning block, as the
+  model's chat template does, and computed again from there. `"enable_thinking": false` closes the reasoning block.
+- Text in messages is literal: a control token's spelling in a message stays text and cannot end a turn.
+- One request at a time, the others wait. Tools and images are refused. It listens on 127.0.0.1 unless `--host`
+  says otherwise, and has no authentication of its own.
 
 ## Reading from several drives
 
@@ -190,6 +219,81 @@ Which expert gives up its slab: the one with the least `sqrt(uses) / (1 + age in
 this reads 7 % fewer experts than putting out the least recently used (`DS4_ERGO_CACHE=lru`), at every cache size
 tried; putting out the least often used reads 7 % more.
 
+## On NVIDIA cards (CUDA)
+
+`ds4-ergo-cuda` is the port of the Metal engine to Linux and NVIDIA cards: the same stages of `ds4_ergo.h`, the same
+rounding points, the same cache of experts and the same order of work, with the matrix products, the router's sums
+and the attention over the cached keys and values on the cards.
+
+```
+make ds4-ergo-cuda                      # asks nvidia-smi for the card; elsewhere: make ds4-ergo-cuda CUDA_ARCH=sm_120
+M=/path/to/Ergo-mxfp4
+IDS=$(python3 tools/ergo/ergo_tok.py $M chat "What is the capital of France?")
+./ds4-ergo-cuda $M --ids "$IDS" --gen 64                          # one card
+./ds4-ergo-cuda $M --tp --tp-dense own --ids "$IDS" --gen 64      # two cards, both on every token
+python3 tools/ergo/ergo_chat.py $M --engine ./ds4-ergo-cuda       # a conversation
+python3 tools/ergo/ergo_server.py $M --engine ./ds4-ergo-cuda --engine-arg=--tp --engine-arg=--tp-dense --engine-arg=own
+```
+
+Tested on one setup only: two RTX PRO 6000 Blackwell Max-Q (96 GB each), driver 595.99, CUDA 13.3 (`nvcc` 13.3),
+gcc 15, Linux, 32 CPU threads and 83 GiB of host memory. The kernels use plain `fmaf` and warp shuffles, so other
+cards should build with `CUDA_ARCH=sm_XX`; that is untested. `--fmad=false` and `-ffp-contract=off` in the Makefile
+are required: they make the documented order of additions the one that runs. `-march=native` makes the binary for
+the CPU it was built on.
+
+**How it holds the model.** The 39 GiB every token needs are copied to the cards at the start. An expert is read when
+the router first picks it (uncached `O_DIRECT` reads into page-locked staging, then a copy to the card) and stays in a
+pool in card memory; the expert that leaves is the one with the least `sqrt(uses) / (1 + age in tokens / 4)`, as on
+Metal. The shared expert and the experts already in the pool are computed while the others are read, each of those
+as soon as it lands. `--host-gib G` adds a second tier in page-locked host memory (at most 26 GiB) for experts that
+fall out of the cards. `--mirror DIR` reads from further copies of the shards on other drives at the same time.
+
+**Two cards:**
+
+| Option | What each card holds | Experts in card memory |
+|---|---|---|
+| `--gpu 0,1` | the layers split: 0-31 on one card, 32-63 on the other, each with its own layers' experts | about 147 GiB |
+| `--tp` | every product's rows split between the cards; the dense weights on both; each expert on one card | about 108 GiB |
+| `--tp --tp-dense own` | as `--tp`, but each card holds only its rows of the dense weights | about 147 GiB |
+| `--tp --tp-experts both` | every expert on both cards (for comparison) | about 55 GiB |
+
+A row is computed by the same kernel wherever it falls, so every mode prints the same hash of the computed streams
+as one card does. Memory: one card needs the 39 GiB, 1.25 GiB and room for at least 16 experts; `--tp --tp-dense own`
+needs 19.5 GiB a card and the same. The engine refuses a card on which another program holds more than 1.5 GiB unless
+`--share-cards`.
+
+**The drafter.** `--draft` loads `Amazon-FMR/Ergo-dspark` (from `Ergo-dspark` beside the model's directory, or
+`--drafter FILE` for its `model.safetensors`; 5.9 GiB on the card with more room) and checks its 8 proposed tokens with the model in one pass.
+The model's own choice after each position decides; the result is exactly plain greedy decoding (the same tokens and
+the same hash, checked with real, perfect and deliberately wrong drafts). `--draft-n conf` submits only as many drafts
+as the drafter's confidence makes worth their cost.
+
+### Measured (two RTX PRO 6000 Blackwell Max-Q, the model on a RAID 0 of three PCIe 5 NVMe drives)
+
+The same chat as on the Mac: a 65-token prompt, 47 tokens generated. "Cold" is the first request of a new process;
+"repeat" is the same request again in the same process (it still reads: the request passes more experts through the
+pool than the pool holds). Every row prints the same tokens and the same hash of the streams.
+
+| | Prompt, cold / repeat | Generation, cold / repeat |
+|---|---|---|
+| One card | 6.7 / 7.0 tok/s | 2.9 / 3.1 tok/s |
+| Two cards, layers split | 6.7 / 8.5 | 5.1 / 5.7 |
+| Two cards, `--tp` | 6.7 / 7.7 | 4.3 / 4.7 |
+| Two cards, `--tp --tp-dense own` | 6.7 / 8.5 | 5.3 / 6.0 |
+| The same, `--host-gib 24` | 6.2 / 9.0 | 5.6 / 6.3 |
+| The same, `--mirror` a second copy on a fourth NVMe drive | 8.3 / 10.5 | 5.5 / 6.2 |
+| The same, `--draft --draft-n conf` | 6.7 / 8.5 | 5.3 / 6.3 |
+| **`--tp --tp-dense own --mirror ... --draft --draft-n conf`** | **8.3 / 10.7** | **6.1 / 7.0** |
+| A token whose experts are all in memory (first 12 layers, scaled to 64) | | about 21 (`--tp`), 14 (one card) |
+
+A long prompt, 2,947 tokens: **76.0 tok/s** with `--tp --tp-dense own`, 51.5 tok/s on one card (it reads every expert
+once, 535.7 GiB at about 26 GiB/s).
+
+Reading is what a generated token waits for: 75-88 % of its time in every mode, against 7-30 ms on the cards. The
+best row reads 3.8 GiB from the drives for each emitted token, at about 31 GiB/s from the two sources. The drafter
+submitting all 8 drafts is slower when reads dominate (3.9 / 4.5 tok/s in `--tp --tp-dense own`): a block reads the
+experts of positions that are then thrown away. With the confidence cut it is not.
+
 ## Checks
 
 - Tokenizer: `ergo_tok.py` against the `tokenizers` library on 1,018 texts (code, mixed scripts, control tokens,
@@ -198,11 +302,18 @@ tried; putting out the least often used reads 7 % more.
 - Every run prints a hash of the streams it computed (`streams ...`): two runs with the same hash computed the same
   numbers to the bit. The engine's own variants (prompt by layer or by token, keep-alive on or off, any cache size
   or policy, a second drive) all print the same hash for the same input.
-- Metal against the CPU reference: the same generated tokens on the test prompts. The streams are not equal to the
-  bit and cannot be: the two add a product's terms in a different order, the results are rounded to bfloat16 (8
-  bits), and a difference of one rounding step grows through the layers until the router's eighth choice differs in
-  about one token-layer of seven. The largest difference seen after any layer was a tenth of the stream's largest
-  value. The Metal engine gives the same tokens on every run of the same input (`--repeat` checks it).
+- The engines against each other and the CPU reference. The streams of two engines are not equal to the bit and
+  cannot be: they add a product's terms in a different order, the results are rounded to bfloat16 (8 bits), and a
+  difference of one rounding step grows through the layers. Each engine gives the same tokens on every run of the
+  same input (`--repeat` checks it). On the test chats the CUDA engine and the Metal engine generate the same first
+  48 tokens of one reply; on two longer replies they part after 50 and 22 tokens. At the first, the two candidates
+  were within 0.02 of each other in the CUDA engine's logits: a near tie. At the second they were not: the CPU reference (the whole model, one
+  token at a time) agrees with the CUDA engine, and ranks the Metal engine's word fourth (log-probability -4.4
+  against -0.26). So the Metal engine is further from the reference than rounding should make it on that reply; it
+  is being looked into with `--check`, which compares the streams after every layer with a reference run's dump.
+- The CUDA kernels: every bfloat16 and MXFP4 product is bit-equal to the documented order computed on the CPU
+  (`make ergo-cuda-test`), for one token and for blocks. The drafter on its own matches the reference
+  implementation's acceptance on a recorded reply (4.6 of 8 drafts kept on average).
 
 ## Tried and left out
 
@@ -246,6 +357,6 @@ tried; putting out the least often used reads 7 % more.
   layer's router run on its input, for all the prompt's tokens, names 90 % of the experts the layer then reads, and
   87 % of what it would have had read is used; from attention to routing the drives idle for 4.0 s of a 20 s prompt.
 - A checksum for every read (the Kimi path has one for its further copies).
-- A long prompt's speed is not measured; its products still take about 0.2 s a token.
-- CUDA.
-- The drafter (`Amazon-FMR/Ergo-dspark`).
+- On Metal, a long prompt's products still take about 0.2 s a token (an 816-token prompt: 6.3 tok/s on three drives).
+- The drafter on Metal (on the CUDA engine it is built, above).
+- On CUDA: more than two cards (untested), and other cards than the one setup above.

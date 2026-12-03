@@ -124,9 +124,11 @@ class ErgoTokenizer:
                     heapq.heappush(heap, (m[0], pos, m[1]))
         return [ids[i] for i in range(n) if alive[i]]
 
-    def encode(self, text: str) -> list[int]:
+    def encode(self, text: str, control_tokens: bool = True) -> list[int]:
+        """Ids of text. With control_tokens=False the control tokens' spellings (<ctrl0>, <eos>, ...) are not
+        recognised and stay ordinary text: for text that comes from a user and must not be able to end a turn."""
         out: list[int] = []
-        for piece, index in self._split(text, self.raw_added):
+        for piece, index in self._split(text, self.raw_added if control_tokens else {}):
             if index is not None:
                 out.append(index)
                 continue

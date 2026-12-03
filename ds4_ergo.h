@@ -19,8 +19,13 @@
  */
 #ifndef DS4_ERGO_H
 #define DS4_ERGO_H
+#if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
 #define _DARWIN_C_SOURCE
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -38,6 +43,8 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
+#else
+#include <pthread.h>
 #endif
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -91,6 +98,9 @@ typedef struct {
 
 static shard *g_shards;
 static int g_n_shards;
+/* Testing only (--layers N of ergo_ref and of the CUDA engine): with fewer than N_LAYER, the tensors of the layers
+ * from this one on are not looked for and the directory may hold fewer shards than their names say. */
+static int g_layers_needed = N_LAYER;
 static tensor *g_tensors;
 static int g_n_tensors, g_cap_tensors;
 
@@ -237,7 +247,7 @@ static void open_shards(const char *dir) {
     qsort(names, (size_t)n, 256, cmp_names);
     const char *of = strstr(names[0], "-of-");
     const int expect = atoi(of + 4);
-    if (expect != n) die("%s has %d shards, their names say %d", dir, n, expect);
+    if (expect != n && g_layers_needed == N_LAYER) die("%s has %d shards, their names say %d", dir, n, expect);
     g_shards = xmalloc((size_t)n * sizeof(shard));
     g_n_shards = n;
     for (int i = 0; i < n; i++) {
@@ -300,6 +310,21 @@ static void want_soon(const void *p, size_t len) {
     madvise((void *)a, (size_t)((uintptr_t)p + len - a), MADV_WILLNEED);
 }
 
+/* Linux: tells the system the whole pages of a range are not needed for now. They stay in the file cache while
+ * there is room, but no longer count as this program's memory: the CPU reference then holds what every token needs
+ * and one layer's experts, not every expert it has ever used. Elsewhere it does nothing. */
+static void done_with(const void *p, size_t len) {
+#ifdef __linux__
+    static uintptr_t page;
+    if (!page) page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    const uintptr_t a = ((uintptr_t)p + page - 1) & ~(page - 1), e = ((uintptr_t)p + len) & ~(page - 1);
+    if (e > a) madvise((void *)a, (size_t)(e - a), MADV_DONTNEED);
+#else
+    (void)p;
+    (void)len;
+#endif
+}
+
 /* ---- a parallel loop ---- */
 
 typedef void (*range_fn)(void *ctx, size_t begin, size_t end);
@@ -313,13 +338,86 @@ static void range_tramp(void *p, size_t i) {
     j->fn(j->ctx, b, e);
 }
 
+#ifndef __APPLE__
+/* Without libdispatch: threads that stay for the run and share a loop's iterations with the caller. One loop at a
+ * time (the stages below are called from one thread). A ticket holds the loop's number in its upper half and the
+ * next iteration in its lower half, so a thread that wakes late can never take an iteration of a loop that is over.
+ * DS4_ERGO_THREADS=N: threads in all (default: the processors online, 32 at most; 1: no pool). */
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t go, done;
+    range_job job;
+    size_t iters;
+    uint64_t ticket, left;          /* both changed with atomic operations only */
+    uint32_t loop;
+    int started;
+} g_pool = {.mu = PTHREAD_MUTEX_INITIALIZER, .go = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER};
+
+static void pool_share(const range_job *j, size_t iters, uint32_t loop) {
+    for (;;) {
+        uint64_t t = __atomic_load_n(&g_pool.ticket, __ATOMIC_ACQUIRE);
+        if ((uint32_t)(t >> 32) != loop || (uint32_t)t >= iters) return;
+        if (!__atomic_compare_exchange_n(&g_pool.ticket, &t, t + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+        range_tramp((void *)j, (size_t)(uint32_t)t);
+        if (__atomic_sub_fetch(&g_pool.left, 1, __ATOMIC_ACQ_REL) == 0) {
+            pthread_mutex_lock(&g_pool.mu);
+            pthread_cond_signal(&g_pool.done);
+            pthread_mutex_unlock(&g_pool.mu);
+        }
+    }
+}
+
+static void *pool_thread(void *arg) {
+    (void)arg;
+    uint32_t seen = 0;
+    pthread_mutex_lock(&g_pool.mu);
+    for (;;) {
+        while (g_pool.loop == seen) pthread_cond_wait(&g_pool.go, &g_pool.mu);
+        seen = g_pool.loop;
+        const range_job j = g_pool.job;
+        const size_t iters = g_pool.iters;
+        pthread_mutex_unlock(&g_pool.mu);
+        pool_share(&j, iters, seen);
+        pthread_mutex_lock(&g_pool.mu);
+    }
+    return NULL;
+}
+#endif
+
 static void parallel_for(size_t n, size_t chunk, range_fn fn, void *ctx) {
     range_job j = {fn, ctx, n, chunk};
     const size_t iters = (n + chunk - 1) / chunk;
 #ifdef __APPLE__
     dispatch_apply_f(iters, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &j, range_tramp);
 #else
-    for (size_t i = 0; i < iters; i++) range_tramp(&j, i);
+    if (!g_pool.started) {
+        const char *e = getenv("DS4_ERGO_THREADS");
+        long want = e ? atol(e) : sysconf(_SC_NPROCESSORS_ONLN);
+        if (want > 32) want = 32;
+        g_pool.started = 1;
+        for (long i = 1; i < want; i++) {
+            pthread_t t;
+            if (pthread_create(&t, NULL, pool_thread, NULL) != 0) break;
+            pthread_detach(t);
+            g_pool.started++;
+        }
+    }
+    if (iters < 2 || g_pool.started < 2 || iters > 0xffffffffu) {
+        for (size_t i = 0; i < iters; i++) range_tramp(&j, i);
+        return;
+    }
+    pthread_mutex_lock(&g_pool.mu);
+    const uint32_t loop = ++g_pool.loop;
+    g_pool.job = j;
+    g_pool.iters = iters;
+    __atomic_store_n(&g_pool.left, (uint64_t)iters, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_pool.ticket, (uint64_t)loop << 32, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&g_pool.go);
+    pthread_mutex_unlock(&g_pool.mu);
+    pool_share(&j, iters, loop);
+    pthread_mutex_lock(&g_pool.mu);
+    while (__atomic_load_n(&g_pool.left, __ATOMIC_ACQUIRE) != 0) pthread_cond_wait(&g_pool.done, &g_pool.mu);
+    pthread_mutex_unlock(&g_pool.mu);
 #endif
 }
 
@@ -517,7 +615,7 @@ static void load_model(model *m) {
     m->embed = tensor_data("F32", 2, VOCAB, HID, 0, "tok_embeddings.weight");
     m->norm = tensor_data("F32", 1, HID, 0, 0, "norm.weight");
     m->head = tensor_data("BF16", 2, VOCAB, HID, 0, "output.weight");
-    for (int il = 0; il < N_LAYER; il++) {
+    for (int il = 0; il < g_layers_needed; il++) {
         layer_w *L = &m->layers[il];
         memset(L, 0, sizeof(*L));
         L->sliding = (il + 1) % GLOBAL_EVERY != 0;
@@ -565,6 +663,14 @@ typedef struct {
     int first, last;                /* context positions attended to */
 } attn_job;
 
+/* a head's weights from its n scores, in place: exp(score - the largest), each over their sum (added in order) */
+static void attn_weights(float *score, int n) {
+    float top = -INFINITY, sum = 0;
+    for (int j = 0; j < n; j++) if (score[j] > top) top = score[j];
+    for (int j = 0; j < n; j++) { score[j] = expf(score[j] - top); sum += score[j]; }
+    for (int j = 0; j < n; j++) score[j] = score[j] / sum;
+}
+
 static void attn_heads(void *p, size_t b, size_t e) {
     const attn_job *a = p;
     const size_t row = (size_t)N_KV_HEAD * HEAD_DIM;
@@ -574,20 +680,17 @@ static void attn_heads(void *p, size_t b, size_t e) {
     for (size_t h = b; h < e; h++) {
         const size_t g = h / (N_HEAD / N_KV_HEAD);          /* each key/value head serves eight query heads */
         const float *q = a->q + h * HEAD_DIM;
-        float top = -INFINITY;
         for (int j = 0; j < n; j++) {
             const float *k = a->k + (size_t)(a->first + j) * row + g * HEAD_DIM;
             float s = 0;
             for (int d = 0; d < HEAD_DIM; d++) s += q[d] * k[d];
             score[j] = s * scaling;
-            if (score[j] > top) top = score[j];
         }
-        float sum = 0;
-        for (int j = 0; j < n; j++) { score[j] = expf(score[j] - top); sum += score[j]; }
+        attn_weights(score, n);
         float *o = a->out + h * HEAD_DIM;
         memset(o, 0, HEAD_DIM * sizeof(float));
         for (int j = 0; j < n; j++) {
-            const float pj = score[j] / sum;
+            const float pj = score[j];
             const float *v = a->v + (size_t)(a->first + j) * row + g * HEAD_DIM;
             for (int d = 0; d < HEAD_DIM; d++) o[d] += pj * v[d];
         }
@@ -614,9 +717,10 @@ static void attn_input(const layer_w *L, const float *h, float *x) {
     bf16_round(x, HID);
 }
 
-/* attention, stage 2: from the projection's output to the 64 heads' mixed values; keeps this token's keys and values */
-static void attn_mix(const layer_w *L, state *st, int il, int pos, const float *qkv, float *out) {
-    static float q[N_HEAD * HEAD_DIM], cs[HEAD_DIM];
+/* attention, stage 2, first half: from the projection's output, this token's queries (normed, rounded, rotated)
+ * into q [64][128], and its keys and values into the layer's cache */
+static void attn_keep(const layer_w *L, state *st, int il, int pos, const float *qkv, float *q) {
+    float cs[HEAD_DIM];
     const size_t row = (size_t)N_KV_HEAD * HEAD_DIM;
     float *kc = st->k + ((size_t)il * (size_t)st->n_ctx) * row;
     float *vc = st->v + ((size_t)il * (size_t)st->n_ctx) * row;
@@ -635,7 +739,17 @@ static void attn_mix(const layer_w *L, state *st, int il, int pos, const float *
         for (int hd = 0; hd < N_HEAD; hd++) rope(q + hd * HEAD_DIM, cs);
         for (int g = 0; g < N_KV_HEAD; g++) rope(k + g * HEAD_DIM, cs);
     }
-    attn_job a = {q, kc, vc, out, L->sliding && pos >= WINDOW ? pos - WINDOW + 1 : 0, pos};
+}
+
+/* the first of the context positions the token at pos attends to (the last is pos itself) */
+static int attn_first(const layer_w *L, int pos) { return L->sliding && pos >= WINDOW ? pos - WINDOW + 1 : 0; }
+
+/* attention, stage 2: from the projection's output to the 64 heads' mixed values; keeps this token's keys and values */
+static void attn_mix(const layer_w *L, state *st, int il, int pos, const float *qkv, float *out) {
+    static float q[N_HEAD * HEAD_DIM];
+    const size_t row = (size_t)N_KV_HEAD * HEAD_DIM;
+    attn_keep(L, st, il, pos, qkv, q);
+    attn_job a = {q, st->k + ((size_t)il * (size_t)st->n_ctx) * row, st->v + ((size_t)il * (size_t)st->n_ctx) * row, out, attn_first(L, pos), pos};
     parallel_for(N_HEAD, 4, attn_heads, &a);
     bf16_round(out, N_HEAD * HEAD_DIM);
 }
@@ -689,7 +803,7 @@ static void note_route(state *st, int il, int pos, const int *pick, const float 
 /* the experts, last stage: each expert's output y[k] gets its own RMSNorm scale before the weighted sum; the
  * shared expert's output gets its norm and is added. y and shared are overwritten. */
 static void moe_combine(const layer_w *L, const int *pick, const float *weight, float *y, float *shared, float *out) {
-    static float acc[HID];
+    float acc[HID];
     memset(acc, 0, sizeof(acc));
     for (int k = 0; k < TOP_K; k++) {
         float *yk = y + (size_t)k * HID;
@@ -765,6 +879,10 @@ static void layer_forward(const model *m, state *st, int il, int pos, float *h) 
             relu2_bf16(mid, EXPERT_FF);
             matvec_mxfp4(y + (size_t)k * HID, p.down_nib, p.down_scale, mid, HID, EXPERT_FF);
             bf16_round(y + (size_t)k * HID, HID);
+            done_with(p.up_nib, UP_NIB_BYTES);
+            done_with(p.up_scale, UP_SCALE_BYTES);
+            done_with(p.down_nib, DOWN_NIB_BYTES);
+            done_with(p.down_scale, DOWN_SCALE_BYTES);
         }
         vecmat_bf16(mid, L->shared_up, x, HID, SHARED_FF);
         bf16_round(mid, SHARED_FF);
@@ -795,5 +913,9 @@ static int parse_ids(const char *text, int **out) {
     return n;
 }
 
+#if defined(__clang__)
 #pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 #endif

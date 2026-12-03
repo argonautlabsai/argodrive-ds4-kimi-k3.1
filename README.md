@@ -10,10 +10,12 @@ with its own drafter, and at 476 when most of the answer is a copy of the prompt
 Sanfilippo's [ds4](https://github.com/antirez/ds4) and includes the CUDA and Metal ports, the expert caches and the
 weight-preparation tools. It is a source release: model weights, drivers and build tools are separate.
 
-**New on 3 December 2026: Amazon Ergo (1.1T parameters) on a MacBook Pro.** A first engine runs the released
-583 GiB 4-bit files as they are, on an M5 Max with 128 GB, at 2.4 tok/s with the experts read from three NVMe drives
-(1.4 tok/s from the internal drive alone), with the same output in every run. It is a separate Metal program for now:
-[results](#results), [how to run it](tools/ergo/README.md#running).
+**New on 3 December 2026: Amazon Ergo (1.1T parameters) on a MacBook Pro and on two RTX PRO 6000.** Our engine runs
+the released 583 GiB 4-bit files as they are, with the experts read from NVMe as the router picks them. On two RTX PRO
+6000 it generates up to 7.0 tok/s (6.1 from a cold start) and reads a 2,947-token prompt at 76 tok/s; on an M5 Max
+with 128 GB it generates 2.4 tok/s with three NVMe drives (1.4 from the internal drive alone). Each engine gives the
+same output in every run. Separate programs for now (Metal and CUDA): [results](#results),
+[how to run it](tools/ergo/README.md#running), [on NVIDIA cards](tools/ergo/README.md#on-nvidia-cards-cuda).
 
 ## Results
 
@@ -22,16 +24,23 @@ in every run.**
 
 | Hardware | Workload | Prefill tok/s | Decode tok/s | Date |
 |---|---|---|---|---|
+| **2× RTX PRO 6000** (192 GB, CUDA), both cards on every token, a RAID 0 of three NVMe drives and a fourth drive | Chat, 65-token prompt, 47 output; drafter with its confidence cut; cold start / the same request repeated | 8.3 / 10.7 | **6.1 / 7.0** | [3 Dec](tools/ergo/README.md#measured-two-rtx-pro-6000-blackwell-max-q-the-model-on-a-raid-0-of-three-pcie-5-nvme-drives) |
+| 2× RTX PRO 6000, the RAID only, no drafter | Same | 6.7 / 8.5 | 5.3 / 6.0 | [3 Dec](tools/ergo/README.md#measured-two-rtx-pro-6000-blackwell-max-q-the-model-on-a-raid-0-of-three-pcie-5-nvme-drives) |
+| 2× RTX PRO 6000 | Long prompt, 2,947 tokens | **76.0** | – | [3 Dec](tools/ergo/README.md#measured-two-rtx-pro-6000-blackwell-max-q-the-model-on-a-raid-0-of-three-pcie-5-nvme-drives) |
+| 1× RTX PRO 6000 (96 GB, CUDA) | Chat as above, cold / repeated; long prompt, 2,947 tokens | 6.7 / 7.0; 51.5 | 2.9 / 3.1 | [3 Dec](tools/ergo/README.md#measured-two-rtx-pro-6000-blackwell-max-q-the-model-on-a-raid-0-of-three-pcie-5-nvme-drives) |
 | **MacBook Pro M5 Max** (128 GB, Metal), internal SSD and two Thunderbolt NVMe drives | Chat, 65-token prompt, 47 output, from a cold start; 60 GiB of experts in memory | 4.1 | **2.40–2.41** | [3 Dec](tools/ergo/README.md#measured-macbook-pro-m5-max-128-gb) |
 | MacBook Pro M5 Max, the same three drives | Same; 56 GiB of experts in memory (the default) | 4.1 | 2.32–2.33 | [3 Dec](tools/ergo/README.md#measured-macbook-pro-m5-max-128-gb) |
 | MacBook Pro M5 Max, internal SSD and one Thunderbolt NVMe drive | Same; 56 GiB | 3.3 | 1.90–1.91 | [3 Dec](tools/ergo/README.md#measured-macbook-pro-m5-max-128-gb) |
 | MacBook Pro M5 Max, internal SSD only | Same; 56 GiB | 2.5 | 1.40 | [3 Dec](tools/ergo/README.md#measured-macbook-pro-m5-max-128-gb) |
 | MacBook Pro M5 Max | A token whose experts are already in memory | – | 5.4 | [3 Dec](tools/ergo/README.md#measured-macbook-pro-m5-max-128-gb) |
 
-Each line measured twice. The model is larger than the machine: a generated token reads about 7 GiB of experts from
-the drives, which is most of its time. The engine is a separate program (`ds4-ergo`, Metal only) with a chat
-command over it; a CUDA port and the model's drafter are not built yet. Its tokens agree with our CPU reference, which follows the
-published `transformers` implementation; it has not been compared with a run of Amazon's own. What was measured,
+Each line measured twice. The model is larger than the machine: a generated token reads its missing experts from
+the drives (about 7 GiB on the Mac, 3.8 GiB on two cards), which is most of its time. The engines are separate programs
+(`ds4-ergo` on Metal, `ds4-ergo-cuda` on NVIDIA cards) with a chat command and an OpenAI-style endpoint over them;
+the model's drafter is built into the CUDA engine. Both are checked against our CPU reference, which follows the
+published `transformers` implementation; neither has been compared with a run of Amazon's own. On one test reply the
+Metal engine parts from the reference where the reference's choice is clear; the CUDA engine does not (details in the
+[Ergo README](tools/ergo/README.md#checks)). What was measured,
 tried and left out: [Ergo README](tools/ergo/README.md).
 
 **Kimi K3.1 Pro (2.8T, 1.45 TB of experts streamed from NVMe). Same output as plain decoding.**
@@ -88,8 +97,9 @@ two-card setup are in the [DeepSeek README](tools/deepseek-v41/README.md). **Qwe
 commands for one card, both cards and the layer split, and the switches are in the
 [Qwen README](tools/qwen38/README.md). **Amazon Ergo:** on a Mac with 128 GB, `make ergo-ref ds4-ergo` builds the
 CPU reference and the Metal engine, which read the released shards where they are, and
-`python3 tools/ergo/ergo_chat.py MODEL_DIR "your question"` asks the model; the rest is in the
-[Ergo README](tools/ergo/README.md#running). No separate ds4 install or Argodrive Mac app is needed.
+`python3 tools/ergo/ergo_chat.py MODEL_DIR "your question"` asks the model; on Linux with NVIDIA cards
+`make ds4-ergo-cuda` builds the CUDA engine, and `--engine ./ds4-ergo-cuda` points the chat command at it; the rest is
+in the [Ergo README](tools/ergo/README.md#running). No separate ds4 install or Argodrive Mac app is needed.
 
     git clone --branch main https://github.com/argonautlabsai/argodrive-ds4-kimi-k3.1.git
     cd argodrive-ds4-kimi-k3.1
@@ -122,8 +132,10 @@ Kimi starts in [`ds4_kimi_k3.c`](ds4_kimi_k3.c) and [`ds4_kimi_k3.h`](ds4_kimi_k
 engine with this fork's streaming switches. Qwen3.8-Flash-Next runs on ds4's Qwen graph; the two-card modes, the
 lookup drafter and CUDA expert streaming are in [`ds4.c`](ds4.c), [`ds4_cuda.cu`](ds4_cuda.cu) and
 [`ds4_qwen4_cuda.cuh`](ds4_qwen4_cuda.cuh). Amazon Ergo is on its own for now: [`ds4_ergo.h`](ds4_ergo.h) reads the
-released safetensors and holds the model's arithmetic, [`ds4_ergo_metal.m`](ds4_ergo_metal.m) is the Metal engine and
-[`tools/ergo`](tools/ergo) has the CPU reference, the tokenizer and the chat command. The default branch is `main`; for a fixed reproduction target use a release
+released safetensors and holds the model's arithmetic, [`ds4_ergo_metal.m`](ds4_ergo_metal.m) is the Metal engine,
+[`ds4_ergo_cuda_host.c`](ds4_ergo_cuda_host.c) with [`ds4_ergo_cuda.cu`](ds4_ergo_cuda.cu) the CUDA engine,
+[`ds4_ergo_dspark.h`](ds4_ergo_dspark.h) the model's drafter, and [`tools/ergo`](tools/ergo) has the CPU reference,
+the tokenizer, the chat command and the API server. The default branch is `main`; for a fixed reproduction target use a release
 tag, [k31-cuda-20261125](https://github.com/argonautlabsai/argodrive-ds4-kimi-k3.1/tree/k31-cuda-20261125) on CUDA or
 [k31-metal-20261111](https://github.com/argonautlabsai/argodrive-ds4-kimi-k3.1/tree/k31-metal-20261111) on a Mac.
 [Updating an old `kimi-k3` clone](tools/kimi-k3/BRANCH-MIGRATION.md).

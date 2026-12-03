@@ -1583,15 +1583,49 @@ tests/test_session_state_gpu.o: ds4_tool_text.h
 # Amazon Ergo (1.1T parameters, MXFP4 safetensors read in place): its own programs until the family is wired into
 # ds4. See tools/ergo/README.md.
 ergo-ref: tools/ergo/ergo_ref.c ds4_ergo.h
-	$(CC) -O3 -Wall -Wextra -I. -o $@ tools/ergo/ergo_ref.c -lm
+	$(CC) -O3 -Wall -Wextra -I. -o $@ tools/ergo/ergo_ref.c -lm -pthread
 
 ifeq ($(UNAME_S),Darwin)
 ds4-ergo: ds4_ergo_metal.m ds4_ergo.h
 	$(CC) -O2 -fobjc-arc -Wall -Wextra -I. -o $@ ds4_ergo_metal.m -framework Foundation -framework Metal -lm
+else
+# The CUDA engine: the kernels and the runtime calls (nvcc) and the engine itself (plain C, as ds4_ergo.h is).
+# --fmad=false and -ffp-contract=off: nothing is fused but what the kernels write as fmaf(), so that the order of
+# additions ds4_ergo_cuda.cu documents is the order that runs. No fast-math anywhere.
+ERGO_NVCCFLAGS ?= -O3 --fmad=false $(NVCC_ARCH_FLAGS)
+ERGO_CFLAGS ?= -O3 $(NATIVE_CPU_FLAG) -ffp-contract=off -Wall -Wextra -pthread
+ERGO_CUDA_LIBS ?= -lm -Xcompiler -pthread -L$(CUDA_HOME)/lib64 -lcudart
+ds4_ergo_cuda.o: ds4_ergo_cuda.cu ds4_ergo_cuda.h
+	$(NVCC) $(ERGO_NVCCFLAGS) -I. -c -o $@ ds4_ergo_cuda.cu
+ds4_ergo_cuda_host.o: ds4_ergo_cuda_host.c ds4_ergo_cuda.h ds4_ergo_dspark.h ds4_ergo.h
+	$(CC) $(ERGO_CFLAGS) -I. -c -o $@ ds4_ergo_cuda_host.c
+ds4-ergo-cuda: ds4_ergo_cuda_host.o ds4_ergo_cuda.o
+	$(NVCC) $(ERGO_NVCCFLAGS) -o $@ ds4_ergo_cuda_host.o ds4_ergo_cuda.o $(ERGO_CUDA_LIBS)
+tools/ergo/ergo_cuda_test.o: tools/ergo/ergo_cuda_test.c ds4_ergo_cuda.h ds4_ergo.h
+	$(CC) $(ERGO_CFLAGS) -I. -c -o $@ tools/ergo/ergo_cuda_test.c
+ergo-cuda-test: tools/ergo/ergo_cuda_test.o ds4_ergo_cuda.o
+	$(NVCC) $(ERGO_NVCCFLAGS) -o $@ tools/ergo/ergo_cuda_test.o ds4_ergo_cuda.o $(ERGO_CUDA_LIBS)
+# the drafter (Amazon-FMR/Ergo-dspark) on its own, from an export of the big model's streams
+tools/ergo/ergo_dspark_test.o: tools/ergo/ergo_dspark_test.c ds4_ergo_dspark.h ds4_ergo_cuda.h ds4_ergo.h
+	$(CC) $(ERGO_CFLAGS) -I. -c -o $@ tools/ergo/ergo_dspark_test.c
+ergo-dspark-test: tools/ergo/ergo_dspark_test.o ds4_ergo_cuda.o
+	$(NVCC) $(ERGO_NVCCFLAGS) -o $@ tools/ergo/ergo_dspark_test.o ds4_ergo_cuda.o $(ERGO_CUDA_LIBS)
+# what the drives give the engine's readers, without the engine
+ergo-read-test: tools/ergo/ergo_read_test.c
+	$(CC) -O2 -Wall -Wextra -pthread -o $@ tools/ergo/ergo_read_test.c
+# The same two programs without a card: the kernels on the CPU, each sum in the order ds4_ergo_cuda.cu documents
+# (ds4_ergo_cuda_mock.c). Slow; for testing the engine's logic, and a run prints the hash it prints on a card.
+ds4_ergo_cuda_mock.o: ds4_ergo_cuda_mock.c ds4_ergo_cuda.h ds4_ergo.h
+	$(CC) $(ERGO_CFLAGS) -I. -c -o $@ ds4_ergo_cuda_mock.c
+ds4-ergo-cuda-mock: ds4_ergo_cuda_host.o ds4_ergo_cuda_mock.o
+	$(CC) -pthread -o $@ ds4_ergo_cuda_host.o ds4_ergo_cuda_mock.o -lm
+ergo-dspark-test-mock: tools/ergo/ergo_dspark_test.o ds4_ergo_cuda_mock.o
+	$(CC) -pthread -o $@ tools/ergo/ergo_dspark_test.o ds4_ergo_cuda_mock.o -lm
 endif
 
 clean:
-	rm -f ergo-ref ds4-ergo
+	rm -f ergo-ref ds4-ergo ds4-ergo-cuda ergo-cuda-test ergo-dspark-test ds4_ergo_cuda.o ds4_ergo_cuda_host.o tools/ergo/ergo_cuda_test.o tools/ergo/ergo_dspark_test.o
+	rm -f ds4-ergo-cuda-mock ergo-dspark-test-mock ds4_ergo_cuda_mock.o ergo-read-test
 	rm -f tests/test_mmvq_cuda tests/test_mmvq_rocm
 	rm -f tests/test_qwen4_ngrams
 	rm -f tests/test_qwen4_memory tests/test_qwen4_mtp_policy tests/test_qwen4_ssd_experts

@@ -36,6 +36,7 @@ int main(int argc, char **argv) {
     if (!n_prompt) die("--ids is empty");
 
     double t0 = now_s();
+    g_layers_needed = n_layers;
     open_shards(dir);
     static model m;
     load_model(&m);
@@ -58,6 +59,8 @@ int main(int argc, char **argv) {
         if (!hidden || !st.routes) die("cannot write %s.*: %s", dump, strerror(errno));
     }
 
+    const int lean = getenv("DS4_ERGO_REF_LEAN") != NULL;
+    (void)lean;
     static float h[HID], x[HID];
     float *logits = xmalloc((size_t)VOCAB * sizeof(float));
     int *generated = xmalloc((size_t)(n_gen + 1) * sizeof(int));
@@ -70,6 +73,12 @@ int main(int argc, char **argv) {
         for (int il = 0; il < n_layers; il++) {
             layer_forward(&m, &st, il, pos, h);
             if (hidden) fwrite(h, sizeof(float), HID, hidden);
+#ifdef __linux__
+            /* DS4_ERGO_REF_LEAN=1: after every layer the process lets go of the weights' pages it has touched (they
+             * stay in the file cache while there is room), so that it never holds a token's 39 GiB of them at once */
+            if (lean)
+                for (int i = 0; i < g_n_shards; i++) madvise((void *)g_shards[i].map, g_shards[i].size, MADV_DONTNEED);
+#endif
         }
         const double t2 = now_s();
         const int generating = pos >= n_prompt - 1 && n_gen > 0;
