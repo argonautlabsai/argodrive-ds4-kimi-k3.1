@@ -25,18 +25,33 @@
  *     sum = fma(block sum, scale, sum), c ascending, with scale = 2^(e - 127) * 0.5 as ds4_ergo.h's e8m0() gives
  *     it (e = 0 counts as 2^-127). The 32 lane sums are added by the same tree as above.
  *
+ *   matvec_q2 / matvec_q2_tok, the 2-bit variant's types (ds4_ergo_q2.h; n_in a multiple of 1024): a row is
+ *     n_in / 32 groups of 32 elements; lane l owns the groups b = 32 c + l, c ascending, and its sum starts at +0.
+ *     EGT_IQ2_XXS, group b (block b / 8, its group b % 8): four sums a[0..3] from +0;
+ *       a[j mod 4] = fma(v, x[32 b + 8 k + j], a[j mod 4]) for k = 0..3 (the group's grid indices) and j = 0..7
+ *       in that order, v = the grid byte j of index k, negated if its sign bit is set (whole numbers 8, 25, 43);
+ *       sum = fma((a[0] + a[1]) + (a[2] + a[3]), scale, sum), scale = (d * (2 s + 1)) * 0.125 (exact).
+ *     EGT_Q2_K, group b (block b / 8; its two halves of 16 elements, h = 0 then 1, each with its scale byte sc):
+ *       sums aq[0..3] and ax[0..3] from +0; for i = 0..15: aq[i mod 4] = fma(q_i, x_i, aq[i mod 4]) and
+ *       ax[i mod 4] = ax[i mod 4] + x_i, q_i the element's 2-bit code; sq = (aq[0] + aq[1]) + (aq[2] + aq[3]),
+ *       sx likewise; sum = fma(d * (sc & 15), sq, sum); sum = fma(-(dmin * (sc >> 4)), sx, sum) (both products
+ *       exact). The 32 lane sums are added by the same tree as above. ds4_ergo_q2.h's q2_row() is this on the CPU.
+ *
  * A row's sum does not depend on what else a launch computes. The bfloat16 kernel takes up to EG_MAX_TOK tokens'
  * vectors at once (the prompt pass); the MXFP4 kernel takes up to EG_MAX_TOK products to a launch and gives a warp
  * four rows, for which it reads the vector once; with several cards a card may be given only some of a matrix's
  * rows. Every row of every token has sums of its own, added in exactly this order, so none of that changes a bit.
  */
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "ds4_ergo_cuda.h"
+#include "ds4_ergo_q2.h"
+#include "ds4_iq2_tables_cuda.inc"
 
 #define ROWS_PER_BLOCK 8        /* warps (rows) to a thread block */
 
@@ -212,6 +227,157 @@ __global__ void matvec_mxfp4_tok(const uint4 *nib, const uint8_t *scale, mxfp4_i
                 }
                 sum[t][r] = fmaf((a0 + a1) + (a2 + a3), sc[r], sum[t][r]);
             }
+        }
+    }
+    for (int t = 0; t < T; t++)
+        for (int r = 0; r < MXFP4_ROWS; r++) {
+            const float s = warp_sum(sum[t][r]);
+            if (lane == 0) io.y[t][row0 + r] = finish(s, flags);
+        }
+}
+
+
+/* ---- the 2-bit variant's products (ds4_ergo_q2.h), in the order described at the top ---- */
+
+struct q2_jobs {
+    const uint8_t *w[EG_MAX_TOK];
+    const float *x[EG_MAX_TOK];
+    float *y[EG_MAX_TOK];
+};
+
+static __device__ __forceinline__ float half_f(uint32_t h) { return __half2float(__ushort_as_half((unsigned short)(h & 0xffffu))); }
+
+/* a row's group b: what its 32 elements need besides x */
+struct iq2_g { uint32_t g, aux; float scale; };
+struct q2k_g { uint32_t q[8]; uint32_t sc2, shift; float d, dmin; };
+
+static __device__ __forceinline__ void q2_load(const uint8_t *row, uint32_t b, iq2_g &o) {
+    const uint8_t *blk = row + (size_t)(b >> 3) * Q2_IQ2XXS_BLOCK;
+    const uint16_t *q = (const uint16_t *)(blk + 2u + 8u * (b & 7u));
+    o.g = (uint32_t)q[0] | ((uint32_t)q[1] << 16);
+    o.aux = (uint32_t)q[2] | ((uint32_t)q[3] << 16);
+    o.scale = half_f(*(const uint16_t *)blk) * (float)(2u * (o.aux >> 28) + 1u) * 0.125f;
+}
+
+static __device__ __forceinline__ void q2_load(const uint8_t *row, uint32_t b, q2k_g &o) {
+    const uint8_t *blk = row + (size_t)(b >> 3) * Q2_Q2K_BLOCK;
+    const uint32_t ci = b & 7u, hf = ci >> 2, j = ci & 3u;
+    const uint32_t *qw = (const uint32_t *)(blk + 16u + 32u * hf);
+    for (int i = 0; i < 8; i++) o.q[i] = qw[i];
+    o.sc2 = (uint32_t)blk[8u * hf + 2u * j] | ((uint32_t)blk[8u * hf + 2u * j + 1u] << 8);
+    o.shift = 2u * j;
+    const uint32_t dd = *(const uint32_t *)(blk + 80);
+    o.d = half_f(dd);
+    o.dmin = half_f(dd >> 16);
+}
+
+static __device__ __forceinline__ float iq2_v(uint64_t gv, uint32_t sg, int j) {
+    const float m = (float)(uint32_t)((gv >> (8 * j)) & 255u);
+    return ((sg >> j) & 1u) ? -m : m;
+}
+
+static __device__ __forceinline__ float q2_group(const iq2_g &o, const float4 *xv, const uint64_t *grid, const uint8_t *signs, float sum) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int k = 0; k < 4; k++) {
+        const uint64_t gv = grid[(o.g >> (8 * k)) & 255u];
+        const uint32_t sg = signs[(o.aux >> (7 * k)) & 127u];
+        const float4 xa = xv[2 * k], xb = xv[2 * k + 1];
+        a0 = fmaf(iq2_v(gv, sg, 0), xa.x, a0);
+        a1 = fmaf(iq2_v(gv, sg, 1), xa.y, a1);
+        a2 = fmaf(iq2_v(gv, sg, 2), xa.z, a2);
+        a3 = fmaf(iq2_v(gv, sg, 3), xa.w, a3);
+        a0 = fmaf(iq2_v(gv, sg, 4), xb.x, a0);
+        a1 = fmaf(iq2_v(gv, sg, 5), xb.y, a1);
+        a2 = fmaf(iq2_v(gv, sg, 6), xb.z, a2);
+        a3 = fmaf(iq2_v(gv, sg, 7), xb.w, a3);
+    }
+    return fmaf((a0 + a1) + (a2 + a3), o.scale, sum);
+}
+
+static __device__ __forceinline__ float q2_group(const q2k_g &o, const float4 *xv, const uint64_t *grid, const uint8_t *signs, float sum) {
+    (void)grid;
+    (void)signs;
+    for (int h = 0; h < 2; h++) {
+        const uint32_t sc = (o.sc2 >> (8 * h)) & 255u;
+        float aq0 = 0.0f, aq1 = 0.0f, aq2 = 0.0f, aq3 = 0.0f, ax0 = 0.0f, ax1 = 0.0f, ax2 = 0.0f, ax3 = 0.0f;
+        for (int w = 0; w < 4; w++) {
+            const uint32_t word = o.q[4 * h + w] >> o.shift;
+            const float4 xx = xv[4 * h + w];
+            aq0 = fmaf((float)(word & 3u), xx.x, aq0);
+            ax0 = ax0 + xx.x;
+            aq1 = fmaf((float)((word >> 8) & 3u), xx.y, aq1);
+            ax1 = ax1 + xx.y;
+            aq2 = fmaf((float)((word >> 16) & 3u), xx.z, aq2);
+            ax2 = ax2 + xx.z;
+            aq3 = fmaf((float)((word >> 24) & 3u), xx.w, aq3);
+            ax3 = ax3 + xx.w;
+        }
+        const float sq = (aq0 + aq1) + (aq2 + aq3), sx = (ax0 + ax1) + (ax2 + ax3);
+        sum = fmaf(o.d * (float)(sc & 15u), sq, sum);
+        sum = fmaf(-(o.dmin * (float)(sc >> 4)), sx, sum);
+    }
+    return sum;
+}
+
+/* the IQ2_XXS tables into the block's shared memory (both types call it: a launch's threads all reach it) */
+static __device__ __forceinline__ void q2_tables(uint64_t *grid, uint8_t *signs) {
+    for (uint32_t i = threadIdx.x; i < 256u; i += blockDim.x) grid[i] = cuda_iq2xxs_grid[i];
+    for (uint32_t i = threadIdx.x; i < 128u; i += blockDim.x) signs[i] = cuda_ksigns_iq2xs[i];
+    __syncthreads();
+}
+
+/* n products of one type to a launch, product blockIdx.y; a warp computes MXFP4_ROWS rows, reading its part of the
+ * vector once for all of them */
+template <typename G>
+__global__ void matvec_q2(q2_jobs jobs, uint32_t n_in, uint32_t n_out, uint32_t row_bytes, uint32_t flags) {
+    __shared__ uint64_t grid[256];
+    __shared__ uint8_t signs[128];
+    q2_tables(grid, signs);
+    const uint32_t lane = threadIdx.x & 31u, row0 = (blockIdx.x * ROWS_PER_BLOCK + (threadIdx.x >> 5)) * MXFP4_ROWS;
+    if (row0 >= n_out) return;
+    const float *x = jobs.x[blockIdx.y];
+    float *y = jobs.y[blockIdx.y];
+    const uint8_t *w = jobs.w[blockIdx.y] + (size_t)row0 * row_bytes;
+    float sum[MXFP4_ROWS];
+    for (int r = 0; r < MXFP4_ROWS; r++) sum[r] = 0.0f;
+    for (uint32_t c = 0; c < (n_in >> 10); c++) {
+        const uint32_t b = c * 32u + lane;
+        const float4 *xp = (const float4 *)(x + (size_t)b * 32);
+        float4 xv[8];
+        for (int j = 0; j < 8; j++) xv[j] = xp[j];
+        for (int r = 0; r < MXFP4_ROWS; r++) {
+            G o;
+            q2_load(w + (size_t)r * row_bytes, b, o);
+            sum[r] = q2_group(o, xv, grid, signs, sum[r]);
+        }
+    }
+    for (int r = 0; r < MXFP4_ROWS; r++) {
+        const float s = warp_sum(sum[r]);
+        if (lane == 0) y[row0 + r] = finish(s, flags);
+    }
+}
+
+/* one matrix, T vectors: the rows' groups are read once and used for every vector */
+template <typename G, int T>
+__global__ void matvec_q2_tok(const uint8_t *wm, mxfp4_io io, uint32_t n_in, uint32_t n_out, uint32_t row_bytes, uint32_t flags) {
+    __shared__ uint64_t grid[256];
+    __shared__ uint8_t signs[128];
+    q2_tables(grid, signs);
+    const uint32_t lane = threadIdx.x & 31u, row0 = (blockIdx.x * ROWS_PER_BLOCK + (threadIdx.x >> 5)) * MXFP4_ROWS;
+    if (row0 >= n_out) return;
+    const uint8_t *w = wm + (size_t)row0 * row_bytes;
+    float sum[T][MXFP4_ROWS];
+    for (int t = 0; t < T; t++)
+        for (int r = 0; r < MXFP4_ROWS; r++) sum[t][r] = 0.0f;
+    for (uint32_t c = 0; c < (n_in >> 10); c++) {
+        const uint32_t b = c * 32u + lane;
+        G o[MXFP4_ROWS];
+        for (int r = 0; r < MXFP4_ROWS; r++) q2_load(w + (size_t)r * row_bytes, b, o[r]);
+        for (int t = 0; t < T; t++) {
+            const float4 *xp = (const float4 *)(io.x[t] + (size_t)b * 32);
+            float4 xv[8];
+            for (int j = 0; j < 8; j++) xv[j] = xp[j];
+            for (int r = 0; r < MXFP4_ROWS; r++) sum[t][r] = q2_group(o[r], xv, grid, signs, sum[t][r]);
         }
     }
     for (int t = 0; t < T; t++)
@@ -627,5 +793,53 @@ extern "C" void eg_mxfp4_tok(eg_dev *d, const void *nib, const void *scale, int 
         LAUNCH(9); LAUNCH(10); LAUNCH(11); LAUNCH(12); LAUNCH(13); LAUNCH(14); LAUNCH(15); LAUNCH(16);
     }
 #undef LAUNCH
+    CK(d, cudaGetLastError());
+}
+
+extern "C" void eg_q2(eg_dev *d, int type, int n, const void *const *w, const float *const *x, float *const *y, uint32_t n_out,
+                      uint32_t n_in, uint32_t flags) {
+    q2_jobs jobs;
+    if ((n_in & 1023u) || (n_out % MXFP4_ROWS) || n < 1 || n > EG_MAX_TOK || (type != EGT_IQ2_XXS && type != EGT_Q2_K))
+        fail("eg_q2: type %d, %u inputs, %u outputs, %d products", type, n_in, n_out, n);
+    memset(&jobs, 0, sizeof(jobs));
+    for (int i = 0; i < n; i++) {
+        if (((uintptr_t)w[i] & 15u) || ((uintptr_t)x[i] & 15u)) fail("eg_q2: an address not on 16 bytes");
+        jobs.w[i] = (const uint8_t *)w[i];
+        jobs.x[i] = x[i];
+        jobs.y[i] = y[i];
+    }
+    const uint32_t row_bytes = (uint32_t)egt_row_bytes(type, n_in);
+    const unsigned rows_per_block = ROWS_PER_BLOCK * MXFP4_ROWS;
+    const dim3 grid((n_out + rows_per_block - 1) / rows_per_block, (unsigned)n), block(ROWS_PER_BLOCK * 32);
+    ON(d);
+    if (type == EGT_IQ2_XXS) matvec_q2<iq2_g><<<grid, block, 0, d->work>>>(jobs, n_in, n_out, row_bytes, flags);
+    else matvec_q2<q2k_g><<<grid, block, 0, d->work>>>(jobs, n_in, n_out, row_bytes, flags);
+    CK(d, cudaGetLastError());
+}
+
+extern "C" void eg_q2_tok(eg_dev *d, int type, const void *w, int n_tok, const float *const *x, float *const *y, uint32_t n_out,
+                          uint32_t n_in, uint32_t flags) {
+    mxfp4_io io;
+    if ((n_in & 1023u) || (n_out % MXFP4_ROWS) || n_tok < 1 || n_tok > EG_EXPERT_TOK || ((uintptr_t)w & 15u) ||
+        (type != EGT_IQ2_XXS && type != EGT_Q2_K))
+        fail("eg_q2_tok: type %d, %u inputs, %u outputs, %d vectors", type, n_in, n_out, n_tok);
+    memset(&io, 0, sizeof(io));
+    for (int i = 0; i < n_tok; i++) {
+        if ((uintptr_t)x[i] & 15u) fail("eg_q2_tok: an address not on 16 bytes");
+        io.x[i] = x[i];
+        io.y[i] = y[i];
+    }
+    const uint32_t row_bytes = (uint32_t)egt_row_bytes(type, n_in);
+    const unsigned rows_per_block = ROWS_PER_BLOCK * MXFP4_ROWS;
+    const dim3 grid((n_out + rows_per_block - 1) / rows_per_block), block(ROWS_PER_BLOCK * 32);
+    const uint8_t *wp = (const uint8_t *)w;
+    ON(d);
+#define Q2LAUNCH(T) case T: if (type == EGT_IQ2_XXS) matvec_q2_tok<iq2_g, T><<<grid, block, 0, d->work>>>(wp, io, n_in, n_out, row_bytes, flags); \
+                            else matvec_q2_tok<q2k_g, T><<<grid, block, 0, d->work>>>(wp, io, n_in, n_out, row_bytes, flags); break
+    switch (n_tok) {
+        Q2LAUNCH(1); Q2LAUNCH(2); Q2LAUNCH(3); Q2LAUNCH(4); Q2LAUNCH(5); Q2LAUNCH(6); Q2LAUNCH(7); Q2LAUNCH(8);
+        Q2LAUNCH(9); Q2LAUNCH(10); Q2LAUNCH(11); Q2LAUNCH(12); Q2LAUNCH(13); Q2LAUNCH(14); Q2LAUNCH(15); Q2LAUNCH(16);
+    }
+#undef Q2LAUNCH
     CK(d, cudaGetLastError());
 }

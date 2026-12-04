@@ -13,6 +13,7 @@
  */
 #include "ds4_ergo.h"
 #include "ds4_ergo_cuda.h"
+#include "ds4_ergo_q2.h"
 
 enum { MOCK_CARDS = 2 };
 struct eg_dev { int id; size_t total, used; char name[64]; };
@@ -157,6 +158,35 @@ void eg_mxfp4_tok(eg_dev *d, const void *nib, const void *scale, int n_tok, cons
     for (int i = 0; i < n_tok; i++) {
         mxfp4_job j = {nib, scale, x[i], y[i], n_in, flags};
         parallel_for(n_out, 32, mxfp4_rows, &j);
+    }
+}
+
+/* the 2-bit variant's products: ds4_ergo_q2.h's q2_row() is the kernels' order */
+typedef struct { int type; const uint8_t *w; const float *x; float *y; uint32_t n_in, flags; size_t row_bytes; } q2_job;
+static void q2_rows(void *p, size_t b, size_t e) {
+    const q2_job *j = p;
+    for (size_t row = b; row < e; row++) j->y[row] = finish(q2_row(j->type, j->w + row * j->row_bytes, j->x, j->n_in), j->flags);
+}
+
+void eg_q2(eg_dev *d, int type, int n, const void *const *w, const float *const *x, float *const *y, uint32_t n_out,
+           uint32_t n_in, uint32_t flags) {
+    (void)d;
+    if ((n_in & 1023u) || (n_out & 3u) || n < 1 || n > EG_MAX_TOK || (type != EGT_IQ2_XXS && type != EGT_Q2_K))
+        die("eg_q2: type %d, %u inputs, %u outputs, %d products", type, n_in, n_out, n);
+    for (int i = 0; i < n; i++) {
+        q2_job j = {type, w[i], x[i], y[i], n_in, flags, egt_row_bytes(type, n_in)};
+        parallel_for(n_out, 32, q2_rows, &j);
+    }
+}
+
+void eg_q2_tok(eg_dev *d, int type, const void *w, int n_tok, const float *const *x, float *const *y, uint32_t n_out,
+               uint32_t n_in, uint32_t flags) {
+    (void)d;
+    if ((n_in & 1023u) || (n_out & 3u) || n_tok < 1 || n_tok > EG_EXPERT_TOK || (type != EGT_IQ2_XXS && type != EGT_Q2_K))
+        die("eg_q2_tok: type %d, %u inputs, %u outputs, %d vectors", type, n_in, n_out, n_tok);
+    for (int i = 0; i < n_tok; i++) {
+        q2_job j = {type, w, x[i], y[i], n_in, flags, egt_row_bytes(type, n_in)};
+        parallel_for(n_out, 32, q2_rows, &j);
     }
 }
 

@@ -360,3 +360,328 @@ experts of positions that are then thrown away. With the confidence cut it is no
 - On Metal, a long prompt's products still take about 0.2 s a token (an 816-token prompt: 6.3 tok/s on three drives).
 - The drafter on Metal (on the CUDA engine it is built, above).
 - On CUDA: more than two cards (untested), and other cards than the one setup above.
+
+## The 2-bit variant
+
+A separate, re-quantized build of the model for machines that read experts from a drive: the most used routed
+experts keep their released MXFP4 bytes, the others are quantized to about 2 bits with an importance matrix collected
+by the CUDA engine on calibration prompts. Everything that is not a routed expert (attention, shared experts,
+routers, norms, embedding, head: 47.5 GiB) is byte for byte as released. The 4-bit model and the engine's results
+on it do not change: the released shards are read as before and print the same stream hashes.
+
+| File | What it is |
+|---|---|
+| `ds4_ergo_q2.h` | The two 2-bit matrix types and the importance file's format; the kernels' order of additions on the CPU. |
+| `ds4_ergo_cuda.cu` (`eg_q2`, `eg_q2_tok`) | The 2-bit products on a card. |
+| `tools/ergo/ergo_calib.py` | Calibration and held-out prompts in Ergo's chat format, from `gguf-tools/imatrix/dataset/`. |
+| `tools/ergo/ergo_quantize.c` | MXFP4 to 2 bits, with the importance; per expert the error. `make ergo-quantize` |
+| `tools/ergo/ergo_2bit_pack.py` | Which experts keep their MXFP4 bytes; a variant to measure (an index over the released shards), or the model as published. |
+| `tools/ergo/ergo_imx_stats.py`, `ergo_kl_table.py` | Routing counts of an importance file; the quality table from runs' KL files. |
+| `tools/ergo/ergo_q2_test.c` | The 2-bit kernels against their CPU order, to the bit. `make ergo-q2-test` |
+
+### The layout (format `ergo-argodrive-experts`, version 1)
+
+A model directory of the 2-bit variant holds:
+
+- `config.json`, `generation_config.json`, `tokenizer.json`, `tokenizer_config.json`, `tokenizer.model`,
+  `chat_template.jinja`, `LICENSE.md`: as released.
+- `model-0000i-of-0000N.safetensors` and `model.safetensors.index.json`: every tensor of the release except the
+  routed experts' four tensors of layers 1-63 (`layers.L.feed_forward.up_proj`, `up_proj_scale`, `down_proj`,
+  `down_proj_scale`), with the release's names, dtypes, shapes and bytes.
+- `experts/layer-01.bin` ... `experts/layer-63.bin`: a layer's 256 expert blobs in expert order, each at a multiple
+  of 4096 bytes (zeros between), so that they can be read with uncached I/O.
+- `experts/index.json`: a JSON object with `"format": "ergo-argodrive-experts"`, `"version": 1`, `"files"` (file
+  names relative to the `experts` directory; file i is entry i), and `"experts"`: one object for each of the 16,128
+  routed experts with `"layer"` (1-63), `"expert"` (0-255), `"up"` and `"down"` (the types of its two matrices) and
+  `"parts"`: a list of `[file, offset, bytes]`. A reader ignores other keys (the published index has `"tokens"`,
+  the expert's calibration tokens, and for a 2-bit expert `"err"`, its two matrices' errors).
+
+An expert's blob is the bytes of its parts one after the other (one part in the published layout): its up matrix
+(4096 rows x 8192 columns; rows are outputs) and then its down matrix (8192 x 4096). A matrix of `rows` x `cols`:
+
+| Type | Bytes | Layout |
+|---|---|---|
+| `mxfp4` | rows x cols x 17 / 32 | As released: codes `[rows][cols / 2]` (element 2k in the low half of byte k; E2M1, 0, 0.5, 1, 1.5, 2, 3, 4, 6, bit 3 the sign), then scales `[rows][cols / 32]` (E8M0: 2^(e - 127)). Value: E2M1(code) x scale. 4.25 bits a weight. |
+| `iq2_xxs` | rows x cols / 256 x 66 | GGML's `block_iq2_xxs` for every 256 elements of a row: float16 d, then for each 32 elements 8 bytes: four indices into GGML's `iq2xxs_grid` (256 entries of 8 magnitudes, each 8, 25 or 43), and a little-endian uint32 whose bits 7k..7k+6 index GGML's `ksigns_iq2xs` (8 sign bits; bit j set: element j of the group of 8 is negative) and whose bits 28-31 are a scale s. Value: d x (2 s + 1) / 8 x magnitude x sign. 2.0625 bits a weight. |
+| `q2_k` | rows x cols / 256 x 84 | GGML's `block_q2_K` for every 256 elements of a row: 16 scale bytes (low 4 bits a scale, high 4 bits a minimum, for 16 elements each), 64 bytes of 2-bit codes, float16 d, float16 dmin. Element e: code q = (qs[32 (e / 128) + e % 32] >> 2 ((e % 128) / 32)) & 3, sc = scales[e / 16], value d x (sc & 15) x q - dmin x (sc >> 4). 2.625 bits a weight. |
+
+The two GGML tables are in `ds4_ergo_q2.h`. An expert of the published variant is `mxfp4`/`mxfp4` (35,651,584
+bytes) or `iq2_xxs`/`q2_k` (up 8,650,752 + down 11,010,048 = 19,660,800 bytes). The arithmetic around the
+experts is the model's: the up product's input is the FFN-normed stream, relu(x)^2 follows, and each expert's output
+gets its own RMSNorm scale before the router's weighted sum.
+
+A variant made to be measured (`ergo_2bit_pack.py index`) is the same index over links to the released shards: a
+kept expert has four parts there, the planes of the four expert tensors where the shard holds them.
+
+### How it is made
+
+```
+make ergo-quantize ds4-ergo-cuda
+M=/models/Ergo-mxfp4
+python3 tools/ergo/ergo_calib.py $M calib                         # calib.requests, heldout.requests, manifest.json
+DS4_ERGO_IMATRIX=ergo.imx ./ds4-ergo-cuda $M --serve --ctx 8192 --tp --tp-dense own < calib/calib.requests
+python3 tools/ergo/ergo_imx_stats.py ergo.imx                     # experts reached, how the uses spread
+./ergo-quantize $M ergo.imx q2 --threads 24                       # q2/layer-NN.q2: every expert in 2 bits
+python3 tools/ergo/ergo_2bit_pack.py pack $M q2 Ergo-2bit --keep 0.2
+```
+
+`DS4_ERGO_IMATRIX=FILE` makes the engine's layer-at-a-time passes add, for every expert and every token routed to
+it, the squares of the up matrix's input columns, and the squares of the down matrix's input columns weighted by
+(route weight / rms(expert output))^2: an expert's output passes its own RMSNorm, so what an error in its down
+product weighs in the layer's output is that error divided by the output's rms, times the route weight. The
+quantizer uses for each expert (its sums + 16 x the layer's mean per token) / (its tokens + 16), so an expert that
+calibration rarely reached gets the layer's average shape. `DS4_ERGO_LOGITS=PREFIX` (with `DS4_ERGO_LOGITS_REF`)
+writes every prompt position's distribution and its KL against a reference run.
+
+### Running it
+
+The CUDA engine recognises the directory by `experts/index.json`; everything else is as for the released model:
+
+```
+./ds4-ergo-cuda /models/Ergo-2bit --ids "$IDS" --gen 64 --tp --tp-dense own
+```
+
+A card's pool of experts is cut into slabs of the smaller expert's size (18.75 MiB): a 2-bit expert takes one, an
+MXFP4 expert an aligned pair, so the same memory holds 1.8 times as many 2-bit experts. A slab that a pair leaves
+free is taken first; a pair goes where the experts it puts out are worth least by the engine's rule (the larger
+of the two). `--tp-experts both` is not for this variant.
+
+### Calibration
+
+`ergo_calib.py` built 80,820 tokens of calibration prompts in Ergo's chat format (reasoning on and off; code review,
+agent transcripts with tool calls, prose tasks, translation, maths and science questions, long context; several
+languages) from `gguf-tools/imatrix/dataset/prompts.jsonl`, packed into 11 sequences of up to 8,192 tokens, and a
+held-out set from other documents: 11,506 tokens of chat transcripts in two sequences and 933 tokens of plain English
+prose. The importance run (three runs of the engine, `--serve --ctx 8192 --tp --tp-dense own`, 64 tokens a second
+with the collection on) saw 80,758 positions:
+
+| | |
+|---|---|
+| Experts reached | 16,126 of 16,128 (every layer 255-256 of 256) |
+| Tokens an expert, a layer's median | 1,350-2,200; the most used expert of a layer 9,000-41,500 |
+| The most used 10 / 20 / 30 % of all experts | 35.2 / 51.8 / 64.0 % of all expert uses |
+| A layer's most used 10 % of its experts | 24-47 % of its uses (layer 2 the flattest, layer 23 the steepest) |
+
+The quantizer takes about 9.5 s of a thread an expert (IQ2_XXS about two thirds of it, Q2_K one third): 16,128
+experts in 2 h 41 min on 28 threads beside other work. Its errors, sqrt(sum imp (w - w')^2 / sum imp w^2) over a
+matrix, token-weighted over a layer: up (IQ2_XXS) 0.23-0.38 by layer, 0.33 on average; down (Q2_K) 0.05-0.17, 0.13
+on average, lowest in the first and last ten layers (the down matrix's importance is concentrated on few columns;
+unweighted its error is about 0.33).
+
+### How the quality is measured, and what any change costs
+
+`DS4_ERGO_LOGITS` runs of the engine on the held-out prompts, the 4-bit model and a variant with the same engine
+and options, give for every position the KL divergence of the variant's next-token distribution from the 4-bit
+one (over the 4-bit run's 64 most likely tokens and the rest as one), whether the most likely token is the same, and
+the perplexity. Every expert read through an index as released gives KL 0.00000 and the same perplexity: the
+measurement itself adds nothing.
+
+This model's results move under any change at all. One expert in 2 bits, a cold one (layer 14, 67 of 80,758
+calibration tokens), already gives a mean KL of 0.032 and the same top token at 96.9 % of positions; the layer's
+most used expert (37 % of its tokens) 0.064. The router's choice is close between its eighth and ninth expert often
+(a difference of one rounding step changes it in about one token-layer of seven, see "Checks"), and a changed
+choice moves the positions where the next token is uncertain. The KL sits on those positions: 40 % of positions
+have less than 0.001, the median is 0.003, and the worst 1 % carry 40 % of the sum; chat-template positions (a turn's
+label, `<ctrl0>`, `<ctrl100>`) much of it, which is why the table also gives KL and top-1 over the positions whose
+next token the model writes itself. Plain prose moves little (KL 0.008 where the chat transcripts have 0.09).
+
+One layer in 2 bits, measured on the held-out set's second sequence and the prose (5,070 positions):
+
+| Layer 1 | KL | same top token | KL, positions the model writes |
+|---|---|---|---|
+| one cold expert of layer 14 (the floor of any change) | 0.032 | 96.9 % | 0.018 |
+| up IQ2_XXS, down Q2_K, the importance as above | 0.094 | 93.0 % | 0.071 |
+| the up matrix as released, down Q2_K | 0.084 | 93.2 % | 0.060 |
+| up IQ2_XXS, the down matrix as released | 0.088 | 93.1 % | 0.068 |
+| up Q2_K (weight error 0.19 instead of 0.35; 2.25 MiB more an expert) | 0.085 | 93.5 % | 0.059 |
+| no calibration (uniform importance) | 0.091 | 92.9 % | 0.067 |
+| the down importance without route weight and norm | 0.091 | 92.9 % | 0.065 |
+
+Within this resolution the recipe hardly matters for one layer, and the importance matrix could not be shown to
+help there; layers 1-3 together (0.094) and layers 4-6 together (0.096) cost what layer 1 alone does. What changes
+the result is how many experts are in 2 bits: the variants below keep the most used ones as released.
+
+Over the whole model the importance matrix does help. Every expert quantized to 2 bits once with the importance and
+once without it (uniform weights), the same held-out set:
+
+| All experts in 2 bits | Mean KL, positions the model writes | Top-1 the same there | Plain-text perplexity (4-bit 4.904) |
+|---|---|---|---|
+| with the importance matrix | 0.232 | 87.8 % | 5.354 (+9.2 %) |
+| without it | 0.305 | 86.5 % | 5.504 (+12.2 %) |
+
+### Quality: how many experts keep their released bytes
+
+The whole held-out set (12,435 positions; 11,913 of them with a next token the model writes itself, the rest
+put in by the chat template), every variant against the 4-bit model with the same engine (`--tp --tp-dense own`).
+The experts kept as released are the most used in calibration (`ergo_2bit_pack.py --keep F`).
+
+| Variant | Size | Experts as released (their share of expert uses) | Plain prose perplexity (4-bit: 4.904) | KL, positions the model writes | Same top token there | KL, all positions | Same top token |
+|---|---|---|---|---|---|---|---|
+| any change at all: one cold expert in 2 bits | 583.0 GiB | 16,127 | 4.903 | 0.028 | 97.0 % | 0.041 | 96.3 % |
+| every expert in 2 bits | **342.8 GiB** | 0 | 5.354 (+9.2 %) | 0.232 | 87.8 % | 0.275 | 86.8 % |
+| the most used 10 % as released | **366.8 GiB** | 1,613 (35.2 %) | 5.276 (+7.6 %) | 0.173 | 89.1 % | 0.205 | 88.2 % |
+| the most used 20 % as released | **390.9 GiB** | 3,226 (51.8 %) | 5.183 (+5.7 %) | 0.158 | 89.4 % | 0.187 | 88.7 % |
+| the most used 30 % as released | **414.9 GiB** | 4,838 (64.0 %) | 5.145 (+4.9 %) | 0.139 | 90.7 % | 0.166 | 90.0 % |
+| 10 %, and all of layer 1 | 370.4 GiB | 1,850 (36.4 %) | 5.276 | 0.175 | 89.3 % | 0.210 | 88.5 % |
+| 10 %, ranked by tokens x error^2 instead | 366.8 GiB | 1,613 (34.7 %) | 5.263 | 0.175 | 89.3 % | 0.207 | 88.5 % |
+
+The 4-bit model is 583.0 GiB; everything but the experts is 47.5 GiB of each variant. Over the floor of the first
+row, keeping the most used 10 % of the experts removes 29 % of the 2-bit model's KL at the positions the model writes, 20 % removes 36 % and 30 % 45 %;
+keeping a whole sensitive layer, or ranking by the experts' errors, adds nothing that this measurement can see. The
+upstream 2-bit build of this model (the recipe of the second row, 343 GiB) reports +4.2 % perplexity on a text of
+its own of 190 tokens; on this held-out prose the same recipe is +9.2 %. The texts differ, and these results do not
+show the second row to be better than it; the rows below it are measurably better at 7-21 % more size. Upstream's
+own benchmark against the hosted model is in the next section.
+
+Perplexity on the held-out chat transcripts is left out of the table: the 4-bit model itself is unsure on many of
+their positions (they are converted from another model's transcripts), and the 2-bit model even scores 6 % lower
+there, all of it on one long sequence. KL against the 4-bit model and the prose are the measures used.
+
+### Against the hosted model: upstream's benchmark
+
+Upstream's fixture for Ergo (antirez/ds4, branch `ergo`, `gguf-tools/quality-testing/data/ergo-1.0-morph-fp4-20261202`,
+MIT licence) holds 112 prompts: 100 short and 12 long, the longest request 25,945 tokens with the hosted reasoning.
+Every prompt has an opening slice of up to 24 sampled reasoning tokens, and 111 have an answer slice that follows
+the hosted reasoning and `<ctrl2>`. All were sampled from Amazon's hosted Ergo (OpenRouter, Morph FP4, temperature 1),
+with the hosted model's own top-five log probabilities for the answers. `ergo_hosted_score.py requests` turns the
+manifest into one `--serve` request a row (the rendered prefix as it is, then the target as plain text). `score`
+pools the engine's per-position output (`DS4_ERGO_LOGITS` with `DS4_ERGO_LOGITS_LAST=26`: each target token's
+negative log likelihood under the full softmax, in double, and the most likely token) by the definitions of
+upstream's scorer, `score_official.c`. `paired` compares row by row with upstream's per-row results. None of
+upstream's code is run.
+
+Our tokenizer gives upstream's prompt and target token counts on all 223 rows (2,688 opening and 2,591 answer
+tokens), and every answer token has the hosted token's bytes. Our hosted column reproduces upstream's: 1 of 12,955
+hosted alternatives maps to no single token, as upstream reports. Upstream's per-row files reproduce its published
+table.
+
+The engine ran on two cards with `--serve --ctx 26624 --tp --tp-dense own --host-gib 24`. Hosted answer perplexity is
+1.041 / 1.031 / 1.040 (short / long / all) in every row. Openings are 2,400 / 288 / 2,688 tokens and answers
+2,303 / 288 / 2,591.
+
+| Model | Size | Prompts | Opening PPL | Answer PPL | Same first-choice answer token | Extra nats per answer token |
+|---|---:|---|---:|---:|---:|---:|
+| 4-bit, as released (exact) | 583.0 GiB | Short | 1.329 | 1.060 | 2273/2303 (98.7%) | 0.018 |
+| | | Long | 1.342 | 1.042 | 285/288 (99.0%) | 0.010 |
+| | | **All** | **1.330** | **1.058** | **2558/2591 (98.7%)** | **0.017** |
+| the most used 20 % as released | 390.9 GiB | Short | 1.530 | 1.148 | 2221/2303 (96.4%) | 0.098 |
+| | | Long | 1.489 | 1.075 | 284/288 (98.6%) | 0.042 |
+| | | **All** | **1.525** | **1.140** | **2505/2591 (96.7%)** | **0.092** |
+| the most used 10 % as released | 366.8 GiB | Short | 1.563 | 1.164 | 2212/2303 (96.0%) | 0.112 |
+| | | Long | 1.505 | 1.091 | 283/288 (98.3%) | 0.057 |
+| | | **All** | **1.557** | **1.156** | **2495/2591 (96.3%)** | **0.106** |
+| every expert in 2 bits | 342.8 GiB | Short | 1.659 | 1.226 | 2184/2303 (94.8%) | 0.164 |
+| | | Long | 1.671 | 1.136 | 281/288 (97.6%) | 0.097 |
+| | | **All** | **1.660** | **1.215** | **2465/2591 (95.1%)** | **0.156** |
+| upstream's IQ2_XXS/Q2_K GGUF, its published row | 343 GiB | Short | 1.814 | 1.315 | 2148/2303 (93.3%) | 0.234 |
+| | | Long | 1.669 | 1.127 | 281/288 (97.6%) | 0.089 |
+| | | **All** | **1.798** | **1.292** | **2429/2591 (93.7%)** | **0.218** |
+
+The table below pairs the results case by case: ours less upstream's. Upstream's per-row results count each row
+once, Metal's for the three cases every backend ran, as its table pools them. The intervals are 95 % over 10,000
+resamples of the 112 cases. A negative difference means ours is closer to the hosted model.
+
+| Ours less upstream's GGUF | Opening, nats a token | Answer, nats a token | Same first choice, points |
+|---|---|---|---|
+| 4-bit, as released | -0.301 [-0.368, -0.238] | -0.200 [-0.252, -0.152] | +5.0 [+3.8, +6.2] |
+| the most used 20 % as released | -0.164 [-0.211, -0.119] | -0.126 [-0.163, -0.091] | +2.9 [+1.9, +4.0] |
+| the most used 10 % as released | -0.144 [-0.187, -0.101] | -0.112 [-0.149, -0.075] | +2.5 [+1.6, +3.6] |
+| every expert in 2 bits | -0.080 [-0.121, -0.040] | -0.061 [-0.094, -0.029] | +1.4 [+0.6, +2.2] |
+
+What the two measurements do not share:
+
+- **The engine.** Upstream's row comes from its DS4 engine. Three machines (Metal, CUDA and ROCm) each scored part
+  of the cases. Ours comes from this CUDA engine. On the three cases all of upstream's backends scored (72 tokens of
+  each kind), its answer perplexity ranges from 1.195 to 1.217 and its opening perplexity from 1.415 to 1.443. That
+  is about 0.02 nats a token from arithmetic alone.
+  - In this repository's copy of DS4 (the DeepSeek path; upstream's Ergo branch was not read), the CUDA IQ2_XXS and
+    Q2_K kernels take the experts' inputs quantized to 8 bits (Q8_K). The Metal ones take float32.
+  - This engine's 2-bit kernels take the bfloat16 values as float32.
+- **How the targets are fed.** `score_official` prefills the prefix and then feeds the target one token at a time
+  through decode. Ours computes prefix and target in one teacher-forced prompt pass. The definitions are the same;
+  each engine's arithmetic order is its own. How far this engine's decode and prompt-pass results differ was not
+  measured here.
+- **The weights.** Upstream's GGUF was not downloaded; only its published numbers are compared. Its recipe (every
+  expert's up matrix IQ2_XXS, down Q2_K) and its size match the 2-bit row of this table. Its importance matrix and
+  calibration text are its own. Whether its non-expert tensors are the released bytes was not checked.
+- **Tokenization.** The token counts of every row and the bytes of every answer token are checked. The prompts'
+  token ids were not compared one by one, because upstream publishes counts, not ids.
+- **The context size.** Upstream allocated 8,192 tokens for short and 32,768 for long prompts; ours allocated 26,624
+  for every row.
+- **The floor.** Upstream has no 4-bit row on this fixture, so its 2-bit row cannot be set over its own engine's
+  floor as ours can (0.017 nats).
+
+At the same size and recipe, every expert in 2 bits fits the hosted text better than upstream's published GGUF row
+on the 100 short prompts (answers 1.226 against 1.315). On the 12 long prompts the two are level: answers 1.136
+against 1.127, openings 1.671 against 1.669.
+
+Over all cases the paired difference is -0.061 nats a token on answers and -0.080 on openings. That is three to four
+times the spread of upstream's own backends. But that spread comes from three cases, and an arithmetic difference
+of this size between DS4 and this engine is not ruled out.
+
+A statement of the measured numbers, with the engines named, is fair. "Better than upstream's 2-bit quantization"
+holds only once both files are scored by one engine. The 10 % and 20 % rows gain more but are 7 % and 14 % larger.
+
+### Speed
+
+The chat of the 4-bit figures (a 65-token prompt, 47 tokens generated) on two RTX PRO 6000 Blackwell Max-Q, every
+file on the same array (it read 25.7 GiB/s before the runs and 21.5 after: 12 uncached readers of 4 MiB,
+`ergo_read_test`), all in one session: each run a fresh process (cold) and its second pass (`--repeat 2`), the 4-bit
+model first and last. The 4-bit runs printed their usual stream hash; every variant printed the same tokens and hash
+in both modes.
+
+`--tp --tp-dense own`:
+
+| | Experts' memory on each card | Prompt, cold | Generation, cold | GiB read a generated token | Second pass: prompt | generation | GiB a token |
+|---|---|---|---|---|---|---|---|
+| 4-bit, as released | 2,218 experts | 9.8-10.4 s | 5.11-5.20 tok/s | 3.30 | 7.7 s | 5.88 tok/s | 2.77 |
+| every expert in 2 bits (343 GiB) | 4,022 slabs | 5.9 s | **11.73 tok/s** | 0.71 | 1.8 s | **13.30 tok/s** | 0.54 |
+| the most used 10 % as released (367 GiB) | 4,022 slabs | 6.3 s | **9.29 tok/s** | 1.12 | 3.2 s | **10.72 tok/s** | 0.85 |
+| the most used 20 % as released (391 GiB) | 4,022 slabs | 6.9 s | **7.87 tok/s** | 1.54 | 4.2 s | **9.01 tok/s** | 1.22 |
+
+With the drafter and a host tier, `--tp --tp-dense own --draft --draft-n conf --host-gib 24` (tokens a pass of the
+model in brackets):
+
+| | Generation, cold | GiB a token | Second pass | GiB a token |
+|---|---|---|---|---|
+| 4-bit, as released | 5.79 tok/s (2.24) | 3.27 | 6.88-6.92 tok/s | 2.40 |
+| every expert in 2 bits | **15.24 tok/s** (3.36) | 0.75 | **17.52 tok/s** | 0.48 |
+| the most used 10 % as released | **13.05 tok/s** (4.27) | 1.13 | **14.26 tok/s** | 0.78 |
+| the most used 20 % as released | **11.34 tok/s** (3.92) | 1.41 | **13.02 tok/s** | 1.05 |
+
+A card's slabs hold 1.8 times as many 2-bit experts, and a 2-bit expert is read in 55 % of the time: the bytes read
+a generated token fall 2.1 to 4.6 times, and generation is 1.5 to 2.3 times as fast plainly, 2 to 2.6 times with the
+drafter. (`--draft-n conf` gives the model more drafts when its passes are cheaper; about 87 % of the drafts are
+kept in every row.) The host tier's slabs are still one size, 34 MiB: a 2-bit expert there leaves 45 % of its slab
+empty. The cards' time was about 1 s for the 47 tokens in every row. An earlier session with the 2-bit files on a
+second drive of 5.6 GiB/s gave 7.72 / 5.89 / 5.13 tok/s cold for the three variants: what a token waits for is reads.
+
+A conversation's worth: one `--serve` process, the eight test chats (chat1, chat2, mix1-6) and then the same eight
+again, 150 tokens each, the drafter and a 24 GiB host tier as above. Fresh is the first request, warm unseen the
+next seven, repeat the second round (every repeat gave the same tokens as the first round):
+
+| | Fresh | GiB a token | Warm unseen | GiB a token | Repeat | GiB a token | Tokens a pass |
+|---|---|---|---|---|---|---|---|
+| 4-bit, as released | 6.39 tok/s | 3.19 | 6.45 tok/s | 2.68 | 6.62 tok/s | 2.58 | 2.25 |
+| every expert in 2 bits | **14.97 tok/s** | 0.90 | **15.54 tok/s** | 0.55 | **16.10 tok/s** | 0.53 | 2.91 |
+| the most used 20 % as released | **11.94 tok/s** | 1.41 | **11.22 tok/s** | 1.10 | **11.79 tok/s** | 1.05 | 2.80 |
+
+### Replies
+
+Replies read side by side with the 4-bit model's (`--gen 200-300` on chat prompts: a Python function, arithmetic,
+a translation into French and German, a short story), the variant with 20 % kept: the code is correct (the same
+`isqrt` loop as the 4-bit model writes), the arithmetic gives the same figures (28,700 and 30,340), the translations
+are sound; once, in the story's reasoning, a stray word in another script appeared ("Title необов? I'll avoid a
+title"), which the 4-bit model's reply does not have.
+
+### Published
+
+The variant with the most used 20 % kept as released is on Hugging Face:
+[argonautlabsai/Ergo-2bit-Argodrive](https://huggingface.co/argonautlabsai/Ergo-2bit-Argodrive) (390.9 GiB). It was
+quantized a second time on an Apple M5 Max with `make ergo-quantize` from the same importance file: all 63 layer files
+came out byte for byte the same as the first build's, and `ergo_2bit_pack.py pack ... --keep 0.2` chose the same
+3,226 experts.
+
+### What is not done
+
+- The Metal engine does not read this layout yet; its kernels for IQ2_XXS and Q2_K exist in the DeepSeek path.

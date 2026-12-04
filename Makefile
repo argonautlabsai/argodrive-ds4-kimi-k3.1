@@ -1584,6 +1584,10 @@ tests/test_session_state_gpu.o: ds4_tool_text.h
 # ds4. See tools/ergo/README.md.
 ergo-ref: tools/ergo/ergo_ref.c ds4_ergo.h
 	$(CC) -O3 -Wall -Wextra -I. -o $@ tools/ergo/ergo_ref.c -lm -pthread
+# The 2-bit variant's quantizer (tools/ergo/README.md, "The 2-bit variant") and its kernels' test on the CPU.
+# -ffp-contract=off: no fused multiply-adds, so every compiler writes the same bytes (clang on arm64 fuses by default).
+ergo-quantize: tools/ergo/ergo_quantize.c ds4_ergo.h ds4_ergo_q2.h gguf-tools/quants.c gguf-tools/quants.h
+	$(CC) -O3 -ffp-contract=off -Wall -Wextra -I. -o $@ tools/ergo/ergo_quantize.c gguf-tools/quants.c -lm -pthread
 
 ifeq ($(UNAME_S),Darwin)
 ds4-ergo: ds4_ergo_metal.m ds4_ergo.h
@@ -1621,11 +1625,19 @@ ds4-ergo-cuda-mock: ds4_ergo_cuda_host.o ds4_ergo_cuda_mock.o
 	$(CC) -pthread -o $@ ds4_ergo_cuda_host.o ds4_ergo_cuda_mock.o -lm
 ergo-dspark-test-mock: tools/ergo/ergo_dspark_test.o ds4_ergo_cuda_mock.o
 	$(CC) -pthread -o $@ tools/ergo/ergo_dspark_test.o ds4_ergo_cuda_mock.o -lm
+tools/ergo/ergo_q2_test.o: tools/ergo/ergo_q2_test.c ds4_ergo_cuda.h ds4_ergo.h ds4_ergo_q2.h
+	$(CC) $(ERGO_CFLAGS) -I. -c -o $@ tools/ergo/ergo_q2_test.c
+gguf-tools/quants.o: gguf-tools/quants.c gguf-tools/quants.h
+	$(CC) -O3 -Wall -Wextra -pthread -c -o $@ gguf-tools/quants.c
+ergo-q2-test: tools/ergo/ergo_q2_test.o ds4_ergo_cuda.o gguf-tools/quants.o
+	$(NVCC) $(ERGO_NVCCFLAGS) -o $@ tools/ergo/ergo_q2_test.o ds4_ergo_cuda.o gguf-tools/quants.o $(ERGO_CUDA_LIBS)
+ergo-q2-test-mock: tools/ergo/ergo_q2_test.o ds4_ergo_cuda_mock.o gguf-tools/quants.o
+	$(CC) -pthread -o $@ tools/ergo/ergo_q2_test.o ds4_ergo_cuda_mock.o gguf-tools/quants.o -lm
 endif
 
 clean:
 	rm -f ergo-ref ds4-ergo ds4-ergo-cuda ergo-cuda-test ergo-dspark-test ds4_ergo_cuda.o ds4_ergo_cuda_host.o tools/ergo/ergo_cuda_test.o tools/ergo/ergo_dspark_test.o
-	rm -f ds4-ergo-cuda-mock ergo-dspark-test-mock ds4_ergo_cuda_mock.o ergo-read-test
+	rm -f ds4-ergo-cuda-mock ergo-dspark-test-mock ds4_ergo_cuda_mock.o ergo-read-test ergo-quantize ergo-q2-test ergo-q2-test-mock tools/ergo/ergo_q2_test.o gguf-tools/quants.o
 	rm -f tests/test_mmvq_cuda tests/test_mmvq_rocm
 	rm -f tests/test_qwen4_ngrams
 	rm -f tests/test_qwen4_memory tests/test_qwen4_mtp_policy tests/test_qwen4_ssd_experts

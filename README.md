@@ -16,6 +16,10 @@ the released 583 GiB 4-bit files as they are, with the experts read from NVMe as
 with 128 GB it generates 2.4 tok/s with three NVMe drives (1.4 from the internal drive alone). Each engine gives the
 same output in every run. Separate programs for now (Metal and CUDA): [results](#results),
 [how to run it](tools/ergo/README.md#running), [on NVIDIA cards](tools/ergo/README.md#on-nvidia-cards-cuda).
+**4 December: a 2-bit variant** for the CUDA engine, 391 GiB, the most used 20 % of experts kept as released:
+11.3 tok/s from a cold start, 13.0 repeated, on the same two cards
+([Hugging Face](https://huggingface.co/argonautlabsai/Ergo-2bit-Argodrive),
+[how it is made and measured](tools/ergo/README.md#the-2-bit-variant)).
 
 ## Results
 
@@ -38,7 +42,10 @@ Each line measured twice. The model is larger than the machine: a generated toke
 the drives (about 7 GiB on the Mac, 3.8 GiB on two cards), which is most of its time. The engines are separate programs
 (`ds4-ergo` on Metal, `ds4-ergo-cuda` on NVIDIA cards) with a chat command and an OpenAI-style endpoint over them;
 the model's drafter is built into the CUDA engine. Both are checked against our CPU reference, which follows the
-published `transformers` implementation; neither has been compared with a run of Amazon's own. On one test reply the
+published `transformers` implementation. Scored against Amazon's hosted Ergo on the ds4 project's test (112 prompts,
+2,591 answer tokens), the CUDA engine with the released files picks the hosted model's first-choice answer token
+98.7 % of the time (answer perplexity 1.058 against the hosted model's 1.040), the 2-bit variant 96.7 % (1.140)
+([2-bit variant](tools/ergo/README.md#the-2-bit-variant)). On one test reply the
 Metal engine parts from the reference where the reference's choice is clear; the CUDA engine does not (details in the
 [Ergo README](tools/ergo/README.md#checks)). What was measured,
 tried and left out: [Ergo README](tools/ergo/README.md).

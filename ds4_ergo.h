@@ -101,6 +101,9 @@ static int g_n_shards;
 /* Testing only (--layers N of ergo_ref and of the CUDA engine): with fewer than N_LAYER, the tensors of the layers
  * from this one on are not looked for and the directory may hold fewer shards than their names say. */
 static int g_layers_needed = N_LAYER;
+/* The CUDA engine with a model of the 2-bit variant (experts/index.json): the routed experts' four tensors are not
+ * looked for in the shards (the engine reads every expert from where its index says). */
+static int g_experts_elsewhere;
 static tensor *g_tensors;
 static int g_n_tensors, g_cap_tensors;
 
@@ -637,10 +640,12 @@ static void load_model(model *m) {
         }
         L->gate = tensor_data("BF16", 2, HID, N_EXPERT, 0, "layers.%d.feed_forward.gate_kernel", il);
         L->router_bias = tensor_data("F32", 1, N_EXPERT, 0, 0, "layers.%d.feed_forward.router_bias", il);
-        L->up_nib = tensor_data("U8", 3, N_EXPERT, EXPERT_FF, HID / 2, "layers.%d.feed_forward.up_proj", il);
-        L->up_scale = tensor_data("U8", 3, N_EXPERT, EXPERT_FF, HID / 32, "layers.%d.feed_forward.up_proj_scale", il);
-        L->down_nib = tensor_data("U8", 3, N_EXPERT, HID, EXPERT_FF / 2, "layers.%d.feed_forward.down_proj", il);
-        L->down_scale = tensor_data("U8", 3, N_EXPERT, HID, EXPERT_FF / 32, "layers.%d.feed_forward.down_proj_scale", il);
+        if (!g_experts_elsewhere) {
+            L->up_nib = tensor_data("U8", 3, N_EXPERT, EXPERT_FF, HID / 2, "layers.%d.feed_forward.up_proj", il);
+            L->up_scale = tensor_data("U8", 3, N_EXPERT, EXPERT_FF, HID / 32, "layers.%d.feed_forward.up_proj_scale", il);
+            L->down_nib = tensor_data("U8", 3, N_EXPERT, HID, EXPERT_FF / 2, "layers.%d.feed_forward.down_proj", il);
+            L->down_scale = tensor_data("U8", 3, N_EXPERT, HID, EXPERT_FF / 32, "layers.%d.feed_forward.down_proj_scale", il);
+        }
         L->expert_norm = tensor_data("F32", 2, N_EXPERT, HID, 0, "layers.%d.feed_forward.expert_output_norm.scale", il);
         L->shared_up = tensor_data("BF16", 2, HID, SHARED_FF, 0, "layers.%d.feed_forward.shared_up_proj", il);
         L->shared_down = tensor_data("BF16", 2, SHARED_FF, HID, 0, "layers.%d.feed_forward.shared_down_proj", il);

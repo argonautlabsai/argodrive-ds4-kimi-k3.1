@@ -56,6 +56,15 @@ void eg_mxfp4(eg_dev *d, int n, const void *const *nib, const void *const *scale
  * eg_mxfp4 sums it */
 void eg_mxfp4_tok(eg_dev *d, const void *nib, const void *scale, int n_tok, const float *const *x, float *const *y,
                   uint32_t n_out, uint32_t n_in, uint32_t flags);
+/* The 2-bit variant's matrix types (ds4_ergo_q2.h): EGT_IQ2_XXS (GGML's block_iq2_xxs, 66 bytes for 256 elements)
+ * and EGT_Q2_K (block_q2_K, 84 bytes). eg_q2: y[i] = W[i] x[i] for n products (1 to EG_MAX_TOK) of one shape and
+ * one type, w[i] [n_out] rows of n_in / 256 blocks; eg_q2_tok: y[t] = W x[t] for n_tok vectors (1 to EG_EXPERT_TOK)
+ * and one matrix, read once for all of them, each row of each vector summed as eg_q2 sums it. n_in a multiple of
+ * 1024, n_out of 4; matrices and vectors on 16 bytes. */
+void eg_q2(eg_dev *d, int type, int n, const void *const *w, const float *const *x, float *const *y, uint32_t n_out,
+           uint32_t n_in, uint32_t flags);
+void eg_q2_tok(eg_dev *d, int type, const void *w, int n_tok, const float *const *x, float *const *y, uint32_t n_out,
+               uint32_t n_in, uint32_t flags);
 /* dst [rows][n_in], the rows from row0 on of the transpose of src [n_in][n_out], 16-bit elements */
 void eg_transpose_u16(eg_dev *d, void *dst, const void *src, uint32_t n_in, uint32_t n_out, uint32_t row0, uint32_t rows);
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ergo_pool_sim.py ASKS [--gib 148,172,...] [--policy engine|lru|best] [--ms-fixed 37] [--gibs 25]
+"""ergo_pool_sim.py ASKS [--gib 148,172,... | --slabs 4256,...] [--policy engine,lru,best]
 
 Replays what a run of ds4-ergo-cuda asked of its expert pool (the file DS4_ERGO_ASKS=FILE wrote: a line for every
 list of experts of one layer, "layer expert:uses ...", in the order asked; "# request" lines between requests)
@@ -10,7 +10,7 @@ against pools of other sizes, and says how many experts each would have read.
                engine  the engine's rule: the least sqrt(uses) / (1 + age / 252), age in lists since the last use
                lru     the one used longest ago
                best    the one whose next use is furthest away, known from the file: what no rule can beat
-  --ms-fixed, --gibs   for the last column: a token's time that is not reading (ms) and the read rate (GiB/s)
+  --slabs    pool sizes in experts instead (the engine's log says how many its cards have room for)
 
 The replay knows one pool (as the engine has with --tp; with the layers split each card holds its own layers'
 experts) and no second tier. The engine's own count is in its log; with --policy engine and its pool size the two
@@ -100,41 +100,30 @@ def main():
     args = sys.argv[1:]
     if not args:
         raise SystemExit(__doc__)
-    path, gibs, policies, ms_fixed, rate = args[0], None, ["engine"], 37.0, 25.0
+    path, gibs, slab_counts, policies, ms_fixed, rate = args[0], None, None, ["engine"], 37.0, 25.0
     i = 1
     while i < len(args):
         if args[i] == "--gib": gibs = [float(x) for x in args[i + 1].split(",")]
+        elif args[i] == "--slabs": slab_counts = [int(x) for x in args[i + 1].split(",")]
         elif args[i] == "--policy": policies = args[i + 1].split(",")
         elif args[i] == "--ms-fixed": ms_fixed = float(args[i + 1])
         elif args[i] == "--gibs": rate = float(args[i + 1])
         else: raise SystemExit("unknown argument " + args[i])
         i += 2
     lists, marks = load(path)
-    if gibs is None:
-        gibs = [54, 108, 148, 172, 200, 250, 300, 350, 400, 450, 535]
-    # a generated token is 63 lists of 8; a prompt's layer-at-a-time lists are longer. Count tokens from the lists of 8.
-    gen_lists = np.array([len(ids) == 8 for ids, _ in lists])
-    marks = marks + [len(lists)]
+    if slab_counts is None:
+        slab_counts = [int(g / EXPERT_GIB) for g in (gibs or [54, 108, 148, 172, 200, 250, 300, 350, 400, 450, 535])]
+    marks = (marks or [0]) + [len(lists)]
     n_req = len(marks) - 1
-    half = marks[n_req // 2] if n_req >= 2 else 0
-    print("%d lists (%d of a generated token's kind: %.0f tokens), %d requests; the second half of them starts at list %d" %
-          (len(lists), gen_lists.sum(), gen_lists.sum() / 63.0, n_req, half))
-    print("%-7s %8s %7s | all requests: read a generated token, of those used | second half: read a token, of those used, GiB a token, tok/s at %.0f GiB/s and %.0f ms" %
-          ("policy", "pool GiB", "experts", rate, ms_fixed))
+    asked = sum(len(ids) for ids, _ in lists)
+    print("%d lists, %d experts asked for, %d requests" % (len(lists), asked, n_req))
+    print("experts read by request (the requests in the file's order), and in all:")
+    print("%-7s %7s %8s | %s | %9s %9s" % ("policy", "slabs", "pool GiB", " ".join("%6s" % ("r%d" % (r + 1)) for r in range(n_req)), "all", "GiB"))
     for policy in policies:
-        for g in gibs:
-            slabs = int(g / EXPERT_GIB)
+        for slabs in slab_counts:
             reads = replay(lists, slabs, policy)
-            def per_token(lo):
-                sel = gen_lists.copy()
-                sel[:lo] = False
-                tokens = sel.sum() / 63.0
-                return (reads[sel].sum() / tokens if tokens else 0.0), (reads[sel].sum() / (sel.sum() * 8.0) if sel.sum() else 0.0)
-            a, af = per_token(0)
-            b, bf = per_token(half)
-            gib_token = b * EXPERT_GIB
-            print("%-7s %8.0f %7d | %33.1f %14.1f%% | %25.1f %14.1f%% %12.2f %8.1f" %
-                  (policy, g, slabs, a, 100 * af, b, 100 * bf, gib_token, 1000.0 / (ms_fixed + 1000.0 * gib_token / rate)))
+            per = [int(reads[marks[r]:marks[r + 1]].sum()) for r in range(n_req)]
+            print("%-7s %7d %8.1f | %s | %9d %9.1f" % (policy, slabs, slabs * EXPERT_GIB, " ".join("%6d" % x for x in per), sum(per), sum(per) * EXPERT_GIB))
 
 if __name__ == "__main__":
     main()

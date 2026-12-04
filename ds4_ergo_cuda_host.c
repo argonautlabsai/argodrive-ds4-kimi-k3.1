@@ -112,6 +112,7 @@
 #include <sys/uio.h>
 #include "ds4_ergo_cuda.h"
 #include "ds4_ergo_dspark.h"
+#include "ds4_ergo_q2.h"
 
 #define GIB 1073741824.0
 
@@ -136,14 +137,28 @@ enum {
 enum {
     EXPERT_BYTES = UP_NIB_BYTES + UP_SCALE_BYTES + DOWN_NIB_BYTES + DOWN_SCALE_BYTES,
     SLABS_PER_CHUNK = 32, MAX_CARDS = 4, MAX_DRIVES = 4,
-    MAX_JOBS = 2 * N_EXPERT,                /* a layer's experts on their way in, and as many on their way back to host memory */
+    MAX_JOBS = 3 * N_EXPERT,                /* a layer's experts on their way in, and up to two for each on their way back to host memory */
     BLOCK = 4096,                           /* uncached reads begin and end on this */
     STAGE_SLACK = 2 * BLOCK,                /* a plane does not begin on a block of its shard: room for both ends */
     STAGE_BYTES = EXPERT_BYTES + 4 * STAGE_SLACK
 };
 static const size_t PLANE_AT[4] = {0, UP_NIB_BYTES, UP_NIB_BYTES + UP_SCALE_BYTES, UP_NIB_BYTES + UP_SCALE_BYTES + DOWN_NIB_BYTES};
 static const size_t PLANE_BYTES[4] = {UP_NIB_BYTES, UP_SCALE_BYTES, DOWN_NIB_BYTES, DOWN_SCALE_BYTES};
-static size_t stage_at(int plane) { return PLANE_AT[plane] + (size_t)plane * STAGE_SLACK; }
+
+/* Where each expert's bytes are and of which types its two matrices are. Released model: four parts (up codes, up
+ * scales, down codes, down scales) in the shards, MXFP4, one slab. The 2-bit variant (MODEL_DIR/experts/index.json,
+ * tools/ergo/README.md): one to four parts in the files its index names, each matrix of its own type (ds4_ergo_q2.h);
+ * the slab holds the parts one after the other, which is the up matrix and then the down matrix. A slab is g_unit
+ * bytes: an expert takes one, or two side by side (2 u, 2 u + 1) if it is larger. */
+typedef struct { int shard; uint64_t off; uint32_t len; } xpart;
+typedef struct { uint8_t up, down, n_parts, units; uint32_t bytes; xpart part[4]; } xdesc;
+static xdesc g_x[N_LAYER][N_EXPERT];
+static int g_q2;                            /* the model directory is the 2-bit variant's */
+static int g_n_model_shards;                /* the shards; the expert files of the index come after them in g_shards */
+static size_t g_unit = EXPERT_BYTES;        /* bytes of a slab */
+static int g_layer_units[N_LAYER];          /* slabs all of a layer's experts take */
+static size_t up_bytes_of(const xdesc *x) { return egt_bytes(x->up, EXPERT_FF, HID); }
+static int g_n_layers = N_LAYER;            /* --layers */
 
 /* the matrices every token needs, by kind: a layer's (the first five), layer 0's MLP and the output head */
 enum { D_WQKV, D_WO, D_SUP, D_SDOWN, D_GATE, D_UP0, D_DOWN0, D_HEAD, D_KINDS };
@@ -164,7 +179,11 @@ typedef struct {
     double load_s;                          /* seconds its weights took to copy */
     uint8_t **chunk;                        /* slabs, SLABS_PER_CHUNK to a piece of card memory */
     int n_slabs, slabs_used;
-    int32_t *slab_owner;                    /* layer * N_EXPERT + expert */
+    int32_t *slab_owner;                    /* layer * N_EXPERT + expert; -1 free */
+    uint8_t *slab_units;                    /* of an expert's first slab: its slabs (1 or 2); of the second of two: 0 */
+    int n_holes;                            /* free slabs below slabs_used (the 2-bit variant: left by a pair) */
+    int *slab_wait;                         /* the job of the list of tick slab_wait_tick that copies the slab's old expert out */
+    uint64_t *slab_wait_tick;
     uint64_t *slab_tick;
     int queue[MAX_JOBS], q_head, q_n;       /* jobs all read (or in host memory), waiting for the copy into their slabs */
     int down[MAX_JOBS], d_head, d_n;        /* slabs to copy back to host memory */
@@ -237,6 +256,7 @@ static int g_n_host;
 static int32_t g_host_of[N_LAYER][N_EXPERT];                    /* host slab + 1; 0: not there */
 static int32_t *g_host_owner;                                   /* layer * N_EXPERT + expert; -1: free */
 static uint64_t *g_host_tick, *g_host_claimed;                  /* the owner's last use; the tick at which the slab last changed hands */
+static uint64_t *g_host_wanted;                                 /* the tick of the list that asks for the slab's expert */
 static uint64_t g_host_hits, g_host_kept;
 
 /* a read: len bytes at off of a shard to `at` of the job's staging slot; of them, n_copy bytes after the first skip
@@ -244,10 +264,22 @@ static uint64_t g_host_hits, g_host_kept;
 typedef struct { int shard, job; off_t off; size_t len, at, skip, n_copy, slab_at; } read_piece;
 /* An expert on its way into a slab (J_READ from its shard through a staging slot, J_FROM_HOST from the host slab
  * `stage`), or a slab's bytes on their way back to the host slab `stage` (J_TO_HOST). state: 0 being read, 1 waiting
- * for its copy, 2 done. after: the job that must be done first (the slab's old owner on its way out), or -1.
+ * for its copy, 2 done. after, after2: the jobs that must be done first (the slab's old owners on their way out), or -1.
  * cards_left: the cards that have not copied it into their slab yet (one card's, or with --tp-experts both all). */
 enum { J_READ, J_FROM_HOST, J_TO_HOST };
-typedef struct { card *c; int kind, slab, stage, left, state, after, cards_left; size_t delta[4]; } job;
+typedef struct { card *c; int kind, slab, stage, left, state, after, after2, cards_left, il, e; size_t delta[4], bytes; double t_read, t_ready; } job;
+
+/* Where an expert's way to its products goes (DS4_ERGO_READ_STATS=1 prints it): planning (slabs and victims),
+ * waits of the dispatcher on the drive (before the expert's last piece is read) and on the copy to the card (after),
+ * and per expert the time from its last piece read to its copy's completion event, and from there to its first
+ * launch. With DS4_ERGO_DISPATCH=order the experts are launched in the router's order (as up to 3869108), and the
+ * line counts how often a later one was ready while the dispatcher waited for an earlier one. */
+static struct {
+    uint64_t experts, waits, later_ready, host_victims;
+    double plan_s, drive_s, copy_wait_s, copy_s, copy_max, launch_s, launch_max, later_ready_s;
+} g_dx;
+static int g_dispatch_order = -1;           /* DS4_ERGO_DISPATCH=order: in the router's order; by default as they land */
+static int g_host_protect = -1;             /* DS4_ERGO_HOST_PROTECT=0: a list's own host-tier entries may be chosen as victims */
 
 static struct {
     pthread_mutex_t mu;
@@ -323,7 +355,7 @@ read:
 }
 
 static uint8_t *slab_at(const card *c, int slab) {
-    return c->chunk[slab / SLABS_PER_CHUNK] + (size_t)(slab % SLABS_PER_CHUNK) * EXPERT_BYTES;
+    return c->chunk[slab / SLABS_PER_CHUNK] + (size_t)(slab % SLABS_PER_CHUNK) * g_unit;
 }
 
 static uint8_t *host_at(int slab) {
@@ -376,7 +408,7 @@ static void *reader(void *arg) {
              * it. First the slab's old owner must be out of it (on its way to host memory). */
             if (j->after >= 0) {
                 pthread_mutex_lock(&g_rd.mu);
-                while (g_rd.jobs[j->after].state != 2) pthread_cond_wait(&g_rd.one, &g_rd.mu);
+                while (g_rd.jobs[j->after].state != 2 || (j->after2 >= 0 && g_rd.jobs[j->after2].state != 2)) pthread_cond_wait(&g_rd.one, &g_rd.mu);
                 pthread_mutex_unlock(&g_rd.mu);
             }
             for (int i = 0; i < g_n_cards; i++)
@@ -390,6 +422,7 @@ static void *reader(void *arg) {
         if (--g_rd.busy == 0 && g_rd.next >= g_rd.n) { g_rd.t_last_read = now_s(); g_rd.read_s += g_rd.t_last_read - g_rd.t_give; }
         if ((j->left -= taken) == 0) {
             j->state = 1;
+            j->t_read = now_s();
             job_to_cards(j, r->job);
         }
     }
@@ -406,23 +439,29 @@ static void *uploader(void *arg) {
         job *j = &g_rd.jobs[c->queue[c->q_head]];
         c->q_head = (c->q_head + 1) % MAX_JOBS;
         c->q_n--;
-        while (j->after >= 0 && g_rd.jobs[j->after].state != 2) pthread_cond_wait(&g_rd.one, &g_rd.mu);
+        while ((j->after >= 0 && g_rd.jobs[j->after].state != 2) || (j->after2 >= 0 && g_rd.jobs[j->after2].state != 2)) pthread_cond_wait(&g_rd.one, &g_rd.mu);
         pthread_mutex_unlock(&g_rd.mu);
         const double t0 = now_s();
         uint8_t *dst = slab_at(c, j->slab);
-        if (j->kind == J_FROM_HOST) eg_up_put(c->g, dst, host_at(j->stage), EXPERT_BYTES);
+        if (j->kind == J_FROM_HOST) eg_up_put(c->g, dst, host_at(j->stage), j->bytes);
         else if (g_upload_whole) {
             const uint8_t *src = g_stage + (size_t)j->stage * STAGE_BYTES;
-            for (int p = 0; p < 4; p++) eg_up_put(c->g, dst + PLANE_AT[p], src + stage_at(p) + j->delta[p], PLANE_BYTES[p]);
+            const xdesc *xd = &g_x[j->il][j->e];
+            size_t at = 0;
+            for (int p = 0; p < xd->n_parts; p++) {
+                eg_up_put(c->g, dst + at, src + at + (size_t)p * STAGE_SLACK + j->delta[p], xd->part[p].len);
+                at += xd->part[p].len;
+            }
         }
         eg_up_wait(c->g);                                   /* a job that was read: its pieces are in the queue already */
         pthread_mutex_lock(&g_rd.mu);
         if (j->kind == J_FROM_HOST) {
-            g_rd.up_bytes += EXPERT_BYTES;
+            g_rd.up_bytes += (double)j->bytes;
             g_rd.up_s += now_s() - t0;
         }
         if (--j->cards_left > 0) continue;
         j->state = 2;
+        j->t_ready = now_s();
         if (j->kind == J_READ) {
             g_rd.free_stage[g_rd.n_free_stage++] = j->stage;
             pthread_cond_broadcast(&g_rd.go);
@@ -447,10 +486,10 @@ static void *downloader(void *arg) {
         c->d_n--;
         pthread_mutex_unlock(&g_rd.mu);
         const double t0 = now_s();
-        eg_down_get(c->g, host_at(j->stage), slab_at(c, j->slab), EXPERT_BYTES);
+        eg_down_get(c->g, host_at(j->stage), slab_at(c, j->slab), j->bytes);
         eg_down_wait(c->g);
         pthread_mutex_lock(&g_rd.mu);
-        g_rd.down_bytes += EXPERT_BYTES;
+        g_rd.down_bytes += (double)j->bytes;
         g_rd.down_s += now_s() - t0;
         j->state = 2;
         pthread_cond_broadcast(&g_rd.one);
@@ -487,11 +526,207 @@ static int locate(const uint8_t *p, off_t *off) {
     return -1;
 }
 
+/* ---- where the experts are: the released shards, or the 2-bit variant's index ----
+ *
+ * MODEL_DIR/experts/index.json (tools/ergo/README.md, "The 2-bit variant", says it in full): an object with
+ * "format": "ergo-argodrive-experts", "version": 1, "files": [names, relative to the index's directory], and
+ * "experts": [one object for every expert of layers 1-63: "layer", "expert", "up" and "down" (the matrices' types:
+ * "mxfp4", "iq2_xxs" or "q2_k"), "parts": [[file, offset, bytes], ...] (one to four ranges whose bytes, one after
+ * the other, are the expert's up matrix and then its down matrix)]; other keys are not read. */
+static int64_t ix_int(js *s) {
+    js_ws(s);
+    char *endp;
+    const long long v = strtoll(s->p, &endp, 10);
+    if (endp == s->p) die("experts/index.json: a number was expected at \"%.30s\"", s->p);
+    s->p = endp;
+    return v;
+}
+static int ix_more(js *s, char close) {                 /* after an element: 1 if another follows, 0 at the end */
+    js_ws(s);
+    if (s->p < s->end && *s->p == ',') { s->p++; return 1; }
+    js_expect(s, close);
+    return 0;
+}
+static int ix_empty(js *s, char close) {                /* an empty list or object: consumes it */
+    js_ws(s);
+    if (s->p < s->end && *s->p == close) { s->p++; return 1; }
+    return 0;
+}
+
+static void experts_setup(const model *m, const char *dir) {
+    g_n_model_shards = g_n_shards;
+    for (int il = 0; il < N_LAYER; il++) g_layer_units[il] = 0;
+    if (!g_q2) {                                        /* the released shards: four planes, MXFP4, one slab each */
+        for (int il = 1; il < g_n_layers; il++) {
+            for (int e = 0; e < N_EXPERT; e++) {
+                xdesc *x = &g_x[il][e];
+                const expert_planes pl = expert_at(&m->layers[il], e);
+                const uint8_t *src[4] = {pl.up_nib, pl.up_scale, pl.down_nib, pl.down_scale};
+                x->up = x->down = EGT_MXFP4;
+                x->n_parts = 4;
+                x->units = 1;
+                x->bytes = EXPERT_BYTES;
+                for (int p = 0; p < 4; p++) {
+                    off_t off;
+                    x->part[p].shard = locate(src[p], &off);
+                    x->part[p].off = (uint64_t)off;
+                    x->part[p].len = (uint32_t)PLANE_BYTES[p];
+                }
+            }
+            g_layer_units[il] = N_EXPERT;
+        }
+        g_unit = EXPERT_BYTES;
+        return;
+    }
+    char path[1400];
+    snprintf(path, sizeof(path), "%s/experts/index.json", dir);
+    FILE *f = fopen(path, "rb");
+    if (!f) die("cannot read %s: %s", path, strerror(errno));
+    fseek(f, 0, SEEK_END);
+    const long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *text = xmalloc((size_t)len + 1);
+    if (fread(text, 1, (size_t)len, f) != (size_t)len) die("cannot read %s", path);
+    fclose(f);
+    text[len] = 0;
+    char (*files)[600] = NULL;
+    int n_files = 0, cap_files = 0, ok_format = 0;
+    static uint8_t seen[N_LAYER][N_EXPERT];
+    static int16_t file_of[N_LAYER][N_EXPERT][4];
+    js s = {text, text + len};
+    js_expect(&s, '{');
+    if (!ix_empty(&s, '}')) for (;;) {
+        char key[64];
+        js_string(&s, key, sizeof(key));
+        js_expect(&s, ':');
+        if (!strcmp(key, "format")) {
+            char v[64];
+            js_string(&s, v, sizeof(v));
+            ok_format |= !strcmp(v, "ergo-argodrive-experts");
+        } else if (!strcmp(key, "version")) {
+            if (ix_int(&s) != 1) die("%s: version is not 1", path);
+            ok_format |= 2;
+        } else if (!strcmp(key, "files")) {
+            js_expect(&s, '[');
+            if (!ix_empty(&s, ']')) do {
+                if (n_files == cap_files) { cap_files = cap_files ? 2 * cap_files : 64; files = realloc(files, (size_t)cap_files * sizeof(*files)); if (!files) die("out of memory"); }
+                js_string(&s, files[n_files++], sizeof(files[0]));
+            } while (ix_more(&s, ']'));
+        } else if (!strcmp(key, "experts")) {
+            js_expect(&s, '[');
+            if (!ix_empty(&s, ']')) do {
+                int il = -1, e = -1, up = -1, down = -1, n_parts = 0;
+                int64_t part[4][3];
+                js_expect(&s, '{');
+                if (!ix_empty(&s, '}')) for (;;) {
+                    char k2[32];
+                    js_string(&s, k2, sizeof(k2));
+                    js_expect(&s, ':');
+                    if (!strcmp(k2, "layer")) il = (int)ix_int(&s);
+                    else if (!strcmp(k2, "expert")) e = (int)ix_int(&s);
+                    else if (!strcmp(k2, "up") || !strcmp(k2, "down")) {
+                        char v[32];
+                        js_string(&s, v, sizeof(v));
+                        if (k2[0] == 'u') up = egt_of_name(v); else down = egt_of_name(v);
+                    } else if (!strcmp(k2, "parts")) {
+                        js_expect(&s, '[');
+                        if (!ix_empty(&s, ']')) do {
+                            if (n_parts == 4) die("%s: an expert has more than 4 parts", path);
+                            js_expect(&s, '[');
+                            part[n_parts][0] = ix_int(&s);
+                            js_expect(&s, ',');
+                            part[n_parts][1] = ix_int(&s);
+                            js_expect(&s, ',');
+                            part[n_parts][2] = ix_int(&s);
+                            js_expect(&s, ']');
+                            n_parts++;
+                        } while (ix_more(&s, ']'));
+                    } else js_skip(&s);
+                    if (!ix_more(&s, '}')) break;
+                }
+                if (il < 1 || il >= N_LAYER || e < 0 || e >= N_EXPERT || up < 0 || down < 0 || !n_parts)
+                    die("%s: an expert entry lacks a layer (1-63), an expert (0-255), a type (mxfp4, iq2_xxs, q2_k) or its parts", path);
+                if (seen[il][e]++) die("%s: layer %d expert %d is there twice", path, il, e);
+                xdesc *x = &g_x[il][e];
+                x->up = (uint8_t)up;
+                x->down = (uint8_t)down;
+                x->n_parts = (uint8_t)n_parts;
+                uint64_t total = 0;
+                for (int p = 0; p < n_parts; p++) {
+                    if (part[p][0] < 0 || part[p][1] < 0 || part[p][2] <= 0 || part[p][2] > ((int64_t)1 << 31)) die("%s: layer %d expert %d: a part is out of range", path, il, e);
+                    file_of[il][e][p] = (int16_t)part[p][0];
+                    x->part[p].off = (uint64_t)part[p][1];
+                    x->part[p].len = (uint32_t)part[p][2];
+                    total += (uint64_t)part[p][2];
+                }
+                const uint64_t want = egt_bytes(up, EXPERT_FF, HID) + egt_bytes(down, HID, EXPERT_FF);
+                if (total != want) die("%s: layer %d expert %d: its parts are %llu bytes, its types %s/%s need %llu", path, il, e,
+                                       (unsigned long long)total, EGT_NAME[up], EGT_NAME[down], (unsigned long long)want);
+                x->bytes = (uint32_t)total;
+            } while (ix_more(&s, ']'));
+        } else js_skip(&s);
+        if (!ix_more(&s, '}')) break;
+    }
+    free(text);
+    if (ok_format != 3) die("%s is not an index of the format ergo-argodrive-experts, version 1", path);
+    /* the files, after the shards in g_shards: the readers and the mirrors treat them as shards */
+    g_shards = realloc(g_shards, (size_t)(g_n_shards + n_files) * sizeof(shard));
+    if (!g_shards) die("out of memory");
+    for (int i = 0; i < n_files; i++) {
+        shard *sh = &g_shards[g_n_shards + i];
+        if (files[i][0] == '/') snprintf(sh->path, sizeof(sh->path), "%s", files[i]);
+        else snprintf(sh->path, sizeof(sh->path), "%s/experts/%s", dir, files[i]);
+        const int fd = open(sh->path, O_RDONLY);
+        struct stat st;
+        if (fd < 0 || fstat(fd, &st) != 0) die("cannot open %s: %s", sh->path, strerror(errno));
+        sh->size = (uint64_t)st.st_size;
+        void *map = mmap(NULL, (size_t)sh->size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (map == MAP_FAILED) die("cannot map %s: %s", sh->path, strerror(errno));
+        close(fd);
+        sh->map = map;
+        sh->data0 = 0;
+    }
+    size_t least = 0, most = 0;
+    for (int il = 1; il < g_n_layers; il++)
+        for (int e = 0; e < N_EXPERT; e++) {
+            xdesc *x = &g_x[il][e];
+            if (!seen[il][e]) die("%s: layer %d expert %d is missing", path, il, e);
+            for (int p = 0; p < x->n_parts; p++) {
+                const int fi = file_of[il][e][p];
+                if (fi < 0 || fi >= n_files) die("%s: layer %d expert %d names file %d of %d", path, il, e, fi, n_files);
+                x->part[p].shard = g_n_shards + fi;
+                if (x->part[p].off + x->part[p].len > g_shards[x->part[p].shard].size) die("%s: layer %d expert %d runs past the end of %s", path, il, e, files[fi]);
+            }
+            if (!least || x->bytes < least) least = x->bytes;
+            if (x->bytes > most) most = x->bytes;
+        }
+    g_n_shards += n_files;
+    free(files);
+    /* a slab: the smallest expert, or half the largest if that is more; the larger experts take two */
+    g_unit = least > (most + 1) / 2 ? least : (most + 1) / 2;
+    g_unit = (g_unit + BLOCK - 1) & ~(size_t)(BLOCK - 1);
+    int n_type[EGT_TYPES][EGT_TYPES] = {{0}};
+    double bytes = 0;
+    for (int il = 1; il < g_n_layers; il++)
+        for (int e = 0; e < N_EXPERT; e++) {
+            xdesc *x = &g_x[il][e];
+            x->units = x->bytes <= g_unit ? 1 : 2;
+            g_layer_units[il] += x->units;
+            n_type[x->up][x->down]++;
+            bytes += x->bytes;
+        }
+    fprintf(stderr, "ds4-ergo: the 2-bit variant: %d expert files, %.1f GiB of experts:", n_files, bytes / GIB);
+    for (int u = 0; u < EGT_TYPES; u++)
+        for (int d = 0; d < EGT_TYPES; d++)
+            if (n_type[u][d]) fprintf(stderr, " %d up %s / down %s;", n_type[u][d], EGT_NAME[u], EGT_NAME[d]);
+    fprintf(stderr, " a slab %.2f MiB\n", (double)g_unit / 1048576.0);
+}
+
 /* --read-cache: expert e of layer il is about to be read through the file cache. It joins the list of what the
  * cache is meant to hold; the experts read longest ago beyond the budget have their pages given back (an expert
  * read again since has a newer entry and keeps them). */
 static void cache_note(int il, int e) {
-    const size_t budget = (size_t)(g_cache_gib * GIB / (double)EXPERT_BYTES);
+    const size_t budget = (size_t)(g_cache_gib * GIB / (double)g_unit);
     if (!g_cache_ring) {
         g_cache_cap = budget + 2 * N_EXPERT;
         g_cache_ring = xmalloc(g_cache_cap * sizeof(cache_entry));
@@ -501,16 +736,152 @@ static void cache_note(int il, int e) {
         g_cache_head = (g_cache_head + 1) % g_cache_cap;
         g_cache_n--;
         if (g_cache_seq[old.il][old.e] != old.seq) continue;
-        const expert_planes pl = expert_at(&g_model->layers[old.il], old.e);
-        const uint8_t *src[4] = {pl.up_nib, pl.up_scale, pl.down_nib, pl.down_scale};
-        for (int p = 0; p < 4; p++) {
-            off_t off;
-            const int shard = locate(src[p], &off);
-            const off_t a0 = (off + BLOCK - 1) & ~(off_t)(BLOCK - 1), e1 = (off + (off_t)PLANE_BYTES[p]) & ~(off_t)(BLOCK - 1);
-            if (e1 > a0) posix_fadvise(g_fd_cached[shard], a0, e1 - a0, POSIX_FADV_DONTNEED);
+        const xdesc *xd = &g_x[old.il][old.e];
+        for (int p = 0; p < xd->n_parts; p++) {
+            const off_t off = (off_t)xd->part[p].off;
+            const off_t a0 = (off + BLOCK - 1) & ~(off_t)(BLOCK - 1), e1 = (off + (off_t)xd->part[p].len) & ~(off_t)(BLOCK - 1);
+            if (e1 > a0) posix_fadvise(g_fd_cached[xd->part[p].shard], a0, e1 - a0, POSIX_FADV_DONTNEED);
         }
     }
     g_cache_ring[(g_cache_head + g_cache_n++) % g_cache_cap] = (cache_entry){il, e, ++g_cache_seq[il][e]};
+}
+
+/* the rule for which expert gives up its slab: the least sqrt(uses) / (1 + age in tokens / 4) (a tick is one layer
+ * of one token); slab s is an expert's first */
+static float slab_score(const card *ci, int s) {
+    const float age = (float)(g_tick - ci->slab_tick[s]);
+    return g_cache_lru ? -age
+        : sqrtf((float)g_uses[ci->slab_owner[s] / N_EXPERT][ci->slab_owner[s] % N_EXPERT]) / (1.0f + age / (4.0f * (N_LAYER - 1)));
+}
+
+/* The expert whose first slab is `slab` of card c gives it up (and its second, if it has two). The second tier:
+ * it takes a free host slab, or that of the host slab's expert worth least by the same rule, if that one is worth
+ * less than `least` (its own worth). A host slab changes hands once a tick. Returns the job that copies it to host
+ * memory, or -1. */
+static int slab_free(card *c, int slab, float least, int *n_jobs) {
+    const int32_t old = c->slab_owner[slab];
+    const int units = c->slab_units[slab];
+    int out = -1;
+    g_slab_of[old / N_EXPERT][old % N_EXPERT] = 0;
+    g_evictions++;
+    int hs = -1, hs_any = -1;
+    float hs_least = least, any_least = least;
+    for (int s = 0; s < g_n_host && !g_cache_lru; s++) {
+        if (g_host_claimed[s] == g_tick) continue;
+        if (g_host_owner[s] < 0) { hs = hs_any = s; break; }
+        const float age = (float)(g_tick - g_host_tick[s]);
+        const float score = sqrtf((float)g_uses[g_host_owner[s] / N_EXPERT][g_host_owner[s] % N_EXPERT]) / (1.0f + age / (4.0f * (N_LAYER - 1)));
+        if (score < any_least) { any_least = score; hs_any = s; }
+        /* an entry this list asks for and has not taken yet would be read again from the drive if it went */
+        if (g_host_wanted[s] == g_tick && g_host_protect) continue;
+        if (score < hs_least) { hs_least = score; hs = s; }
+    }
+    if (hs_any >= 0 && g_host_wanted[hs_any] == g_tick) g_dx.host_victims++;
+    if (!g_host_protect) hs = hs_any;
+    if (hs >= 0) {
+        if (g_host_owner[hs] >= 0) g_host_of[g_host_owner[hs] / N_EXPERT][g_host_owner[hs] % N_EXPERT] = 0;
+        g_host_owner[hs] = old;
+        g_host_of[old / N_EXPERT][old % N_EXPERT] = hs + 1;
+        g_host_tick[hs] = c->slab_tick[slab];
+        g_host_claimed[hs] = g_tick;
+        g_host_kept++;
+        job *d = &g_rd.jobs[out = (*n_jobs)++];
+        d->c = c;
+        d->kind = J_TO_HOST;
+        d->slab = slab;
+        d->stage = hs;
+        d->state = 1;
+        d->after = d->after2 = -1;
+        d->il = old / N_EXPERT;
+        d->e = old % N_EXPERT;
+        d->bytes = g_x[d->il][d->e].bytes;
+    }
+    for (int u = 0; u < units; u++) {
+        c->slab_owner[slab + u] = -1;
+        c->slab_units[slab + u] = 1;
+        c->slab_wait[slab + u] = out;           /* whoever takes it in this list waits for its old expert's copy */
+        c->slab_wait_tick[slab + u] = g_tick;
+    }
+    c->n_holes += units;
+    return out;
+}
+
+/* A place for an expert of `units` slabs (1, or 2: an aligned pair 2 u, 2 u + 1) on the cards card0 .. card1 - 1:
+ * a free slab left by a pair (the 2-bit variant), else a slab never used yet on the card that has most of them,
+ * else the slab(s) whose experts are worth least by the rule (for a pair: the larger worth of its two), never one
+ * of the list being planned. out[] receives the jobs that copy the experts that go to host memory. With every
+ * expert one slab (the released model) this is the engine's rule as it was. */
+/* out[] (two places, -1 when empty) gets the jobs that must be done before slabs [slab, slab + units) are written */
+static void slab_waits(const card *c, int slab, int units, int *out) {
+    for (int u = 0; u < units; u++) {
+        const int j = c->slab_wait_tick[slab + u] == g_tick ? c->slab_wait[slab + u] : -1;
+        if (j < 0 || out[0] == j || out[1] == j) continue;
+        if (out[0] < 0) out[0] = j;
+        else if (out[1] < 0) out[1] = j;
+        else die("an expert's slabs wait for more than two copies");
+    }
+}
+
+static card *slab_place(int card0, int card1, int units, int *slab, int *out, int *n_jobs) {
+    card *c = NULL;
+    for (int i = card0; i < card1 && !c; i++) {
+        card *ci = &g_card[i];
+        if (ci->n_holes < units) continue;
+        for (int s = 0; s + units <= ci->slabs_used; s += units)
+            if (ci->slab_owner[s] < 0 && (units == 1 || ci->slab_owner[s + 1] < 0)) { c = ci; *slab = s; break; }
+    }
+    if (c) { c->n_holes -= units; slab_waits(c, *slab, units, out); return c; }
+    for (int i = card0, most = 0; i < card1; i++) {       /* a slab never used yet: on the card that has most of them */
+        const int first = units == 2 ? (g_card[i].slabs_used + 1) & ~1 : g_card[i].slabs_used, left = g_card[i].n_slabs - first;
+        if (left >= units && left > most) { most = left; c = &g_card[i]; }
+    }
+    if (c) {
+        if (units == 2 && (c->slabs_used & 1)) {             /* the odd one before the pair stays free */
+            c->slab_owner[c->slabs_used] = -1;
+            c->slab_units[c->slabs_used] = 1;
+            c->n_holes++;
+            c->slabs_used++;
+        }
+        *slab = c->slabs_used;
+        c->slabs_used += units;
+        return c;
+    }
+    float least = INFINITY;
+    for (int i = card0; i < card1; i++) {
+        const card *ci = &g_card[i];
+        if (units == 1) {
+            for (int s = 0; s < ci->n_slabs; s++) {
+                if (ci->slab_tick[s] == g_tick) continue;   /* this layer's own */
+                if (!ci->slab_units[s] || ci->slab_owner[s] < 0) continue;   /* a pair's second slab counts with its first */
+                const float score = slab_score(ci, s);
+                if (score < least) { least = score; *slab = s; c = &g_card[i]; }
+            }
+            continue;
+        }
+        for (int s = 0; s + 1 < ci->n_slabs; s += 2) {
+            float cost = -INFINITY;
+            int ok = 1;
+            for (int u = 0; u < 2 && ok; u++) {
+                const int su = s + u;
+                if (su >= ci->slabs_used || ci->slab_owner[su] < 0 || !ci->slab_units[su]) continue;
+                if (ci->slab_tick[su] == g_tick) { ok = 0; break; }
+                const float score = slab_score(ci, su);
+                if (score > cost) cost = score;
+            }
+            if (ok && cost < least) { least = cost; *slab = s; c = &g_card[i]; }
+        }
+    }
+    if (!c) die("no place for an expert of %d slabs beside the other experts of the list: raise --experts-gib", units);
+    for (int u = 0; u < units; u++) {
+        const int su = *slab + u;
+        if (su < c->slabs_used && c->slab_owner[su] >= 0 && c->slab_units[su]) slab_free(c, su, slab_score(c, su), n_jobs);
+    }
+    for (int u = 0; u < units; u++) {
+        if (*slab + u >= c->slabs_used) c->slabs_used = *slab + u + 1;
+        else c->n_holes--;
+    }
+    slab_waits(c, *slab, units, out);
+    return c;
 }
 
 /* Gives n_pick different experts of a layer slabs and starts reading those that were not in memory (all planes at
@@ -522,9 +893,11 @@ static int experts_begin(const layer_w *L, int il, const int *pick, int n_pick, 
     const size_t PIECE = g_rd.piece;                        /* bytes of a piece (DS4_ERGO_READ_KB) */
     /* the cards that may hold the layer's experts; with --tp-experts both the first stands for all (the same slab on each) */
     const int card0 = g_tp ? 0 : (int)(g_card_of[il] - g_card), card1 = g_tp && !g_tp_both ? g_n_cards : card0 + 1;
-    int room = 0;
+    int room = 0, units_needed = 0;
+    (void)L;                                                /* where the experts are is in g_x */
     for (int i = card0; i < card1; i++) room += g_card[i].n_slabs;
-    if (n_pick > room) die("%d experts of one layer are needed at once and card %d has room for %d: raise --experts-gib", n_pick, g_card[card0].id, room);
+    for (int k = 0; k < n_pick; k++) units_needed += g_x[il][pick[k]].units;
+    if (units_needed > room) die("%d experts of one layer (%d slabs) are needed at once and the cards from %d on have %d slabs: raise --experts-gib", n_pick, units_needed, g_card[card0].id, room);
     const size_t need = (size_t)n_pick * (EXPERT_BYTES / PIECE + 12);
     if (need > pieces_cap) {
         pieces = realloc(pieces, need * sizeof(read_piece));
@@ -541,80 +914,44 @@ static int experts_begin(const layer_w *L, int il, const int *pick, int n_pick, 
         for (int k = 0; k < n_pick; k++) fprintf(g_asks, " %d:%u", pick[k], g_uses[il][pick[k]]);
         fputc('\n', g_asks);
     }
+    if (g_host_protect < 0) { const char *e = getenv("DS4_ERGO_HOST_PROTECT"); g_host_protect = !e || atoi(e) != 0; }
     for (int k = 0; k < n_pick; k++) {                      /* first, so that none of them is the one to go */
         was_in[k] = g_slab_of[il][pick[k]] != 0;
         g_rd.job_of[k] = -1;
         if (was_in[k]) { g_card[g_slab_card[il][pick[k]]].slab_tick[g_slab_of[il][pick[k]] - 1] = g_tick; g_hits++; }
+        else if (g_n_host && g_host_of[il][pick[k]]) g_host_wanted[g_host_of[il][pick[k]] - 1] = g_tick;
     }
+    /* in two passes with the 2-bit variant: the experts that take two slabs first, while pairs are easiest to find */
+    for (int pass = g_q2 ? 0 : 1; pass < 2; pass++)
     for (int k = 0; k < n_pick; k++) {
         const int e = pick[k];
         if (was_in[k]) continue;
-        int slab = -1, out = -1;                            /* out: the job that copies the slab's old owner to host memory */
-        card *c = NULL;
-        for (int i = card0, most = 0; i < card1; i++)       /* a slab never used yet: on the card that has most of them */
-            if (g_card[i].n_slabs - g_card[i].slabs_used > most) { most = g_card[i].n_slabs - g_card[i].slabs_used; c = &g_card[i]; }
-        if (c) {
-            slab = c->slabs_used++;
-        } else {
-            /* The expert to give up its slab: the one with the least sqrt(uses) / (1 + age in tokens / 4), an
-             * expert picked often keeping its slab longer than one picked once (a tick is one layer of one
-             * token). The Metal engine's rule, here among the slabs of the layer's card, or with --tp of all
-             * the cards (the new expert then goes to the card of the slab that is given up). */
-            float least = INFINITY;
-            for (int i = card0; i < card1; i++) {
-                const card *ci = &g_card[i];
-                for (int s = 0; s < ci->n_slabs; s++) {
-                    if (ci->slab_tick[s] == g_tick) continue;   /* this layer's own */
-                    const float age = (float)(g_tick - ci->slab_tick[s]);
-                    const float score = g_cache_lru ? -age
-                        : sqrtf((float)g_uses[ci->slab_owner[s] / N_EXPERT][ci->slab_owner[s] % N_EXPERT]) / (1.0f + age / (4.0f * (N_LAYER - 1)));
-                    if (score < least) { least = score; slab = s; c = &g_card[i]; }
-                }
-            }
-            const int32_t old = c->slab_owner[slab];
-            g_slab_of[old / N_EXPERT][old % N_EXPERT] = 0;
-            g_evictions++;
-            /* The second tier: the expert that goes takes a free host slab, or that of the host slab's expert
-             * worth least by the same rule, if that one is worth less. A host slab changes hands once a tick. */
-            int hs = -1;
-            float hs_least = least;
-            for (int s = 0; s < g_n_host && !g_cache_lru; s++) {
-                if (g_host_claimed[s] == g_tick) continue;
-                if (g_host_owner[s] < 0) { hs = s; break; }
-                const float age = (float)(g_tick - g_host_tick[s]);
-                const float score = sqrtf((float)g_uses[g_host_owner[s] / N_EXPERT][g_host_owner[s] % N_EXPERT]) / (1.0f + age / (4.0f * (N_LAYER - 1)));
-                if (score < hs_least) { hs_least = score; hs = s; }
-            }
-            if (hs >= 0) {
-                if (g_host_owner[hs] >= 0) g_host_of[g_host_owner[hs] / N_EXPERT][g_host_owner[hs] % N_EXPERT] = 0;
-                g_host_owner[hs] = old;
-                g_host_of[old / N_EXPERT][old % N_EXPERT] = hs + 1;
-                g_host_tick[hs] = c->slab_tick[slab];
-                g_host_claimed[hs] = g_tick;
-                g_host_kept++;
-                job *d = &g_rd.jobs[out = n_jobs++];
-                d->c = c;
-                d->kind = J_TO_HOST;
-                d->slab = slab;
-                d->stage = hs;
-                d->state = 1;
-                d->after = -1;
-            }
+        const xdesc *xd = &g_x[il][e];
+        if ((pass == 0) != (xd->units == 2)) continue;
+        int slab = -1, out[2] = {-1, -1};                   /* out: the jobs that copy the slabs' old owners to host memory */
+        card *c = slab_place(card0, card1, xd->units, &slab, out, &n_jobs);
+        for (int u = 0; u < xd->units; u++) {
+            c->slab_owner[slab + u] = il * N_EXPERT + e;
+            c->slab_units[slab + u] = u ? 0 : xd->units;
+            c->slab_tick[slab + u] = g_tick;
         }
-        c->slab_owner[slab] = il * N_EXPERT + e;
         g_slab_of[il][e] = slab + 1;
         g_slab_card[il][e] = (uint8_t)(c - g_card);
-        c->slab_tick[slab] = g_tick;
         job *j = &g_rd.jobs[n_jobs];
         j->c = c;
         j->slab = slab;
         j->left = 0;
-        j->after = out;
+        j->after = out[0] >= 0 ? out[0] : out[1];
+        j->after2 = out[0] >= 0 ? out[1] : -1;
+        j->il = il;
+        j->e = e;
+        j->bytes = xd->bytes;
         j->cards_left = g_tp_both ? g_n_cards : 1;
         g_rd.job_of[k] = n_jobs++;
         n_miss++;
         if (g_host_of[il][e]) {                             /* it is in host memory: no read */
             const int hs = g_host_of[il][e] - 1;
+            j->t_read = now_s();
             j->kind = J_FROM_HOST;
             j->stage = hs;
             j->state = 1;
@@ -630,28 +967,28 @@ static int experts_begin(const layer_w *L, int il, const int *pick, int n_pick, 
         j->stage = -1;
         j->state = 0;
         if (g_cache_gib > 0) cache_note(il, e);
-        const expert_planes pl = expert_at(L, e);
-        const uint8_t *src[4] = {pl.up_nib, pl.up_scale, pl.down_nib, pl.down_scale};
-        for (int p = 0; p < 4; p++) {
-            off_t off;
-            const int shard = locate(src[p], &off);
-            const off_t a0 = off & ~(off_t)(BLOCK - 1), e1 = (off + (off_t)PLANE_BYTES[p] + BLOCK - 1) & ~(off_t)(BLOCK - 1);
+        size_t at = 0;                                      /* where the part begins in the slab */
+        for (int p = 0; p < xd->n_parts; p++) {
+            const int shard = xd->part[p].shard;
+            const off_t off = (off_t)xd->part[p].off, plen = (off_t)xd->part[p].len;
+            const off_t a0 = off & ~(off_t)(BLOCK - 1), e1 = (off + plen + BLOCK - 1) & ~(off_t)(BLOCK - 1);
             j->delta[p] = (size_t)(off - a0);
             for (off_t o = a0; o < e1; o += (off_t)PIECE) {
                 pieces[n].shard = shard;
                 pieces[n].job = n_jobs - 1;
                 pieces[n].off = o;
                 pieces[n].len = (size_t)(e1 - o) < PIECE ? (size_t)(e1 - o) : PIECE;
-                pieces[n].at = stage_at(p) + (size_t)(o - a0);
-                const off_t from = o > off ? o : off, end = off + (off_t)PLANE_BYTES[p];
+                pieces[n].at = at + (size_t)p * STAGE_SLACK + (size_t)(o - a0);
+                const off_t from = o > off ? o : off, end = off + plen;
                 const off_t to = o + (off_t)pieces[n].len < end ? o + (off_t)pieces[n].len : end;
                 pieces[n].skip = (size_t)(from - o);
                 pieces[n].n_copy = (size_t)(to - from);
-                pieces[n].slab_at = PLANE_AT[p] + (size_t)(from - off);
+                pieces[n].slab_at = at + (size_t)(from - off);
                 j->left++;
                 n++;
             }
-            g_bytes_read += PLANE_BYTES[p];
+            g_bytes_read += (uint64_t)plen;
+            at += (size_t)plen;
         }
     }
     if (n_jobs) {
@@ -671,17 +1008,72 @@ static int experts_begin(const layer_w *L, int il, const int *pick, int n_pick, 
         pthread_mutex_unlock(&g_rd.mu);
     }
     g_t_read += now_s() - t0;
+    g_dx.plan_s += now_s() - t0;
     return n_miss;
 }
 
 /* waits until the k-th expert given to experts_begin() is in its slab (at once if it was in memory) */
+static void wait_split(const job *j, double t0, double t1) {
+    double drive = (j->t_read < t1 ? j->t_read : t1) - t0;
+    if (drive < 0) drive = 0;
+    g_dx.waits++;
+    g_dx.drive_s += drive;
+    g_dx.copy_wait_s += t1 - t0 - drive;
+    g_t_read += t1 - t0;
+}
+
 static void experts_wait_one(int k) {
     if (g_rd.job_of[k] < 0) return;
     const double t0 = now_s();
     pthread_mutex_lock(&g_rd.mu);
-    while (g_rd.jobs[g_rd.job_of[k]].state != 2) pthread_cond_wait(&g_rd.one, &g_rd.mu);
+    const job *j = &g_rd.jobs[g_rd.job_of[k]];
+    while (j->state != 2) pthread_cond_wait(&g_rd.one, &g_rd.mu);
     pthread_mutex_unlock(&g_rd.mu);
-    g_t_read += now_s() - t0;
+    wait_split(j, t0, now_s());
+}
+
+/* waits until one of the n experts ks[] given to experts_begin() is in its slab */
+static void experts_wait_any(const int *ks, int n) {
+    const double t0 = now_s();
+    const job *first = NULL;
+    pthread_mutex_lock(&g_rd.mu);
+    for (;;) {
+        for (int i = 0; i < n && !first; i++)
+            if (g_rd.job_of[ks[i]] < 0 || g_rd.jobs[g_rd.job_of[ks[i]]].state == 2) first = g_rd.job_of[ks[i]] < 0 ? NULL : &g_rd.jobs[g_rd.job_of[ks[i]]];
+        if (first) break;
+        int any_in_memory = 0;
+        for (int i = 0; i < n; i++) any_in_memory |= g_rd.job_of[ks[i]] < 0;
+        if (any_in_memory) break;
+        pthread_cond_wait(&g_rd.one, &g_rd.mu);
+    }
+    pthread_mutex_unlock(&g_rd.mu);
+    if (first) wait_split(first, t0, now_s());
+}
+
+/* the k-th expert given to experts_begin() is launched now: how long its copy's completion took after its last
+ * read, and how long it then waited for its launch */
+static void note_launch(int k) {
+    if (g_rd.job_of[k] < 0) return;
+    const job *j = &g_rd.jobs[g_rd.job_of[k]];
+    const double now = now_s(), copy = j->t_ready - j->t_read, wait = now - j->t_ready;
+    g_dx.experts++;
+    g_dx.copy_s += copy;
+    if (copy > g_dx.copy_max) g_dx.copy_max = copy;
+    g_dx.launch_s += wait;
+    if (wait > g_dx.launch_max) g_dx.launch_max = wait;
+}
+
+/* --- DS4_ERGO_DISPATCH=order: after the wait for the k-th, how many of the later ones (ks[], not yet launched)
+ * were in their slabs already, and since when */
+static void note_later(const int *ks, int n) {
+    const double now = now_s();
+    pthread_mutex_lock(&g_rd.mu);
+    for (int i = 0; i < n; i++) {
+        if (g_rd.job_of[ks[i]] < 0) continue;
+        const job *j = &g_rd.jobs[g_rd.job_of[ks[i]]];
+        if (j->state == 2) { g_dx.later_ready++; g_dx.later_ready_s += now - j->t_ready; }
+    }
+    pthread_mutex_unlock(&g_rd.mu);
 }
 
 /* whether the k-th expert given to experts_begin() is in its slab already */
@@ -786,6 +1178,26 @@ static void experts(card *c, int il, int n, const int *e, float *v, const size_t
     const void *nib[EG_MAX_TOK], *scale[EG_MAX_TOK];
     const float *in[EG_MAX_TOK];
     float *out[EG_MAX_TOK];
+    if (g_q2) {
+        /* the 2-bit variant: the products of each type in a launch of their own, all the up products first */
+        for (int down = 0; down < 2; down++)
+            for (int t = 0; t < EGT_TYPES; t++) {
+                int m = 0;
+                for (int i = 0; i < n; i++) {
+                    const xdesc *xd = &g_x[il][e[i]];
+                    if ((down ? xd->down : xd->up) != t) continue;
+                    const uint8_t *b = slab_at(c, g_slab_of[il][e[i]] - 1) + (down ? up_bytes_of(xd) : 0);
+                    nib[m] = b;
+                    scale[m] = b + (down ? DOWN_NIB_BYTES : UP_NIB_BYTES);
+                    in[m] = v + (down ? mid[i] : x[i]);
+                    out[m++] = v + (down ? y[i] : mid[i]);
+                }
+                if (!m) continue;
+                if (t == EGT_MXFP4) eg_mxfp4(c->g, m, nib, scale, in, (float *const *)out, down ? HID : EXPERT_FF, down ? EXPERT_FF : HID, down ? F_ROUND : F_ROUND | F_RELU2);
+                else eg_q2(c->g, t, m, nib, in, (float *const *)out, down ? HID : EXPERT_FF, down ? EXPERT_FF : HID, down ? F_ROUND : F_ROUND | F_RELU2);
+            }
+        return;
+    }
     for (int i = 0; i < n; i++) {
         const uint8_t *b = slab_at(c, g_slab_of[il][e[i]] - 1);
         nib[i] = b + PLANE_AT[0];
@@ -842,7 +1254,7 @@ static void experts_split(cards cs, int il, int n, const int *e, int prompt, con
 /* the same on whichever cards hold the experts (with --tp an expert is on one card, any of them): each card gets
  * its own in one launch, and the cards work at the same time */
 static void experts_on(cards cs, int il, int n, const int *e, int prompt, const size_t *x, const size_t *mid, const size_t *y) {
-    if (g_tp_both) { experts_split(cs, il, n, e, prompt, x, mid, y); return; }
+    if (g_tp_both) {                        /* (not with the 2-bit variant: main() refuses it) */ experts_split(cs, il, n, e, prompt, x, mid, y); return; }
     for (int i = 0; i < cs.n; i++) {
         card *c = &g_card[cs.first + i];
         size_t cx[EG_MAX_TOK], cmid[EG_MAX_TOK], cy[EG_MAX_TOK];
@@ -861,10 +1273,14 @@ static void expert_tokens(int il, int e, int n, const size_t *x, const size_t *m
     const uint8_t *b = slab_at(c, g_slab_of[il][e] - 1);
     const float *in[EG_EXPERT_TOK];
     float *out[EG_EXPERT_TOK];
+    const xdesc *xd = &g_x[il][e];
+    const size_t ub = up_bytes_of(xd);
     for (int i = 0; i < n; i++) { in[i] = c->P + x[i]; out[i] = c->P + mid[i]; }
-    eg_mxfp4_tok(c->g, b + PLANE_AT[0], b + PLANE_AT[1], n, in, (float *const *)out, EXPERT_FF, HID, F_ROUND | F_RELU2);
+    if (xd->up == EGT_MXFP4) eg_mxfp4_tok(c->g, b, b + UP_NIB_BYTES, n, in, (float *const *)out, EXPERT_FF, HID, F_ROUND | F_RELU2);
+    else eg_q2_tok(c->g, xd->up, b, n, in, (float *const *)out, EXPERT_FF, HID, F_ROUND | F_RELU2);
     for (int i = 0; i < n; i++) { in[i] = c->P + mid[i]; out[i] = c->P + y[i]; }
-    eg_mxfp4_tok(c->g, b + PLANE_AT[2], b + PLANE_AT[3], n, in, (float *const *)out, HID, EXPERT_FF, F_ROUND);
+    if (xd->down == EGT_MXFP4) eg_mxfp4_tok(c->g, b + ub, b + ub + DOWN_NIB_BYTES, n, in, (float *const *)out, HID, EXPERT_FF, F_ROUND);
+    else eg_q2_tok(c->g, xd->down, b + ub, n, in, (float *const *)out, HID, EXPERT_FF, F_ROUND);
 }
 
 /* an expert's output (HID values at slot y) from the card that computed it to the same slot of the host */
@@ -939,24 +1355,46 @@ static void layer_cuda(const model *m, state *st, int il, int pos, float *h) {
         int now[TOP_K], n_now = 0;
         _Static_assert((int)TOP_K <= (int)EG_MAX_TOK, "a token's experts go to a card in one launch");
         #define TAKE(k) (now[n_now] = pick[k], x[n_now] = S_X, mid[n_now] = (size_t)S_MID + (size_t)(k) * EXPERT_FF, y[n_now++] = (size_t)S_Y + (size_t)(k) * HID)
+        if (g_dispatch_order < 0) { const char *e = getenv("DS4_ERGO_DISPATCH"); g_dispatch_order = e && !strcmp(e, "order"); }
         if (n_miss && !g_waves) experts_end();
         for (int k = 0; k < TOP_K; k++)
             if (was_in[k] || !g_waves) TAKE(k);
         if (n_now) experts_on(cs, il, n_now, now, 0, x, mid, y);
-        if (n_miss) {
+        if (n_miss && g_waves && g_dispatch_order) {
             n_now = 0;
-            for (int k = 0; k < TOP_K && g_waves; k++) {
+            for (int k = 0; k < TOP_K; k++) {
                 if (was_in[k]) continue;
                 if (!experts_ready(k)) {                    /* what has arrived goes to its card before the wait for the next */
                     if (n_now) experts_on(cs, il, n_now, now, 0, x, mid, y);
                     n_now = 0;
                     experts_wait_one(k);
+                    int later[TOP_K], n_later = 0;
+                    for (int j = k + 1; j < TOP_K; j++) if (!was_in[j]) later[n_later++] = j;
+                    note_later(later, n_later);
                 }
+                note_launch(k);
                 TAKE(k);
             }
-            if (n_now && g_waves) experts_on(cs, il, n_now, now, 0, x, mid, y);
+            if (n_now) experts_on(cs, il, n_now, now, 0, x, mid, y);
             experts_end();
-        }
+        } else if (n_miss && g_waves) {
+            /* each expert goes to its card as soon as it is in its slab, whatever its place in the router's list;
+             * its output goes to its own place, and the combine adds them in the router's order as always */
+            int left[TOP_K], n_left = 0;
+            for (int k = 0; k < TOP_K; k++) if (!was_in[k]) left[n_left++] = k;
+            while (n_left) {
+                int keep = 0;
+                n_now = 0;
+                for (int i = 0; i < n_left; i++) {
+                    if (experts_ready(left[i])) { note_launch(left[i]); TAKE(left[i]); }
+                    else left[keep++] = left[i];
+                }
+                n_left = keep;
+                if (n_now) experts_on(cs, il, n_now, now, 0, x, mid, y);
+                else experts_wait_any(left, n_left);
+            }
+            experts_end();
+        } else if (n_miss) experts_end();
         #undef TAKE
         for (int k = 0; k < TOP_K; k++) get_expert(il, pick[k], 0, (size_t)S_Y + (size_t)k * HID);
         get(cs, S_SH, HID);
@@ -990,6 +1428,12 @@ _Static_assert(TOP_K * EXPERT_FF == DENSE_FF, "the dense MLP's middle uses the e
 static size_t g_p_at[P_KINDS + 1];
 static int g_p_window;                      /* tokens the prompt's vectors have room for */
 static float *g_py[MAX_CARDS];              /* --tp: each card's copy of the experts' outputs of the window (page-locked) */
+/* DS4_ERGO_IMATRIX (below) */
+typedef struct { uint64_t count; double wsum; double up[IMX_UP], down[IMX_DOWN], plain[IMX_DOWN]; } imx_acc;
+static imx_acc *g_imx;                      /* [layer - 1][expert] */
+static const char *g_imx_path;
+static uint64_t g_imx_positions, g_imx_requests;
+static float *g_pmid[MAX_CARDS];            /* --tp: each card's copy of the experts' middles of the window (page-locked) */
 static FILE *g_dump;                        /* --dump: every position's stream, as tools/ergo/ergo_ref.c writes it */
 static int g_window_tokens;                 /* the longest window this run's prompts need: the cards' pools leave room for its vectors */
 static int g_prompt_tok;                    /* tokens a bfloat16 kernel takes at once, 1 to EG_MAX_TOK: DS4_ERGO_PROMPT_TOKENS */
@@ -1001,7 +1445,6 @@ static double g_pp[PP_KINDS];
 /* The host's stages for all the tokens of a window at once: they are ds4_ergo.h's, one token each, and no token's
  * stage reads another's result, so the pool's threads share them out. */
 typedef struct { const layer_w *L; float *H, *P; int *pick; float *weight; int stage, il; } tokens_job;
-static int g_n_layers = N_LAYER;            /* --layers */
 
 #define AT(t, kind) (g_p_at[kind] + (size_t)(t) * P_SIZE[kind])
 
@@ -1049,6 +1492,7 @@ static void prompt_room(int window) {
     g_p_at[P_KINDS] = at;
     g_ph = locked_alloc(at * sizeof(float));
     for (int i = 0; g_tp && !g_tp_both && i < g_n_cards; i++) g_py[i] = locked_alloc((size_t)window * P_SIZE[P_Y] * sizeof(float));
+    for (int i = 0; g_imx && g_tp && !g_tp_both && i < g_n_cards; i++) g_pmid[i] = locked_alloc((size_t)window * P_SIZE[P_MID] * sizeof(float));
     for (int i = 0; i < g_n_cards; i++) {
         g_card[i].P = eg_alloc(g_card[i].g, at * sizeof(float));
         if (!g_card[i].P) die("card %d has no room for the vectors of a prompt of %d tokens (%.2f GiB)", g_card[i].id, window, (double)(at * sizeof(float)) / GIB);
@@ -1091,7 +1535,49 @@ static void product_all(cards cs, int kind, int il, int x, int y, int wn, uint32
     }
 }
 
-/* slabs on the cards that may hold layer il's experts */
+/* The experts' products of a layer-at-a-time pass. A launch takes up to EG_MAX_TOK products, of one expert for
+ * several tokens or of several experts: what is ready goes together, and before a wait for an expert that is still
+ * being read everything gathered so far is sent. An expert that several tokens use has its weights read once for
+ * up to 16 of them (expert_tokens). Every product writes its own place (token, place in the token's list). */
+typedef struct {
+    cards cs;
+    int il, en;
+    int ee[EG_MAX_TOK];
+    size_t ex[EG_MAX_TOK], emid[EG_MAX_TOK], ey[EG_MAX_TOK];
+} gather;
+
+static void gather_flush(gather *g) {
+    if (g->en) experts_on(g->cs, g->il, g->en, g->ee, 1, g->ex, g->emid, g->ey);
+    g->en = 0;
+}
+
+/* expert e for the n (token, place) pairs that use it (pair = token * TOP_K + place) */
+static void expert_users(gather *g, int e, const int *pairs, int n) {
+    if (n > 1 && !g_tp_both && g_expert_tok > 1) {
+        for (int q = 0; q < n; q += g_expert_tok) {
+            const int n_tok = n - q < g_expert_tok ? n - q : g_expert_tok;
+            size_t tx[EG_EXPERT_TOK], tmid[EG_EXPERT_TOK], ty[EG_EXPERT_TOK];
+            for (int i = 0; i < n_tok; i++) {
+                const int t = pairs[q + i] / TOP_K, k = pairs[q + i] % TOP_K;
+                tx[i] = AT(t, P_X);
+                tmid[i] = AT(t, P_MID) + (size_t)k * EXPERT_FF;
+                ty[i] = AT(t, P_Y) + (size_t)k * HID;
+            }
+            expert_tokens(g->il, e, n_tok, tx, tmid, ty);
+        }
+        return;
+    }
+    for (int q = 0; q < n; q++) {
+        const int t = pairs[q] / TOP_K, k = pairs[q] % TOP_K;
+        g->ee[g->en] = e;
+        g->ex[g->en] = AT(t, P_X);
+        g->emid[g->en] = AT(t, P_MID) + (size_t)k * EXPERT_FF;
+        g->ey[g->en++] = AT(t, P_Y) + (size_t)k * HID;
+        if (g->en == EG_MAX_TOK) gather_flush(g);
+    }
+}
+
+/* slabs on the cards that may hold layer il's experts (an expert of the 2-bit variant may take two) */
 static int experts_room(int il) {
     const int card0 = g_tp ? 0 : (int)(g_card_of[il] - g_card), card1 = g_tp && !g_tp_both ? g_n_cards : card0 + 1;
     int room = 0;
@@ -1104,7 +1590,7 @@ static int experts_room(int il) {
  * layer has none or the cards have no room for all of them at once (then they are asked for when the router has
  * chosen, as always). The list is the layer's experts in order: expert e is its e-th. */
 static int experts_ahead(const model *m, int il, int *was_in) {
-    if (il >= g_n_layers || m->layers[il].dense || g_tp_both || experts_room(il) < N_EXPERT) return 0;
+    if (il >= g_n_layers || m->layers[il].dense || g_tp_both || experts_room(il) < g_layer_units[il]) return 0;
     int all[N_EXPERT];
     for (int e = 0; e < N_EXPERT; e++) all[e] = e;
     g_ahead_asked += (uint64_t)experts_begin(&m->layers[il], il, all, N_EXPERT, was_in);
@@ -1171,7 +1657,8 @@ static void pool_load(const model *m, const char *path) {
     int taken[MAX_CARDS] = {0}, n_to[3] = {0, 0, 0};
     for (int i = 0; i < n; i++) {
         const int set = g_tp ? 0 : (int)(g_card_of[all[i].il] - g_card);
-        if (taken[set] < experts_room(all[i].il)) { taken[set]++; all[i].to = 1; }
+        const int units = g_x[all[i].il][all[i].e].units;
+        if (taken[set] + units <= experts_room(all[i].il)) { taken[set] += units; all[i].to = 1; }
         else if (n_to[2] < g_n_host) all[i].to = 2;
         n_to[all[i].to]++;
     }
@@ -1192,6 +1679,206 @@ static void pool_load(const model *m, const char *path) {
     fprintf(stderr, " in %.2f s (%.1f GiB at %.1f GiB/s); %d more that it names had no room\n", dt, (double)(g_bytes_read - bytes0) / GIB,
             dt > 0 ? (double)(g_bytes_read - bytes0) / GIB / dt : 0.0, n_to[0]);
     free(all);
+}
+
+/* ---- DS4_ERGO_IMATRIX=FILE: the importance of the experts' input columns, for the 2-bit quantizer ----
+ * In the layer-at-a-time passes (prompts; not --draft's blocks), for every expert and every token routed to it:
+ * the squares of the up matrix's input (the FFN-normed stream), and of the down matrix's input (relu(up x)^2) both
+ * weighted by (route weight / rms(expert output))^2 and plain; the token count and the route weights' sum. Written
+ * as ds4_ergo_q2.h describes (IMX_*) at the end of the run and, with --serve, after every 4 requests
+ * (DS4_ERGO_IMATRIX_CONTINUE=1: the run adds to the file's sums instead of starting from nothing). It reads what
+ * the pass computed and changes none of it: the stream hash is the same with and without. */
+
+typedef struct { int il, multi; const int *all, *first, *pairs; const float *weight; } imx_job;
+static void imx_run(void *p, size_t b, size_t e) {
+    const imx_job *J = p;
+    for (size_t j = b; j < e; j++) {
+        const int ex = J->all[j];
+        imx_acc *r = &g_imx[(size_t)(J->il - 1) * N_EXPERT + (size_t)ex];
+        const int cd = g_slab_card[J->il][ex];
+        for (int q = J->first[j]; q < J->first[j + 1]; q++) {
+            const int t = J->pairs[q] / TOP_K, k = J->pairs[q] % TOP_K;
+            const float *x = g_ph + g_p_at[P_X] + (size_t)t * P_SIZE[P_X];
+            const size_t mid_at = (size_t)t * P_SIZE[P_MID] + (size_t)k * EXPERT_FF, y_at = (size_t)t * P_SIZE[P_Y] + (size_t)k * HID;
+            const float *mid = J->multi ? g_pmid[cd] + mid_at : g_ph + g_p_at[P_MID] + mid_at;
+            const float *y = J->multi ? g_py[cd] + y_at : g_ph + g_p_at[P_Y] + y_at;
+            double ss = 0;
+            for (int i = 0; i < HID; i++) ss += (double)y[i] * (double)y[i];
+            const double w = J->weight[(size_t)t * TOP_K + (size_t)k], sc = w * w / (ss / HID + (double)RMS_EPS);
+            for (int i = 0; i < HID; i++) r->up[i] += (double)x[i] * (double)x[i];
+            for (int i = 0; i < EXPERT_FF; i++) {
+                const double m2 = (double)mid[i] * (double)mid[i];
+                r->down[i] += sc * m2;
+                r->plain[i] += m2;
+            }
+            r->count++;
+            r->wsum += w;
+        }
+    }
+}
+
+/* DS4_ERGO_IMATRIX_CONTINUE=1: the sums of an existing file are the start (a calibration in several runs) */
+static void imx_load(void) {
+    FILE *f = fopen(g_imx_path, "rb");
+    if (!f) { fprintf(stderr, "ds4-ergo: DS4_ERGO_IMATRIX_CONTINUE: no %s yet, starting from nothing\n", g_imx_path); return; }
+    uint8_t head[IMX_HEADER];
+    int32_t hv[6];
+    if (fread(head, 1, sizeof(head), f) != sizeof(head)) die("%s: too short", g_imx_path);
+    memcpy(hv, head + 8, sizeof(hv));
+    if (memcmp(head, "ERGOIMX1", 8) || hv[0] != 1 || hv[2] != N_LAYER || hv[3] != N_EXPERT || hv[4] != HID || hv[5] != EXPERT_FF)
+        die("%s is not an importance file of this model", g_imx_path);
+    memcpy(&g_imx_positions, head + 32, 8);
+    memcpy(&g_imx_requests, head + 40, 8);
+    uint8_t *b = xmalloc(IMX_RECORD);
+    for (size_t i = 0; i < (size_t)(N_LAYER - 1) * N_EXPERT; i++) {
+        imx_acc *r = &g_imx[i];
+        if (fread(b, 1, IMX_RECORD, f) != IMX_RECORD) die("%s: too short", g_imx_path);
+        memcpy(&r->count, b, 8);
+        memcpy(&r->wsum, b + 8, 8);
+        const float *v = (const float *)(b + 32);
+        for (int k = 0; k < IMX_UP; k++) r->up[k] = v[k];
+        for (int k = 0; k < IMX_DOWN; k++) r->down[k] = v[IMX_UP + k];
+        for (int k = 0; k < IMX_DOWN; k++) r->plain[k] = v[IMX_UP + IMX_DOWN + k];
+    }
+    free(b);
+    fclose(f);
+    fprintf(stderr, "ds4-ergo: DS4_ERGO_IMATRIX_CONTINUE: going on from %llu positions of %llu requests in %s\n",
+            (unsigned long long)g_imx_positions, (unsigned long long)g_imx_requests, g_imx_path);
+}
+
+static void imx_save(void) {
+    char tmp[4200];
+    snprintf(tmp, sizeof(tmp), "%.4000s.tmp", g_imx_path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) { fprintf(stderr, "ds4-ergo: DS4_ERGO_IMATRIX: cannot write %s: %s\n", tmp, strerror(errno)); return; }
+    uint8_t head[IMX_HEADER];
+    memset(head, 0, sizeof(head));
+    memcpy(head, "ERGOIMX1", 8);
+    const int32_t hv[6] = {1, IMX_FIRST, N_LAYER, N_EXPERT, HID, EXPERT_FF};
+    memcpy(head + 8, hv, sizeof(hv));
+    memcpy(head + 32, &g_imx_positions, 8);
+    memcpy(head + 40, &g_imx_requests, 8);
+    int ok = fwrite(head, 1, sizeof(head), f) == sizeof(head);
+    float *buf = xmalloc(IMX_RECORD);
+    for (size_t i = 0; ok && i < (size_t)(N_LAYER - 1) * N_EXPERT; i++) {
+        const imx_acc *r = &g_imx[i];
+        uint8_t *b = (uint8_t *)buf;
+        memset(b, 0, 32);
+        memcpy(b, &r->count, 8);
+        memcpy(b + 8, &r->wsum, 8);
+        float *v = (float *)(b + 32);
+        for (int k = 0; k < IMX_UP; k++) v[k] = (float)r->up[k];
+        for (int k = 0; k < IMX_DOWN; k++) v[IMX_UP + k] = (float)r->down[k];
+        for (int k = 0; k < IMX_DOWN; k++) v[IMX_UP + IMX_DOWN + k] = (float)r->plain[k];
+        ok = fwrite(b, 1, IMX_RECORD, f) == IMX_RECORD;
+    }
+    free(buf);
+    if (fclose(f) != 0 || !ok || rename(tmp, g_imx_path) != 0) { fprintf(stderr, "ds4-ergo: DS4_ERGO_IMATRIX: cannot write %s\n", g_imx_path); return; }
+    uint64_t reached = 0;
+    for (size_t i = 0; i < (size_t)(N_LAYER - 1) * N_EXPERT; i++) reached += g_imx[i].count > 0;
+    fprintf(stderr, "ds4-ergo: DS4_ERGO_IMATRIX: %llu positions of %llu requests written to %s; %llu of %d experts reached\n",
+            (unsigned long long)g_imx_positions, (unsigned long long)g_imx_requests, g_imx_path, (unsigned long long)reached, (N_LAYER - 1) * N_EXPERT);
+}
+
+/* ---- DS4_ERGO_LOGITS=PREFIX: every prompt position's next-token distribution, for comparing two models ----
+ * In the layer-at-a-time passes (not --draft's blocks): the output head for every position of the prompt (the same
+ * sums as the head of a generated token), and to PREFIX.lg a record each: the request (from 0), the position, its
+ * token, the prompt's next token (-1 for the last), the log of the sum of exp(logits), the next token's logit, and
+ * the LG_K largest logits with their ids, largest first (lowest id first among equals). With
+ * DS4_ERGO_LOGITS_REF=FILE (an earlier run's .lg on the same requests), PREFIX.kl gets a line for each position:
+ * request, position, token, KL(reference || this run) over the reference's LG_K most likely tokens and the rest as
+ * one, whether this run's most likely token is the reference's, and the negative log likelihood of the next token
+ * in this run and in the reference; the run's last lines sum them up. PREFIX.nll has a line for every position with
+ * a next token: request, position, token, next token, its negative log likelihood (log of the sum of exp(logits) in
+ * double, less its logit) and the most likely token. DS4_ERGO_LOGITS_LAST=N: only the last N positions of each
+ * request (the head is computed for no others). */
+enum { LG_K = 64 };
+typedef struct { int32_t request, pos, token, next; float lse, logit_next; int32_t top_id[LG_K]; float top_logit[LG_K]; } lg_rec;
+static FILE *g_lg, *g_lg_ref, *g_lg_kl, *g_lg_nllf;
+static int g_lg_on, g_lg_request;
+static int g_lg_last;                       /* DS4_ERGO_LOGITS_LAST=N: only a request's last N positions */
+static double g_lg_kl_sum, g_lg_nll, g_lg_nll_ref;
+static uint64_t g_lg_n, g_lg_top1, g_lg_n_next;
+static void block_heads(const model *m, const float *H, int n, int *best);
+
+typedef struct { const float *logits; lg_rec *rec; int n; double *lse; } lg_job;
+static void lg_run(void *p, size_t b, size_t e) {
+    const lg_job *J = p;
+    for (size_t t = b; t < e; t++) {
+        const float *l = J->logits + t * (size_t)VOCAB;
+        lg_rec *r = &J->rec[t];
+        float top = -INFINITY;
+        for (int i = 0; i < VOCAB; i++) if (l[i] > top) top = l[i];
+        double sum = 0;
+        for (int i = 0; i < VOCAB; i++) sum += exp((double)l[i] - (double)top);
+        J->lse[t] = (double)top + log(sum);
+        r->lse = (float)J->lse[t];
+        r->logit_next = r->next >= 0 ? l[r->next] : 0.0f;
+        int n = 0;                                      /* the LG_K largest, kept sorted: largest first, lower id first */
+        for (int i = 0; i < VOCAB; i++) {
+            if (n == LG_K && !(l[i] > r->top_logit[LG_K - 1])) continue;
+            int at = n < LG_K ? n++ : LG_K - 1;
+            while (at > 0 && l[i] > r->top_logit[at - 1]) { r->top_logit[at] = r->top_logit[at - 1]; r->top_id[at] = r->top_id[at - 1]; at--; }
+            r->top_logit[at] = l[i];
+            r->top_id[at] = i;
+        }
+    }
+}
+
+/* the n positions' streams after the last layer, H [n][HID], at positions pos0..; tokens their tokens */
+static void logits_dump(const model *m, const float *H, const int *tokens, int pos0, int n) {
+    static lg_rec rec[EG_MAX_TOK];
+    static double lse[EG_MAX_TOK];
+    for (int t0 = 0; t0 < n; t0 += EG_MAX_TOK) {
+        const int nt = n - t0 < EG_MAX_TOK ? n - t0 : EG_MAX_TOK;
+        int best[EG_MAX_TOK];
+        block_heads(m, H + (size_t)t0 * HID, nt, best);
+        for (int t = 0; t < nt; t++) {
+            memset(&rec[t], 0, sizeof(rec[t]));
+            rec[t].request = g_lg_request;
+            rec[t].pos = pos0 + t0 + t;
+            rec[t].token = tokens[t0 + t];
+            rec[t].next = t0 + t + 1 < n ? tokens[t0 + t + 1] : -1;
+        }
+        lg_job J = {g_bh + BL(0), rec, nt, lse};
+        parallel_for((size_t)nt, 1, lg_run, &J);
+        for (int t = 0; t < nt; t++) {
+            lg_rec *r = &rec[t];
+            if (fwrite(r, sizeof(*r), 1, g_lg) != 1) die("DS4_ERGO_LOGITS: cannot write");
+            /* the next token's negative log likelihood in double (the log of the sum of exp in double), and the most
+             * likely token (the lowest id among equal logits) */
+            if (r->next >= 0)
+                fprintf(g_lg_nllf, "%d %d %d %d %.9f %d\n", r->request, r->pos, r->token, r->next, lse[t] - (double)g_bh[BL(t) + (size_t)r->next], r->top_id[0]);
+            if (!g_lg_ref) continue;
+            lg_rec ref;
+            if (fread(&ref, sizeof(ref), 1, g_lg_ref) != 1) die("DS4_ERGO_LOGITS_REF: the reference ends before request %d position %d", r->request, r->pos);
+            if (ref.request != r->request || ref.pos != r->pos || ref.token != r->token)
+                die("DS4_ERGO_LOGITS_REF: the reference has request %d position %d token %d where this run has %d, %d, %d", ref.request, ref.pos, ref.token, r->request, r->pos, r->token);
+            const float *l = g_bh + BL(t);
+            double kl = 0, P = 0, Q = 0;
+            for (int i = 0; i < LG_K; i++) {
+                const double lp = (double)ref.top_logit[i] - (double)ref.lse, lq = (double)l[ref.top_id[i]] - (double)r->lse;
+                kl += exp(lp) * (lp - lq);
+                P += exp(lp);
+                Q += exp(lq);
+            }
+            const double rp = 1.0 - P > 1e-12 ? 1.0 - P : 0.0, rq = 1.0 - Q > 1e-12 ? 1.0 - Q : 1e-12;
+            if (rp > 0) kl += rp * log(rp / rq);
+            const int top1 = r->top_id[0] == ref.top_id[0];
+            g_lg_n++;
+            g_lg_kl_sum += kl;
+            g_lg_top1 += (uint64_t)top1;
+            double nll = 0, nll_ref = 0;
+            if (r->next >= 0) {
+                nll = (double)r->lse - (double)r->logit_next;
+                nll_ref = (double)ref.lse - (double)ref.logit_next;
+                g_lg_nll += nll;
+                g_lg_nll_ref += nll_ref;
+                g_lg_n_next++;
+            }
+            fprintf(g_lg_kl, "%d %d %d %.6g %d %.6g %.6g\n", r->request, r->pos, r->token, kl, top1, r->next >= 0 ? nll : NAN, r->next >= 0 ? nll_ref : NAN);
+        }
+    }
 }
 
 /* The same pass serves a block of --draft (a token and its drafts): H_out [n][HID] then receives every token's
@@ -1311,41 +1998,41 @@ static void prompt_by_layer(const model *m, state *st, const int *prompt, int po
             /* The experts in memory first, then each as it arrives. A launch takes up to EG_MAX_TOK products, of
              * one expert for several tokens or of several experts: what is ready goes together, and before a wait
              * for an expert that is still being read everything gathered so far is sent. */
-            size_t ex[EG_MAX_TOK], emid[EG_MAX_TOK], ey[EG_MAX_TOK];
-            int ee[EG_MAX_TOK], en = 0;
-            for (int pass = 0; pass < 2; pass++)
-                for (int j = 0; j < n_all; j++) {
-                    if (was_in[j] != (pass == 0) || first[j + 1] == first[j]) continue;
-                    if (pass && !experts_ready(j)) {
-                        if (en) experts_on(cs, il, en, ee, 1, ex, emid, ey);
-                        en = 0;
+            gather gt = {cs, il, 0, {0}, {0}, {0}, {0}};
+            if (g_dispatch_order < 0) { const char *e = getenv("DS4_ERGO_DISPATCH"); g_dispatch_order = e && !strcmp(e, "order"); }
+            for (int j = 0; j < n_all; j++)                 /* those in memory, in the list's order */
+                if (was_in[j] && first[j + 1] > first[j]) expert_users(&gt, all[j], pairs + first[j], first[j + 1] - first[j]);
+            int left[N_EXPERT], n_left = 0;
+            for (int j = 0; j < n_all; j++)
+                if (!was_in[j] && first[j + 1] > first[j]) left[n_left++] = j;
+            if (g_dispatch_order)                           /* --- DS4_ERGO_DISPATCH=order: in the list's order */
+                for (int i = 0; i < n_left; i++) {
+                    const int j = left[i];
+                    if (!experts_ready(j)) {
+                        gather_flush(&gt);
                         experts_wait_one(j);
+                        note_later(left + i + 1, n_left - i - 1);
                     }
-                    if (first[j + 1] - first[j] > 1 && !g_tp_both && g_expert_tok > 1) {
-                        /* several tokens use it: its weights are read once for up to 16 of them */
-                        for (int q = first[j]; q < first[j + 1]; q += g_expert_tok) {
-                            const int n_tok = first[j + 1] - q < g_expert_tok ? first[j + 1] - q : g_expert_tok;
-                            size_t tx[EG_EXPERT_TOK], tmid[EG_EXPERT_TOK], ty[EG_EXPERT_TOK];
-                            for (int i = 0; i < n_tok; i++) {
-                                const int t = pairs[q + i] / TOP_K, k = pairs[q + i] % TOP_K;
-                                tx[i] = AT(t, P_X);
-                                tmid[i] = AT(t, P_MID) + (size_t)k * EXPERT_FF;
-                                ty[i] = AT(t, P_Y) + (size_t)k * HID;
-                            }
-                            expert_tokens(il, all[j], n_tok, tx, tmid, ty);
-                        }
-                        continue;
+                    note_launch(j);
+                    expert_users(&gt, all[j], pairs + first[j], first[j + 1] - first[j]);
+                }
+            else
+                while (n_left) {                            /* each as soon as it is in its slab */
+                    int keep = 0, launched = 0;
+                    for (int i = 0; i < n_left; i++) {
+                        const int j = left[i];
+                        if (!experts_ready(j)) { left[keep++] = j; continue; }
+                        note_launch(j);
+                        expert_users(&gt, all[j], pairs + first[j], first[j + 1] - first[j]);
+                        launched++;
                     }
-                    for (int q = first[j]; q < first[j + 1]; q++) {     /* the tokens that use it */
-                        const int t = pairs[q] / TOP_K, k = pairs[q] % TOP_K;
-                        ee[en] = all[j];
-                        ex[en] = AT(t, P_X);
-                        emid[en] = AT(t, P_MID) + (size_t)k * EXPERT_FF;
-                        ey[en++] = AT(t, P_Y) + (size_t)k * HID;
-                        if (en == EG_MAX_TOK) { experts_on(cs, il, en, ee, 1, ex, emid, ey); en = 0; }
+                    n_left = keep;
+                    if (!launched) {                        /* what is gathered goes before the wait */
+                        gather_flush(&gt);
+                        experts_wait_any(left, n_left);
                     }
                 }
-            if (en) experts_on(cs, il, en, ee, 1, ex, emid, ey);
+            gather_flush(&gt);
             experts_end();
             SEG(PP_EXPERTS);
             get_all(cs, P_SH, wn, HID);
@@ -1353,11 +2040,22 @@ static void prompt_by_layer(const model *m, state *st, const int *prompt, int po
             else if (!g_tp_both)                            /* every card's outputs whole; each token takes its experts' from the right one */
                 for (int i = 0; i < cs.n; i++)
                     eg_get(g_card[cs.first + i].g, g_py[cs.first + i], g_card[cs.first + i].P + AT(0, P_Y), (size_t)wn * P_SIZE[P_Y] * sizeof(float));
+            if (g_imx && !later) {                          /* DS4_ERGO_IMATRIX: the experts' middles too */
+                if (cs.n == 1) get_all(cs, P_MID, wn, TOP_K * EXPERT_FF);
+                else
+                    for (int i = 0; i < cs.n; i++)
+                        eg_get(g_card[cs.first + i].g, g_pmid[cs.first + i], g_card[cs.first + i].P + AT(0, P_MID), (size_t)wn * P_SIZE[P_MID] * sizeof(float));
+            }
             cards_wait(cs, W_FFN);
             SEG(PP_AFTER);
             /* the layer's last window is through the cards: the next layer's experts may take any slab but their own */
             if (ahead && w0 + wn >= n && experts_ahead(m, il + 1, ahead_in)) ahead_layer = il + 1;
             SEG(PP_LIST);
+            if (g_imx && !later) {
+                imx_job J = {il, cs.n > 1, all, first, pairs, weight};
+                parallel_for((size_t)n_all, 1, imx_run, &J);
+                if (il == 1) g_imx_positions += (uint64_t)wn;
+            }
             CPU(C_COMBINE, tokens_stage(L, Hw, P, pick, weight, wn, 4, cs.n > 1 && !g_tp_both ? il : -1));
             SEG(PP_HOST);
             #undef SEG
@@ -1368,6 +2066,12 @@ static void prompt_by_layer(const model *m, state *st, const int *prompt, int po
     }
     if (h_last) memcpy(h_last, H + (size_t)(n - 1) * HID, HID * sizeof(float));
     if (H_out) memcpy(H_out, H, (size_t)n * HID * sizeof(float));
+    if (!later && g_imx) g_imx_requests++;
+    if (!later && g_lg_on) {
+        const int skip = g_lg_last > 0 && n > g_lg_last ? n - g_lg_last : 0;
+        logits_dump(m, H + (size_t)skip * HID, prompt + skip, pos0 + skip, n - skip);
+        g_lg_request++;
+    }
     if (D) {
         for (int t = 0; t < n; t++) {
             memcpy(D + ((size_t)t * rec + (size_t)g_n_layers) * HID, H + (size_t)t * HID, HID * sizeof(float));
@@ -1672,7 +2376,7 @@ static void card_load(card *c, const model *m) {
     }
     if (has_head) load_dense(c, D_HEAD, 0, m->head, VOCAB, HID);
     eg_free(c->g, tmp);
-    if (has_head && g_draft) {
+    if (has_head && (g_draft || g_lg_on)) {
         c->B = eg_alloc(c->g, ((size_t)DRAFT_ROWS * (HID + VOCAB)) * sizeof(float));
         if (!c->B) die("card %d has no room for a block's logits", c->id);
     }
@@ -1690,22 +2394,26 @@ static void card_pool(card *c, double experts_gib) {
         if (experts_gib > room) fprintf(stderr, "ds4-ergo: card %d has %.1f GiB free beside its weights: --experts-gib %.1f lowered to %.1f\n", c->id, (double)free_bytes / GIB, experts_gib, room);
         experts_gib = room;
     }
-    c->n_slabs = (int)(experts_gib * GIB / (double)EXPERT_BYTES);
+    c->n_slabs = (int)(experts_gib * GIB / (double)g_unit);
     if (c->n_slabs < 2 * TOP_K) die("card %d has room for %d experts beside its weights; a token needs %d of a layer at once", c->id, c->n_slabs, TOP_K);
     const int n_chunks = (c->n_slabs + SLABS_PER_CHUNK - 1) / SLABS_PER_CHUNK;
     c->chunk = xmalloc((size_t)n_chunks * sizeof(uint8_t *));
     for (int i = 0; i < n_chunks; i++) {
         const int slabs = i + 1 < n_chunks ? SLABS_PER_CHUNK : c->n_slabs - i * SLABS_PER_CHUNK;
-        c->chunk[i] = eg_alloc(c->g, (size_t)slabs * EXPERT_BYTES);
-        if (!c->chunk[i]) die("card %d refused memory for expert slabs after %.1f GiB of them", c->id, (double)i * SLABS_PER_CHUNK * EXPERT_BYTES / GIB);
+        c->chunk[i] = eg_alloc(c->g, (size_t)slabs * g_unit);
+        if (!c->chunk[i]) die("card %d refused memory for expert slabs after %.1f GiB of them", c->id, (double)i * SLABS_PER_CHUNK * g_unit / GIB);
     }
     c->slab_owner = xmalloc((size_t)c->n_slabs * sizeof(int32_t));
     c->slab_tick = calloc((size_t)c->n_slabs, sizeof(uint64_t));
-    if (!c->slab_tick) die("out of memory");
+    c->slab_units = calloc((size_t)c->n_slabs, 1);
+    c->slab_wait = calloc((size_t)c->n_slabs, sizeof(int));
+    c->slab_wait_tick = calloc((size_t)c->n_slabs, sizeof(uint64_t));
+    if (!c->slab_tick || !c->slab_units || !c->slab_wait || !c->slab_wait_tick) die("out of memory");
     fprintf(stderr, "ds4-ergo: card %d (%s): layers %d-%d%s%s, %.1f GiB of weights copied to it in %.1f s; room for %d experts (%.1f GiB)\n",
             c->id, eg_name(c->g), c->layer0, c->layer1 - 1, has_head ? " and the output head" : "",
             !g_tp ? "" : g_tp_own ? ", its share of every product's rows" : ", all rows of every product", (double)c->dense_bytes / GIB, c->load_s,
-            c->n_slabs, (double)c->n_slabs * EXPERT_BYTES / GIB);
+            c->n_slabs, (double)c->n_slabs * g_unit / GIB);
+    if (g_q2) fprintf(stderr, "ds4-ergo: card %d: the 2-bit variant: a slab is %.2f MiB; an expert of up to that takes one, a larger one two\n", c->id, (double)g_unit / 1048576.0);
 }
 
 /* a running hash of streams: two runs that print the same value computed the same numbers to the bit */
@@ -1835,6 +2543,30 @@ int main(int argc, char **argv) {
     if (g_n_layers < 1 || g_n_layers > N_LAYER) die("--layers is 1..%d", N_LAYER);
     if (dump && (serve || n_repeat != 1)) die("--dump is for one run: no --serve or --repeat");
     if (serve && (ids_text || check || n_repeat != 1 || ctx < 2)) die("--serve takes its prompts from standard input: no --ids, --check or --repeat; --ctx is at least 2");
+    if (getenv("DS4_ERGO_IMATRIX")) {
+        if (g_draft) die("DS4_ERGO_IMATRIX is not for --draft");
+        g_imx_path = getenv("DS4_ERGO_IMATRIX");
+        g_imx = calloc((size_t)(N_LAYER - 1) * N_EXPERT, sizeof(imx_acc));
+        if (!g_imx) die("out of memory for the importance sums");
+        if (getenv("DS4_ERGO_IMATRIX_CONTINUE")) imx_load();
+    }
+    if (getenv("DS4_ERGO_LOGITS")) {
+        char path[1300];
+        if (g_draft) die("DS4_ERGO_LOGITS is not for --draft");
+        snprintf(path, sizeof(path), "%s.lg", getenv("DS4_ERGO_LOGITS"));
+        if (!(g_lg = fopen(path, "wb"))) die("cannot write %s: %s", path, strerror(errno));
+        snprintf(path, sizeof(path), "%s.nll", getenv("DS4_ERGO_LOGITS"));
+        if (!(g_lg_nllf = fopen(path, "w"))) die("cannot write %s: %s", path, strerror(errno));
+        fprintf(g_lg_nllf, "request position token next nll most_likely\n");
+        if (getenv("DS4_ERGO_LOGITS_LAST")) g_lg_last = atoi(getenv("DS4_ERGO_LOGITS_LAST"));
+        if (getenv("DS4_ERGO_LOGITS_REF")) {
+            if (!(g_lg_ref = fopen(getenv("DS4_ERGO_LOGITS_REF"), "rb"))) die("cannot read %s: %s", getenv("DS4_ERGO_LOGITS_REF"), strerror(errno));
+            snprintf(path, sizeof(path), "%s.kl", getenv("DS4_ERGO_LOGITS"));
+            if (!(g_lg_kl = fopen(path, "w"))) die("cannot write %s: %s", path, strerror(errno));
+            fprintf(g_lg_kl, "request position token kl top1_same nll nll_reference\n");
+        }
+        g_lg_on = 1;
+    }
     int *prompt = NULL;
     int n_prompt = ids_text ? parse_ids(ids_text, &prompt) : 0;
     if (!n_prompt && !serve) die("--ids is empty");
@@ -1865,10 +2597,17 @@ int main(int argc, char **argv) {
 
     double t0 = now_s();
     g_layers_needed = g_n_layers;
+    {                                       /* the 2-bit variant: MODEL_DIR/experts/index.json */
+        char path[1400];
+        snprintf(path, sizeof(path), "%s/experts/index.json", dir);
+        g_q2 = g_experts_elsewhere = access(path, R_OK) == 0;
+        if (g_q2 && g_tp_both) die("--tp-experts both is not for the 2-bit variant");
+    }
     open_shards(dir);
     static model m;
     load_model(&m);
     g_model = &m;
+    experts_setup(&m, dir);
     g_fd_on[0] = xmalloc((size_t)g_n_shards * sizeof(int));
     g_fd_cached = xmalloc((size_t)g_n_shards * sizeof(int));
     for (int i = 0; i < g_n_shards; i++) {
@@ -1890,7 +2629,7 @@ int main(int argc, char **argv) {
             char path[2300];
             const char *name = strrchr(g_shards[i].path, '/');
             struct stat st2;
-            snprintf(path, sizeof(path), "%s%s", mirror[k], name ? name : g_shards[i].path);
+            snprintf(path, sizeof(path), "%s%s%s", mirror[k], i >= g_n_model_shards ? "/experts" : "", name ? name : g_shards[i].path);
             fds[i] = open(path, O_RDONLY | O_DIRECT);
             if (fds[i] >= 0 && (fstat(fds[i], &st2) != 0 || (uint64_t)st2.st_size != g_shards[i].size)) { close(fds[i]); fds[i] = -1; }
             if (fds[i] >= 0) found++;
@@ -1949,6 +2688,7 @@ int main(int argc, char **argv) {
         g_host_owner = xmalloc((size_t)g_n_host * sizeof(int32_t));
         g_host_tick = calloc((size_t)g_n_host, sizeof(uint64_t));
         g_host_claimed = calloc((size_t)g_n_host, sizeof(uint64_t));
+        g_host_wanted = calloc((size_t)g_n_host, sizeof(uint64_t));
         if (!g_host_tick || !g_host_claimed) die("out of memory");
         for (int i = 0; i < g_n_host; i++) g_host_owner[i] = -1;
     }
@@ -1979,7 +2719,7 @@ int main(int argc, char **argv) {
         g_locked += (size_t)DSS_TOTAL * sizeof(float);
         fprintf(stderr, "ds4-ergo: the drafter is on card %d\n", g_card[at].id);
     }
-    if (g_draft) g_bh = locked_alloc((size_t)DRAFT_ROWS * (HID + VOCAB) * sizeof(float));
+    if (g_draft || g_lg_on) g_bh = locked_alloc((size_t)DRAFT_ROWS * (HID + VOCAB) * sizeof(float));
     if (g_attn_card) {
         const size_t kv = (size_t)n_ctx * N_KV_HEAD * HEAD_DIM * 2, heads = (size_t)ATTN_BATCH * N_HEAD * HEAD_DIM * sizeof(float);
         const size_t scores = (size_t)ATTN_BATCH * N_HEAD * (size_t)n_ctx * sizeof(float);
@@ -2101,7 +2841,7 @@ int main(int argc, char **argv) {
         for (int pass = 0; pass < n_repeat && !g_stop; pass++) {
             int next = -1;
             double gen_time = 0, gen_gpu = 0, gen_read = 0, prompt_time = 0;
-            uint64_t gen_bytes = 0, gen_hits = 0, gen_misses = 0, prompt_misses = g_misses;
+            uint64_t gen_bytes = 0, gen_hits = 0, gen_misses = 0, prompt_misses = g_misses, prompt_bytes = g_bytes_read;
             n_generated = 0;
             g_stream_hash = 1469598103934665603ull;
             int follow_next = -1, f_differ = 0;
@@ -2116,7 +2856,7 @@ int main(int argc, char **argv) {
                 prompt_time = now_s() - t1;
                 if (!quiet)
                     fprintf(stderr, "ds4-ergo: the prompt's %d tokens, a layer at a time: %.2f s (GPU %.2f, reading %.2f: %llu experts, %.1f GiB)\n", n_prompt - kept, prompt_time,
-                            g_t_gpu - gpu1, g_t_read - read1, (unsigned long long)(g_misses - prompt_misses), (double)(g_misses - prompt_misses) * EXPERT_BYTES / GIB);
+                            g_t_gpu - gpu1, g_t_read - read1, (unsigned long long)(g_misses - prompt_misses), (double)(g_bytes_read - prompt_bytes) / GIB);
             }
             for (int pos = by_layer ? n_prompt - 1 : kept; pos < n_prompt + n_gen - 1 && !g_stop; pos++) {
                 const int token = pos < n_prompt ? prompt[pos] : next;
@@ -2297,12 +3037,17 @@ int main(int argc, char **argv) {
         memcpy(have, prompt, (size_t)n_prompt * sizeof(int));
         for (int i = 0; i + 1 < n_generated; i++) have[n_prompt + i] = generated[i];
         if (serve) { printf("end\n"); fflush(stdout); }
+        if (g_imx && serve && request % 4 == 3) imx_save();
+        if (g_lg) { fflush(g_lg); fflush(g_lg_nllf); }
+        if (g_lg_kl) fflush(g_lg_kl);
     }
     if (g_dump && fclose(g_dump) != 0) die("--dump: cannot write");
     int distinct = 0;
-    for (int i = 0; i < N_LAYER * N_EXPERT; i++) distinct += st.expert_seen[i];
+    double distinct_bytes = 0;
+    for (int i = 0; i < N_LAYER * N_EXPERT; i++)
+        if (st.expert_seen[i]) { distinct++; distinct_bytes += g_x[i / N_EXPERT][i % N_EXPERT].bytes; }
     fprintf(stderr, "ds4-ergo: %d different experts used (%.1f GiB); %llu read from disk, %llu gave up their slab\n", distinct,
-            (double)distinct * EXPERT_BYTES / GIB, (unsigned long long)g_misses, (unsigned long long)g_evictions);
+            distinct_bytes / GIB, (unsigned long long)g_misses, (unsigned long long)g_evictions);
     if (g_n_host)
         fprintf(stderr, "ds4-ergo: host memory: %llu experts copied back to it from the cards, %llu came from it without a read\n",
                 (unsigned long long)g_host_kept, (unsigned long long)g_host_hits);
@@ -2313,6 +3058,16 @@ int main(int argc, char **argv) {
         fprintf(stderr, "ds4-ergo: %.1f GiB read at %.1f GiB/s (from a list of reads given to its last piece read)", g_rd.read_bytes / GIB, g_rd.read_bytes / GIB / g_rd.read_s);
         if (g_rd.up_s > 0) fprintf(stderr, "; experts from host memory copied to the cards at %.1f GiB/s of their threads' time", g_rd.up_bytes / GIB / g_rd.up_s);
         if (g_rd.down_s > 0) fprintf(stderr, ", copied back to host memory at %.1f GiB/s", g_rd.down_bytes / GIB / g_rd.down_s);
+        fputc('\n', stderr);
+    }
+    if (getenv("DS4_ERGO_READ_STATS") && g_dx.experts) {
+        fprintf(stderr, "ds4-ergo: experts' way (%s): %llu read or from host memory; planning and victim scans %.2f s; the dispatcher waited %llu times, %.2f s on the drive "
+                "and %.2f s for copies to complete; last piece read to copy complete %.3f ms on average (at most %.2f), then to its first launch %.3f ms (at most %.2f)",
+                g_dispatch_order ? "launched in the router's order" : "launched as they land", (unsigned long long)g_dx.experts, g_dx.plan_s, (unsigned long long)g_dx.waits,
+                g_dx.drive_s, g_dx.copy_wait_s, 1e3 * g_dx.copy_s / (double)g_dx.experts, 1e3 * g_dx.copy_max, 1e3 * g_dx.launch_s / (double)g_dx.experts, 1e3 * g_dx.launch_max);
+        if (g_dispatch_order) fprintf(stderr, "; a later expert was ready when a wait for an earlier one ended %llu times (%.3f s of their waits in all)", (unsigned long long)g_dx.later_ready, g_dx.later_ready_s);
+        if (g_n_host) fprintf(stderr, "; host-tier entries the list itself asked for were the worst victim %llu times (%s)", (unsigned long long)g_dx.host_victims,
+                              g_host_protect ? "kept: another entry went" : "DS4_ERGO_HOST_PROTECT=0: read again from the drive");
         fputc('\n', stderr);
     }
     if (g_n_drives > 1) {
@@ -2339,6 +3094,18 @@ int main(int argc, char **argv) {
         fprintf(stderr, "ds4-ergo: --read-cache: %.1f GiB of the experts read were in the file cache, %.1f GiB came from the drive into it\n",
                 (double)g_cache_hit_bytes / GIB, (double)g_cache_miss_bytes / GIB);
     if (pool_save_to) pool_save(pool_save_to);
+    if (g_imx) imx_save();
+    if (g_lg) {
+        if (fclose(g_lg) != 0 || fclose(g_lg_nllf) != 0) die("DS4_ERGO_LOGITS: cannot write");
+        fprintf(stderr, "ds4-ergo: DS4_ERGO_LOGITS: %d requests written to %s.lg\n", g_lg_request, getenv("DS4_ERGO_LOGITS"));
+        if (g_lg_kl) {
+            fclose(g_lg_kl);
+            fprintf(stderr, "ds4-ergo: against %s: %llu positions, mean KL %.5f, the same most likely token at %.2f %%; perplexity %.4f, the reference's %.4f (%llu next tokens)\n",
+                    getenv("DS4_ERGO_LOGITS_REF"), (unsigned long long)g_lg_n, g_lg_n ? g_lg_kl_sum / (double)g_lg_n : 0.0,
+                    g_lg_n ? 100.0 * (double)g_lg_top1 / (double)g_lg_n : 0.0, g_lg_n_next ? exp(g_lg_nll / (double)g_lg_n_next) : 0.0,
+                    g_lg_n_next ? exp(g_lg_nll_ref / (double)g_lg_n_next) : 0.0, (unsigned long long)g_lg_n_next);
+        }
+    }
     if (g_asks) fclose(g_asks);
     if (check) fprintf(stderr, "ds4-ergo: furthest from the reference over the run: %.2g of the largest value\n", worst_check);
     for (int i = 0; i < n_generated && !stream && !serve; i++) printf("%s%d", i ? "," : "", generated[i]);
