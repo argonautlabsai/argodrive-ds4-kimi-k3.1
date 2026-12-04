@@ -544,6 +544,41 @@ int ds4_gpu_pair_wait_next(uint32_t slot);
 int ds4_gpu_pair_send(uint32_t slot,
                       ds4_gpu_tensor *dst0, uint64_t dst0_off, const ds4_gpu_tensor *src0, uint64_t src0_off, uint64_t bytes0,
                       ds4_gpu_tensor *dst1, uint64_t dst1_off, const ds4_gpu_tensor *src1, uint64_t src1_off, uint64_t bytes1);
+/* Qwen 4 full tensor parallelism (DS4_QWEN4_FULL_TP=1, ds4_qwen4_ftp.cuh): each card holds only the weights it computes
+ * and is fed by its own host thread; finished pieces cross by the sending card's kernels through the peer mapping and
+ * a counter slot, which the receiving card's queue waits for (_wait). Every call acts on the current card. */
+int ds4_gpu_ftp_init(void);
+int ds4_gpu_ftp_failed(void);
+int ds4_gpu_ftp_stats(int card, uint64_t out[4]);
+int ds4_gpu_ftp_wait(uint32_t slot);
+int ds4_gpu_ftp_push_rows(uint32_t slot, const ds4_gpu_tensor *src, uint64_t src_off, uint32_t src_stride,
+        ds4_gpu_tensor *dst_local, ds4_gpu_tensor *dst_peer, uint64_t dst_off, uint32_t dst_stride, uint32_t rows,
+        uint32_t nseg, const uint32_t *src_col, const uint32_t *dst_col, const uint32_t *len);
+int ds4_gpu_ftp_push_moe(uint32_t slot, const ds4_gpu_tensor *part, ds4_gpu_tensor *peer_part_in,
+        const ds4_gpu_tensor *sel_loc, uint32_t T, uint32_t NS, uint32_t stride, uint32_t E,
+        const ds4_gpu_tensor *sh, ds4_gpu_tensor *peer_sh);
+int ds4_gpu_ftp_localize(ds4_gpu_tensor *out, const ds4_gpu_tensor *sel, uint32_t n, uint32_t e0, uint32_t e1);
+int ds4_gpu_ftp_gdn_out_push(uint32_t slot, const ds4_gpu_tensor *out, const ds4_gpu_tensor *z,
+        const void *map, uint64_t size, uint64_t off, uint32_t T, uint32_t H, uint32_t D, float eps,
+        ds4_gpu_tensor *full_local, ds4_gpu_tensor *full_peer, uint32_t VF, uint32_t KF, uint32_t nk, uint32_t k0);
+int ds4_gpu_ftp_moe_reduce(uint32_t slot, ds4_gpu_tensor *out, ds4_gpu_tensor *R, const ds4_gpu_tensor *inj,
+        const ds4_gpu_tensor *part, const ds4_gpu_tensor *part_in, const ds4_gpu_tensor *sel_loc,
+        const ds4_gpu_tensor *weights, const ds4_gpu_tensor *sg, const ds4_gpu_tensor *sh,
+        uint32_t T, uint32_t NS, uint32_t stride, uint32_t D, uint32_t hc);
+int ds4_gpu_ftp_conv_tensor(ds4_gpu_tensor *qkv, ds4_gpu_tensor *hist, const void *map, uint64_t size,
+        uint64_t co, uint32_t T, uint32_t C, uint32_t CK, ds4_gpu_tensor *snap, uint32_t st, ds4_gpu_tensor *snap2,
+        uint32_t st2);
+int ds4_gpu_ftp_gdn_prep_tensor(ds4_gpu_tensor *qkv, ds4_gpu_tensor *a, ds4_gpu_tensor *b,
+        const ds4_gpu_tensor *af, const ds4_gpu_tensor *bf, const void *map, uint64_t size, uint64_t ao, uint64_t bo,
+        uint32_t T, uint32_t Hk, uint32_t Hv, uint32_t D, uint32_t HvF, uint32_t KF, uint32_t k0);
+int ds4_gpu_ftp_dense_wide_tensor(ds4_gpu_tensor *wide, const ds4_gpu_tensor *x, const void *map,
+        uint64_t size, uint64_t off, uint32_t type, uint32_t T, uint32_t K, uint32_t M, uint32_t nseg,
+        const uint32_t *g0, const uint32_t *len);
+int ds4_gpu_ftp_argmax_rows(ds4_gpu_tensor *ids, ds4_gpu_tensor *scratch, const ds4_gpu_tensor *logits,
+        uint64_t logit_off, uint32_t ld, uint32_t N, uint32_t T, uint32_t base, ds4_gpu_tensor *pairs,
+        ds4_gpu_tensor *peer_pairs, uint32_t slot, int32_t *host_out);
+int ds4_gpu_ftp_install_packed(int tier, uint64_t key, uint32_t n_parts, const uint64_t *offs,
+        const uint64_t *bytes, uint64_t *installed);
 /* both cards' streams wait for each other's work queued so far */
 int ds4_gpu_tp2_barrier(void);
 /* the card to_tier waits for the work queued so far on from_tier */

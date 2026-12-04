@@ -205,7 +205,7 @@ static unsigned hc_norm_late(unsigned T) { return T == 1; }
  * every choice is then made for that width, and each kernel computes a row
  * the same way at any row count, so every row rounds as in the plain batch.
  * 0: the row count. */
-static unsigned g_select_rows;
+static thread_local unsigned g_select_rows;   /* per host thread: two cards may be fed by two threads */
 static unsigned select_rows(unsigned T) { return g_select_rows ? g_select_rows : T; }
 
 /* Two cards, one token on both (ds4.c qwen4_tpd_rows): a card computes a row range of a product, passed as a weight
@@ -214,7 +214,7 @@ static unsigned select_rows(unsigned T) { return g_select_rows ? g_select_rows :
  * product: ds4_gpu_qwen4_dense_mm_rows_tensor sets g_select_m to the whole product's rows for its one call. Every
  * kernel computes a row from that row's weights alone, so a range then equals the same rows of the whole product.
  * 0: the row count of the call. */
-static unsigned g_select_m;
+static thread_local unsigned g_select_m;
 static unsigned select_m(unsigned M) { return g_select_m ? g_select_m : M; }
 
 /* Two cards (ours): cudaFuncSetAttribute applies to the current device only, so a kernel's shared-memory opt-in is
@@ -4709,10 +4709,16 @@ static void qwen4_bf16_cache_release(void) {
     g_qwen_bf16.clear();
 }
 
+/* Full TP: two host threads, one per card, share the map. The lock guards the map only: a conversion drains its
+ * card's queue, which may hold for the other card's hand-over, and that card's thread must not wait for this one. */
+static std::mutex g_qwen_bf16_lock;
 static const char *bf16_copy(const char *w, uint64_t n) {
     if ((n & 1) || ((uintptr_t)w & 7)) return NULL;
-    const auto it = g_qwen_bf16.find(w);
-    if (it != g_qwen_bf16.end()) return it->second.n == n ? it->second.dst : NULL;
+    {
+        std::lock_guard<std::mutex> hold(g_qwen_bf16_lock);
+        const auto it = g_qwen_bf16.find(w);
+        if (it != g_qwen_bf16.end()) return it->second.n == n ? it->second.dst : NULL;
+    }
     if (g_decode_graph_capturing) return NULL;
     const cudaStream_t stream = cuda_decode_stream();
     char *dst = NULL;
@@ -4729,7 +4735,8 @@ static const char *bf16_copy(const char *w, uint64_t n) {
     }
     (void)cudaGetLastError();
     if (inexact && dst) { (void)cudaFree(dst); dst = NULL; }
-    g_qwen_bf16[w] = {n, dst};
+    std::lock_guard<std::mutex> hold(g_qwen_bf16_lock);
+    g_qwen_bf16[w] = {n, dst};   /* keys are one card's own weight addresses: no other thread converts this one */
     return dst;
 }
 

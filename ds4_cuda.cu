@@ -6159,7 +6159,10 @@ extern "C" int ds4_gpu_device_cache_tensors(int device_id,
         char *old_base = (char *)c.base;
         char *grown    = (char *)new_base;
         for (size_t k = 0; k < g_cache_ranges.size(); k++) {
-            if (g_cache_ranges[k].device_id == device_id) {
+            /* only the entries in the slab (Qwen full TP keeps its packed shards in allocations of their own) */
+            if (g_cache_ranges[k].device_id == device_id &&
+                (char *)g_cache_ranges[k].device_ptr >= old_base &&
+                (char *)g_cache_ranges[k].device_ptr < old_base + c.bytes) {
                 g_cache_ranges[k].device_ptr =
                     grown + ((char *)g_cache_ranges[k].device_ptr - old_base);
             }
@@ -41214,12 +41217,13 @@ extern "C" int ds4_gpu_tp_big_gate_wait(uint64_t seq) {
  * keeps the kernel's early start behind its predecessor (a plain wait kernel in between ends that overlap: 3.5 us on
  * every GDN output norm, measured). ds4_gpu_pair_wait_next arms it; a kernel that cannot hold, or any other mark,
  * first turns it back into the wait kernel (pair_hold_flush), so an armed wait is never lost. */
-static const uint32_t *g_pair_hold_flag;   /* NULL: nothing armed */
-static uint32_t g_pair_hold_seq;
+static thread_local const uint32_t *g_pair_hold_flag;   /* NULL: nothing armed (per host thread: full TP feeds each card from its own) */
+static thread_local uint32_t g_pair_hold_seq;
 static uint32_t *g_pair_dead;              /* page-locked, mapped: nonzero once a wait gave up */
 static int pair_hold_flush(void);
 
 #include "ds4_qwen4_cuda.cuh"
+#include "ds4_qwen4_ftp.cuh"
 
 /* Side region: work encoded between ds4_gpu_side_begin() and
  * ds4_gpu_side_end() is ordered after everything already queued on the main

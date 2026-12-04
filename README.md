@@ -14,7 +14,10 @@ weight-preparation tools. It is a source release: model weights, drivers and bui
 Qwen3.8-Flash-Next, from llama.cpp's 4-bit file with its values unchanged, in a new `--exact` mode (FP32-accurate
 prompt pass and generation). One RTX PRO 6000 generates 204–209 tok/s and two 229–231, up to 741 with the drafters
 when the answer copies the prompt; llama.cpp on the same file and cards does 191 and 188. A MacBook Pro M5 Max
-generates 105 tok/s (llama.cpp 97.7), 247 with the drafters. [Results](#results), [how to run it](tools/qwen4/README.md).
+generates 105 tok/s (llama.cpp 97.7), 247 with the drafters. **Full tensor parallelism** (added the same evening): each
+card holds only its own heads and experts, 10.8 GiB of weights, so the model also runs on two 24 GB cards, with the same
+output bit for bit; 226 tok/s on two RTX PRO 6000, 319 with MTP. [Results](#results), [how to run it](tools/qwen4/README.md),
+[full tensor parallelism](tools/qwen4/README.md#full-tensor-parallelism).
 
 **New on 3 December 2026: Amazon Ergo (1.1T parameters) on a MacBook Pro and on two RTX PRO 6000.** Our engine runs
 the released 583 GiB 4-bit files as they are, with the experts read from NVMe as the router picks them. On two RTX PRO
