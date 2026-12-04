@@ -23,16 +23,17 @@ choice. How this was checked is in [Exactness](#exactness).
 
 Two RTX PRO 6000 Blackwell Max-Q (96 GB each), PCIe 5.0 x16 each, peer access, no NVLink; a VM with 32 vCPUs and
 83 GiB of RAM; the model on an NVMe array. `ds4` command line, greedy (`--temp 0`), `--ctx 32768`, one chat, default
-settings, a fresh process for every run. Tokens per second of generation only: the median of three runs, with the
-three runs in brackets. The nine runs of a test (three card modes, three runs each) all produced the same answer text.
+settings, a fresh process for every run. Tokens per second of generation only, the median of three runs; every run
+is in the [runs file](https://argonautlabs.ai/research/qwen38-2026-12-02.json). The nine runs of a test (three card
+modes, three runs each) all produced the same answer text.
 
 | test | one card | layer split | both cards | both / one |
 |---|---|---|---|---|
-| code rewrite (2,863 tokens, thinking off), MTP + lookup | 318.3 (317.4 / 318.4 / 318.3) | 338.0 (338.7 / 337.8 / 338.0) | **475.7** (474.9 / 475.7 / 476.3) | 1.49 |
-| code rewrite, MTP | 212.4 (212.9 / 212.4 / 212.1) | 229.7 (229.8 / 229.7 / 229.7) | **262.6** (262.6 / 262.9 / 261.5) | 1.24 |
-| code rewrite, no drafting | 143.6 (144.1 / 143.6 / 143.5) | 154.5 (154.5 / 154.4 / 154.5) | **173.0** (173.1 / 173.0 / 173.0) | 1.20 |
-| prose summary (23,936-token prompt, 512 tokens), MTP | 163.9 (164.0 / 163.9 / 163.8) | 177.7 (177.8 / 177.7 / 177.7) | **202.8** (203.1 / 202.8 / 197.8) | 1.24 |
-| prose summary, no drafting | 143.8 (142.7 / 144.0 / 143.8) | 153.0 (152.9 / 153.2 / 153.0) | **171.7** (170.2 / 171.7 / 171.8) | 1.19 |
+| code rewrite (2,863 tokens, thinking off), MTP + lookup | 318 | 338 | **476** | 1.49 |
+| code rewrite, MTP | 212 | 230 | **263** | 1.24 |
+| code rewrite, no drafting | 144 | 155 | **173** | 1.20 |
+| prose summary (23,936-token prompt, 512 tokens), MTP | 164 | 178 | **203** | 1.24 |
+| prose summary, no drafting | 144 | 153 | **172** | 1.19 |
 
 The code rewrite asks for a source file back with one identifier renamed, so most of the answer is a copy of the
 prompt and the lookup drafter keeps 96.9–97.7 % of what it drafts. The prose summary has little to copy; there the MTP
@@ -44,8 +45,9 @@ same day: a longer code rewrite (9,009 tokens) with MTP + lookup 415–427 on bo
 
 | prompt | one card | layer split | both cards |
 |---|---|---|---|
-| 23,936 tokens, `ds4`, the six prose runs above of each mode (2 December): median (range) | 5,136 (5,117–5,193) | **7,492** (7,480–7,503) | 7,460 (7,434–7,468) |
+| 23,936 tokens, `ds4`, the six prose runs above of each mode (2 December), median | 5,136 | **7,492** | 7,460 |
 | the same prompt with its n-gram rows not in the machine's memory, single runs | not measured | not measured | 6,030–6,090 |
+| the same prompt with the pairs following each other without a wait (evening build, three runs) | – | – | 7,741 |
 | 30,000 tokens (two pairs of chunks), `ds4-bench` | 5,089 | – | 8,963 |
 | 16,384 tokens of text not read before, `ds4-bench` (1 December) | 5,184–5,202 | 6,761–6,794 | 8,080–8,287 |
 
@@ -55,6 +57,20 @@ machine still holds those rows in memory and a chunk's rows take 0.04 s; a promp
 not until the afternoon of 2 December: the rows of a pair of chunks were read before either card started, so the
 same prompt took 4.6 to 5.0 s (4,800–5,200 tok/s) whenever its rows had left memory, against 3.5 s when they had not.
 The second row is with the pass as it is now (see "The prompt pass" below).
+
+**Long context** (2 December, single runs; the text is the novel followed by the engine's own sources). The native
+context is 262,144 tokens; beyond it `DS4_QWEN4_YARN_FACTOR=2` or `4` is needed, as upstream describes. A token of
+context takes 42 KB on each card with both cards on every token, so that mode holds about 480,000 tokens; the layer
+split holds a million.
+
+| context | mode | prompt pass tok/s | decode tok/s, no drafter | with MTP | memory used a card |
+|---|---|---|---|---|---|
+| 100,000 | both cards | 9,400–9,700 | – | – | 82 GB |
+| 250,000 | both cards | 9,500–9,800 | 162–167 | 181 | 88 GB |
+| 440,000 (YaRN ×2) | both cards | 9,804 | – | – | 96 GB |
+| 250,000 | layer split | 9,601 | – | – | 48–49 GB |
+| 828,000 (YaRN ×4) | layer split | 9,244 | 137 | 160 | 67–70 GB |
+| 1,000,000 (YaRN ×4) | layer split | 9,226 | 137 | – | 66–69 GB |
 
 **Experts streamed from the drive** (code rewrite, no drafting, a cold start, 2 December):
 
@@ -178,8 +194,18 @@ Two things used to hold the cards in a pair, and a per-layer timeline of each ca
   rows: 6 ms in all), and the receiver orders itself by the marks it already waited for. A pair then takes 1.70 s
   where one chunk alone takes 1.57 s.
 
-`DS4_QWEN4_TP_ROWS_AHEAD=0`, `DS4_QWEN4_TP_STAGE_EARLY=0` and `DS4_QWEN4_TP_PUSH_KERNEL=0` give the earlier behaviour
-back one at a time. Prompts of up to 8,192 tokens are one chunk and still run on one card.
+- *The wait between pairs* (2 December, evening). The first card finishes its chunk about 100 ms before the second,
+  and the next pair was only staged once both were done. Now the pass waits for the first card alone and starts its
+  next chunk, which waits layer by layer for the second card's mark of the chunk before it (a pair's second chunk
+  marks its layers too); the second card is waited for when its own next chunk is staged. A last single chunk follows
+  the same way. Three runs each, with and without: 24,000 tokens 7,622 against 7,404 tok/s, 30,000 tokens 9,182
+  against 8,930, 100,000 tokens 9,714 against 9,404; single runs: 250,000 tokens 9,613–9,734 against 9,458–9,505,
+  440,000 tokens 9,683 against 9,494. Not with the predictor (its cold preparation needs both cards after every
+  pair), and only where the caller's progress callback does not read the session
+  (`ds4_session_set_prefill_pipeline`: the command-line tool and the benchmark; the server keeps the wait).
+
+`DS4_QWEN4_TP_ROWS_AHEAD=0`, `DS4_QWEN4_TP_STAGE_EARLY=0`, `DS4_QWEN4_TP_PUSH_KERNEL=0` and `DS4_QWEN4_TP_PIPE=0` give
+the earlier behaviour back one at a time. Prompts of up to 8,192 tokens are one chunk and still run on one card.
 
 Where the time is now (both cards): on a plain token the first card is 96 % busy and the helper about a third; in a
 16-row lookup block the first card is 97 % busy and the helper 56 %. A token's layers are a chain and the state lives
@@ -234,6 +260,68 @@ while the dense matrices are read once for all rows. On both cards a block of fo
 reading the dense matrices as well. A drafter that keeps 2.8 tokens a block would give at most 263 tok/s on prose
 before its own time, against 203 with MTP today.
 
+### Where a block's time goes
+
+`DS4_QWEN4_BLOCK_TRACE=1` puts timed points in each card's queue and prints the mean card time of every stage. Short
+context, milliseconds a forward, 2 December. A forward that is not divided:
+
+| stage | a plain token, one card | a plain token, both cards | two rows, one card | four rows, one card |
+|---|---|---|---|---|
+| mixers (both sides of every layer) | 1.77 | 1.73 | 2.00 | 3.03 |
+| GDN and attention blocks | 2.78 | 2.47 | 3.43 | 4.81 |
+| experts | 1.90 | 1.66 | 3.05 | 5.84 |
+| output mixer, head, first choices | 0.46 | 0.23 | 0.51 | 0.62 |
+| all | 6.98 | 6.17 | 9.09 | 14.42 |
+
+A four-row block divided two rows a card:
+
+| stage | first card | helper |
+|---|---|---|
+| its rows' attention-side mixer and projections | 2.19 | 2.39 (with the sends) |
+| waiting for the other card | 0.89 | 2.22 |
+| the part that carries state, all four rows | 1.79 | – |
+| output projection (first card: with the send) | 1.31 | 0.97 |
+| FFN-side mixer | 0.88 | 0.85 |
+| experts | 2.82 | 2.88 |
+| output mixer, head, first choices | 0.53 | 0.51 |
+| all | 10.79 | 10.34 |
+
+On one card a row past the first costs 2.5 ms: 1.3 ms for its own experts, and the rest because rows that must round
+like single-token steps go through the dense kernels in sub-batches of two. Divided, each card carries two rows at
+about the two-row cost of one card; the first card stands 0.9 ms waiting for the helper's rows and the helper 2.2 ms
+waiting for the part that carries state. The points cost about a millisecond a block themselves, so the figures
+compare stages; the block time without them is in the table above.
+
+### A draft that is turned down
+
+A block used to keep a copy of the state at its start, and a turned-down draft sent it back there to run the kept
+rows again. The recurrent kernels can write their state after a given row while the block runs (an MTP verify step
+does that for its first two rows), so a block now takes those two snapshots itself: with one or two rows kept the
+state after that row is swapped in at no cost, and with more only the kept rows past the second run again. The copy of
+the block's start is no longer made, which pays for the snapshots. With the predictor a rejection past the second
+kept row still returns to the block's start, because the predictor's own cache can follow the rows only from there.
+`DS4_QWEN4_BLOCK_ROW_SNAPS=0` gives the earlier behaviour.
+
+The oracle can make drafts wrong on purpose (`DS4_QWEN4_ORACLE_REJECT=k` or `cycle`) or replay a list of drafts
+kept a cycle (`DS4_QWEN4_ORACLE_KEPT=file`), so the way back is timed and checked too. With a rejection at every
+position in turn the answers equal plain decoding at 2, 3, 4, 8 and 16 rows, on one card, on both and with the
+layer split. Both cards, four rows, a draft wrong in three cycles of four: 11.7 ms a cycle against 16.1.
+
+Replaying, cycle by cycle, what the DFlash2 drafter's drafts would have kept (counted offline on plain greedy
+transcripts of this file, `DS4_QWEN4_FEAT_DUMP`), four rows, both cards, the drafter's own time not included:
+
+| answer | tokens a cycle | ms a cycle | before | MTP on the same prompt, tok/s |
+|---|---|---|---|---|
+| a Python function | 3.60 | 10.5 | 11.7 | 258–263 |
+| a Python class with tests | 3.57 | 10.6 | 11.7 | 272 |
+| a Rust function | 3.41 | 10.6 | – | 260 |
+| a worked sum | 3.50 | 10.9 | 12.2 | 249 |
+| two more worked sums | 3.32, 3.52 | 10.9, 10.8 | – | 247, 265 |
+
+A drafter that costs 1.5 ms a cycle would therefore write these at 267 to 299 tok/s, one that costs 1.0 ms at 278
+to 312. Eight rows a block are slower than four on every one of them. On prose the same drafter keeps 2.2 to 2.5
+tokens a cycle and stays under MTP.
+
 ## The n-gram table in VRAM
 
 `DS4_QWEN4_NGRAM_VRAM=auto` (or GiB a card) loads the table, or the part of it that fits, into the VRAM the model
@@ -254,10 +342,12 @@ All have working defaults; none changes the arithmetic.
 | `DS4_QWEN4_TPD_MOE_PCT` | 50 | the first card's share of a step's expert bytes |
 | `DS4_QWEN4_TPD_BLOCK_ROWS`, `_PCT` | 4, 50 | lookup blocks from this many rows are divided; the first card's share of the rows |
 | `DS4_QWEN4_TPD_MTP_ROWS=1` | off | divide 2- and 3-row MTP steps by rows too (slower: 198 → 190) |
+| `DS4_QWEN4_TPD_BLOCK_DEFER=1` | off | divided blocks: the helper's rows of the state part at the layer's end (slower: 480 → 465) |
 | `DS4_QWEN4_TP_BALANCE=1` | off | equal chunks for the two-card prompt pass |
 | `DS4_QWEN4_TP_ROWS_AHEAD=0` | on | two-card prompt pass: each chunk reads its own n-gram rows when it is staged |
 | `DS4_QWEN4_TP_STAGE_EARLY=0` | on | two-card prompt pass: both chunks of a pair staged before either card starts |
 | `DS4_QWEN4_TP_PUSH_KERNEL=0` | on | two-card prompt pass: a layer's state to the other card through the copy engine |
+| `DS4_QWEN4_TP_PIPE=0` | on | two-card prompt pass: both cards are waited for after every pair |
 | `DS4_QWEN4_SPLIT_PIPE=0` | on | layer split: the unpipelined prompt pass |
 | `DS4_QWEN4_COPY=1` | off | the lookup drafter |
 | `DS4_QWEN4_MTP_DRAFT_ROWS` | adaptive | output-head rows an MTP draft is scored over |
@@ -267,7 +357,13 @@ All have working defaults; none changes the arithmetic.
 | `DS4_QWEN4_STREAM_DEFAULTS=0` | on | streamed experts with upstream's reader settings instead of the tuned ones |
 | `DS4_QWEN4_NGRAM_STATS=1`, `DS4_QWEN4_TIMING=3` | off | n-gram traffic counters; host time per stage group |
 | `DS4_QWEN4_LAYER_TRACE=1` | off | a prompt chunk's layers on the card's own clock and the host's, a line a layer |
+| `DS4_QWEN4_BLOCK_ROW_SNAPS=0` | on | a block keeps a copy of its start and runs the kept rows again after a turned-down draft |
 | `DS4_QWEN4_ORACLE_ROWS=N` | off | measurement: verify blocks of N rows with the model's own next tokens as drafts |
+| `DS4_QWEN4_ORACLE_REJECT=k`, `cycle`; `DS4_QWEN4_ORACLE_KEPT=file` | off | measurement: drafts made wrong on purpose, or a list of drafts kept a cycle replayed |
+| `DS4_QWEN4_BLOCK_TRACE=1` | off | measurement: a decode forward's stages on each card's own clock, means at the end |
+| `DS4_QWEN4_FEAT_DUMP=path` | off | measurement: token and layer outputs 5, 15, 25, 35, 45 of every position (one card, plain decoding); `DS4_QWEN4_FEAT_LAYERS=a,b,c,d,e` for other layers |
+| `DS4_QWEN4_STAGE_HASH=layer` | off | measurement: one row's values after each stage of a layer in a prompt pass's first chunk |
+| `DS4_QWEN4_TPD_BLOCK_PROMPT=1` | off | test: the chunks of a serial prompt pass are divided like verify blocks |
 
 ## Measured and left out
 
@@ -281,6 +377,33 @@ All have working defaults; none changes the arithmetic.
   bound by one read of the weights, not by the rows' arithmetic.
 - A layer's output projection shared between the cards for a single token: 183.2 → 183.8 steady. Left as bit 64, off.
 - Sharing every product of a layer through driver events (1 December): 1–5 % slower than not sharing.
+- More readers for a first-seen prompt's n-gram rows: 64, 128 and 256 readers all read a 24,000-token prompt at
+  6,000 to 6,040 tok/s (7,450 with the rows in memory). The drive path of the VM is the limit, not the reader count.
+- Huge pages, or pages made in advance, for the memory the read-ahead rows are written to: no gain at 24,000 to
+  32,768 tokens, and a gigabyte made in advance costs a 100,000-token prompt 8 %.
+- Part of a chunk's rows on the other card: other logits. The dense kernels of a prompt pass round a row by the
+  number of rows in its batch: row 0 of the first layer has the same mixer, projection and gate values in batches
+  of 8,192 and 7,000 rows, others at 6,000, others again from 5,000 down to 4,096, and others at 3,000, 2,048,
+  1,024 and 256. A card that took some of a chunk's rows would run a batch of another size. One chunk on one card
+  spends its time so: GDN blocks 39 %, experts 28 %, attention 16 %, the two mixers 16 %.
+- Cutting a prompt into equal chunks so that no chunk runs alone: other logits. A row's bits depend on the chunk it
+  is in from the first layer on (`DS4_QWEN4_STAGE_HASH`): between chunks of 8,192 and 8,000 rows every stage of
+  layer 0 agrees until the GDN scan over the chunk's rows; between 8,192 and 4,096 the hyper-connection mixer
+  already differs. The sparse attention is not the cause.
+- A block drafter in place of the predictor (DFlash2, 603 M parameters, measured outside the engine on 2 December).
+  Its drafts keep 3.3 to 3.6 tokens of a four-row block on new code and maths and 2.2 to 2.5 on prose, counted on
+  plain transcripts of this engine. The reference implementation on the helper card takes 4.9 ms a cycle in float32
+  and 6.9 ms in BF16; its kernels alone run for 2.7 ms in BF16 (0.8 ms of that is the output head for three rows),
+  3.5 ms with 2,047 context positions. A four-row verify cycle with its snapshots is 10.5 to 10.9 ms, so 300 tok/s
+  on new code leaves 1.3 to 1.5 ms for the whole drafter. At 2.5 ms a cycle it gives 261 to 276 tok/s where the
+  predictor gives 249 to 272: no gain worth a port. On prose it is below the predictor at any cost.
+- The sparse indexer's query projection left out while every block is still read (Metal does this): not on CUDA.
+  With the predictor the query is always needed, and without it only the first chunk of a prompt and plain decoding
+  below 8,196 tokens would save one of four small projections a layer.
+- In a divided block, the helper's rows of the state part at the layer's end instead of a wait for them
+  (`DS4_QWEN4_TPD_BLOCK_DEFER=1`): slower. The first card's wait does go (0.89 → 0.19 ms of a four-row block), but
+  the state part costs by the call and not by the row, so two calls a layer cost more than the wait: four rows
+  10.5 ms against 9.8, sixteen rows 29.0 against 28.0, the code rewrite 465 against 480 tok/s.
 
 ## Exactness
 
@@ -291,9 +414,14 @@ All have working defaults; none changes the arithmetic.
   every card mode and with every switch above.
 - **Wide verify blocks:** a prompt pass in chunks of 3 to 16 rows on the block's kernels gives the hash of one-row
   chunks, on one card and on both. With the model's own next tokens as drafts (`DS4_QWEN4_ORACLE_ROWS`), blocks of
-  2, 3, 4, 5 and 8 rows turned none down.
+  2, 3, 4, 5, 6, 8 and 16 rows turned none down.
+- **Blocks divided between the cards:** with `DS4_QWEN4_TPD_BLOCK_PROMPT=1` a serial prompt pass in chunks of 4, 5,
+  6, 7, 8, 12 and 16 rows takes the divided path; the logits after it and of the 16 steps that follow have the
+  hashes of one card in one-row chunks, also with the rows shared 25 : 75 and 75 : 25 (2 December).
 - **The two-card prompt pass of 2 December (rows read ahead, kernel copies):** the logits after prompts of 17,000,
-  24,000 and 30,000 tokens and of the 16 steps after them have the hashes of one card.
+  24,000 and 30,000 tokens and of the 16 steps after them have the hashes of one card. With the pairs following each
+  other without a wait: the same at 17,000, 20,000, 24,000, 30,000, 50,000 and 100,000 tokens, and at 60,000,
+  250,000 and 440,000 tokens the hashes of the pass with the wait.
 - **Sampling** (temperature 0.7, fixed seed): plain sampling gives the same text on one card and on both. With the
   drafters on, the text from both cards differs from the one-card text in 6 of 121 lines of the code rewrite. The
   difference is there with every shared piece switched off as well, and its cause is not established.

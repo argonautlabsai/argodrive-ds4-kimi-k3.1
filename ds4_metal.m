@@ -4846,6 +4846,14 @@ void ds4_gpu_set_quality(bool quality) {
     g_quality_mode = quality ? 1 : 0;
 }
 
+/* --exact: --quality's prompt pass with the routed-expert prompt tiles in FP32 (kernel_qwen4_moe_mm_mid_x /
+ * down_x: --quality's tiles stage weights and activations as halves). Metal's Qwen decode kernels are the same in
+ * every mode. */
+static int g_exact_mode;
+void ds4_gpu_set_exact(bool exact) {
+    g_exact_mode = exact ? 1 : 0;
+}
+
 void ds4_gpu_set_glm_model(bool enabled) {
     g_glm_model_mode = enabled ? 1 : 0;
 }
@@ -52840,6 +52848,24 @@ enum {
     QWEN4_K_VIS_ATTENTION,
     QWEN4_K_VIS_BIAS_RESIDUAL,
     QWEN4_K_VIS_BIAS_ACT,
+    QWEN4_K_HC_NORM_BF16,          /* bf16 hc weights (llama.cpp's Qwen 4 files) */
+    QWEN4_K_HC_NORM_REUSE_BF16,
+    QWEN4_K_HC_GATE_MIX_BF16,
+    QWEN4_K_HC_GATE_MIX_PAIR_BF16,
+    QWEN4_K_GEMV_BF16,             /* Mac decode tuning (4 Dec 2026) */
+    QWEN4_K_HC_GATE_MIX_BF16_REUSE,
+    QWEN4_K_GEMV_Q6K,
+    QWEN4_K_GEMV_Q6K_T2,
+    QWEN4_K_GEMV_Q6K_T4,
+    QWEN4_K_DENSE_MM64,
+    QWEN4_K_MOE_MM_MID_X1,         /* --exact: FP32 routed-expert prompt tiles */
+    QWEN4_K_MOE_MM_MID_X2,
+    QWEN4_K_MOE_MM_MID_X4,
+    QWEN4_K_MOE_MM_MID_X8,
+    QWEN4_K_MOE_MM_DOWN_X1,
+    QWEN4_K_MOE_MM_DOWN_X2,
+    QWEN4_K_MOE_MM_DOWN_X4,
+    QWEN4_K_MOE_MM_DOWN_X8,
     QWEN4_K_COUNT,
 };
 
@@ -52964,6 +52990,24 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_vis_attention",
     "kernel_qwen4_vis_bias_residual",
     "kernel_qwen4_vis_bias_act",
+    "kernel_qwen4_hc_norm_bf16",
+    "kernel_qwen4_hc_norm_reuse_bf16",
+    "kernel_qwen4_hc_gate_mix_bf16",
+    "kernel_qwen4_hc_gate_mix_pair_bf16",
+    "kernel_qwen4_gemv_bf16",
+    "kernel_qwen4_hc_gate_mix_bf16_reuse",
+    "kernel_qwen4_gemv_q6k",
+    "kernel_qwen4_gemv_q6k_t2",
+    "kernel_qwen4_gemv_q6k_t4",
+    "kernel_qwen4_dense_mm64",
+    "kernel_qwen4_moe_mm_mid_x1",
+    "kernel_qwen4_moe_mm_mid_x2",
+    "kernel_qwen4_moe_mm_mid_x4",
+    "kernel_qwen4_moe_mm_mid_x8",
+    "kernel_qwen4_moe_mm_down_x1",
+    "kernel_qwen4_moe_mm_down_x2",
+    "kernel_qwen4_moe_mm_down_x4",
+    "kernel_qwen4_moe_mm_down_x8",
 };
 
 typedef struct {
@@ -53055,16 +53099,20 @@ static bool qwen4_moe_mv_specialize(uint32_t type) {
      * branches. Keep the original per-lane reduction order and padded stride.
      * M3 Ultra and M5 use low-bit and MXFP4 down rows; M6 also uses MXFP4. */
     const int override = ds4_gpu_env_bool("DS4_QWEN4_MOE_MV_SPECIALIZE");
+    /* Qwen 4 (llama.cpp's Q4_K_M): Q4_K and Q6_K down rows on M5, 9.53 -> 9.15 ms of GPU a decode token with
+     * two rows per simdgroup; decode logits bit-identical. */
     return override >= 0 ? override != 0 :
         ((type == 16u || type == 10u || type == 39u) &&
         (ds4_gpu_device_name_contains("M3 Ultra") || ds4_gpu_device_is_m5_apple_silicon())) ||
-        (type == 39u && ds4_gpu_device_is_m5_or_m6_apple_silicon());
+        (type == 39u && ds4_gpu_device_is_m5_or_m6_apple_silicon()) ||
+        ((type == 12u || type == 14u) && ds4_gpu_device_is_m5_apple_silicon());
 }
 
 static uint32_t qwen4_moe_mv_rows(uint32_t type) {
     char name[40];
     snprintf(name, sizeof(name), "DS4_QWEN4_MOE_MV_NR_%u", type);
-    return (uint32_t)ds4_gpu_env_u64(name, ds4_gpu_env_u64("DS4_QWEN4_MOE_MV_NR", 1u, 1u, 4u), 1u, 4u);
+    const uint64_t def = (type == 12u || type == 14u) ? 2u : 1u;   /* Qwen 4's K-quant down rows: two */
+    return (uint32_t)ds4_gpu_env_u64(name, ds4_gpu_env_u64("DS4_QWEN4_MOE_MV_NR", def, 1u, 4u), 1u, 4u);
 }
 
 static uint32_t qwen4_moe_mv_groups(uint32_t type) {
@@ -53122,7 +53170,8 @@ static int qwen4_dispatch_resident(int kernel, const void *args, size_t args_len
                 }
                 [g_pipeline_cache setObject:pipeline forKey:key];
             }
-        } else if (kernel >= QWEN4_K_MOE_MM_MID && kernel <= QWEN4_K_MOE_MM_DOWN_NAXC64) {
+        } else if ((kernel >= QWEN4_K_MOE_MM_MID && kernel <= QWEN4_K_MOE_MM_DOWN_NAXC64) ||
+                   (kernel >= QWEN4_K_MOE_MM_MID_X1 && kernel <= QWEN4_K_MOE_MM_DOWN_X8)) {
             /* Keep each quantization's dequantizer constant through the K
              * loop. Include short IQ2/Q2 SSD batches on the legacy family;
              * zero restores the generic kernel for numerical/perf comparison. */
@@ -53223,11 +53272,12 @@ static int qwen4_dispatch(int kernel, const void *args, size_t args_len,
 
 /* bytes of one hc mixer row of n elements: f16, f32 or q8_0 */
 static uint64_t qwen4_hc_row_bytes(uint32_t weight_type, uint64_t n) {
-    return weight_type == 1u ? n * 2u : weight_type == 0u ? n * 4u : weight_type == 8u ? (n / 32u) * 34u : 0u;
+    return weight_type == 1u || weight_type == 30u ? n * 2u : weight_type == 0u ? n * 4u :
+           weight_type == 8u ? (n / 32u) * 34u : 0u;
 }
 
-static int qwen4_hc_kernel(uint32_t weight_type, int k16, int k32, int kq8) {
-    return weight_type == 1u ? k16 : weight_type == 0u ? k32 : kq8;
+static int qwen4_hc_kernel(uint32_t weight_type, int k16, int k32, int kq8, int kbf16) {
+    return weight_type == 1u ? k16 : weight_type == 0u ? k32 : weight_type == 30u ? kbf16 : kq8;
 }
 
 static uint32_t qwen4_expert_row_bytes(uint32_t weight_type, uint32_t in_dim) {
@@ -53235,6 +53285,7 @@ static uint32_t qwen4_expert_row_bytes(uint32_t weight_type, uint32_t in_dim) {
     switch (weight_type) {
     case 8u:  return (in_dim / 32u) * 34u;   /* q8_0 */
     case 12u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 144u;   /* q4_K */
+    case 14u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 210u;   /* q6_K */
     case 10u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 84u;    /* q2_K */
     case 16u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 66u;    /* iq2_xxs */
     case 39u: return (in_dim / 32u) * 17u;   /* mxfp4 */
@@ -53332,8 +53383,10 @@ int ds4_gpu_qwen4_hc_norm_tensor(
         }
     }
     const int kernel = reuse
-        ? qwen4_hc_kernel(weight_type, QWEN4_K_HC_NORM_REUSE_F16, QWEN4_K_HC_NORM_REUSE_F32, QWEN4_K_HC_NORM_REUSE_Q8)
-        : qwen4_hc_kernel(weight_type, QWEN4_K_HC_NORM_F16, QWEN4_K_HC_NORM_F32, QWEN4_K_HC_NORM_Q8);
+        ? qwen4_hc_kernel(weight_type, QWEN4_K_HC_NORM_REUSE_F16, QWEN4_K_HC_NORM_REUSE_F32, QWEN4_K_HC_NORM_REUSE_Q8,
+                          QWEN4_K_HC_NORM_REUSE_BF16)
+        : qwen4_hc_kernel(weight_type, QWEN4_K_HC_NORM_F16, QWEN4_K_HC_NORM_F32, QWEN4_K_HC_NORM_Q8,
+                          QWEN4_K_HC_NORM_BF16);
     return qwen4_dispatch(kernel, &args, sizeof(args), b, 5,
                           MTLSizeMake(reuse ? n_hc : n_hc * DS4_QWEN4_HC_CHUNKS, n_tokens, 1), MTLSizeMake(128, 1, 1), 0);
 }
@@ -53362,15 +53415,29 @@ int ds4_gpu_qwen4_hc_gate_mix_tensor(
      * original kernels for numerical and timing comparisons. */
     const bool reuse = !pair && weight_type == 1u && n_rank == 320u &&
         prefetch_override < 0 && ds4_gpu_qwen4_legacy_tuning();
+    /* BF16 rows: x and sigmoid(x) once per threadgroup (kernel_qwen4_hc_gate_mix_bf16_reuse, the plain kernel's
+     * rounding). DS4_QWEN4_HC_MIX_BF16_REUSE=0 keeps the plain kernel; _NSG: rows per threadgroup. */
+    static int bf16_reuse = -1, bf16_reuse_nsg = 8;
+    if (bf16_reuse < 0) {
+        bf16_reuse = ds4_gpu_env_bool("DS4_QWEN4_HC_MIX_BF16_REUSE") != 0;
+        bf16_reuse_nsg = (int)ds4_gpu_env_u64("DS4_QWEN4_HC_MIX_BF16_REUSE_NSG", 8u, 1u, 32u);
+    }
+    if (!pair && weight_type == 30u && bf16_reuse) {
+        const uint32_t nsg = (uint32_t)bf16_reuse_nsg;
+        return qwen4_dispatch(QWEN4_K_HC_GATE_MIX_BF16_REUSE, &args, sizeof(args), b, 4,
+                              MTLSizeMake((n_embd + nsg - 1u) / nsg, n_tokens, 1), MTLSizeMake(nsg * 32u, 1, 1),
+                              (NSUInteger)n_rank * 2u * sizeof(float));
+    }
     const bool prefetch = weight_type == 1u &&
         (prefetch_override >= 0 ? prefetch_override > 0 : ds4_gpu_device_is_m5_or_m6_apple_silicon());
     const int kernel = pair ? (prefetch ? QWEN4_K_HC_GATE_MIX_PAIR_F16_PF
                                         : qwen4_hc_kernel(weight_type, QWEN4_K_HC_GATE_MIX_PAIR_F16,
-                                              QWEN4_K_HC_GATE_MIX_PAIR_F32, QWEN4_K_HC_GATE_MIX_PAIR_Q8))
+                                              QWEN4_K_HC_GATE_MIX_PAIR_F32, QWEN4_K_HC_GATE_MIX_PAIR_Q8,
+                                              QWEN4_K_HC_GATE_MIX_PAIR_BF16))
                             : reuse ? QWEN4_K_HC_GATE_MIX_F16_REUSE
                             : prefetch ? QWEN4_K_HC_GATE_MIX_F16_PF
                             : qwen4_hc_kernel(weight_type, QWEN4_K_HC_GATE_MIX_F16, QWEN4_K_HC_GATE_MIX_F32,
-                                       QWEN4_K_HC_GATE_MIX_Q8);
+                                       QWEN4_K_HC_GATE_MIX_Q8, QWEN4_K_HC_GATE_MIX_BF16);
     /* More independent output rows share the activated inputs in MTP and
      * the legacy single-token mixer. Each SIMD still owns exactly one row
      * with the original lane mapping and reduction order. */
@@ -54088,8 +54155,10 @@ static int qwen4_attn_tensor_impl(
     /* Genuine short tails keep their decode arithmetic. A short dense/sparse
      * subrange of a larger prefill must instead retain the parent's matrix
      * arithmetic: its row count is a partition detail, not a phase change. */
+    /* --exact: kernel_qwen4_attn_mm rounds the queries and the probabilities to half; the decode kernel keeps them
+     * in float (the K/V caches are half in every path) */
     if (n_splits == 1 && (prefill_mm || n_tokens > 8u) && head_dim == 256u && n_head / n_head_kv <= 16u &&
-        getenv("DS4_QWEN4_NO_ATTN_MM") == NULL) {
+        !g_exact_mode && getenv("DS4_QWEN4_NO_ATTN_MM") == NULL) {
         return qwen4_dispatch(QWEN4_K_ATTN_MM, &args, sizeof(args), b, 7,
                               MTLSizeMake(n_head_kv, n_tokens, 1), MTLSizeMake(128, 1, 1), 0);
     }
@@ -54833,7 +54902,8 @@ int ds4_gpu_qwen4_moe_mm_mid_tensor(
     if (tails) args.tail_base = nt * 8u;
     qwen4_bind b[8];
     if (n_tokens == 0 || n_slots == 0 || n_out < n_slots || row_bytes == 0 ||
-        (weight_type != 8u && weight_type != 39u && weight_type != 12u && weight_type != 10u && weight_type != 16u && weight_type != 2u) ||
+        (weight_type != 8u && weight_type != 39u && weight_type != 12u && weight_type != 14u && weight_type != 10u &&
+         weight_type != 16u && weight_type != 2u) ||
         (in_dim % 64) != 0 || ff_dim == 0 || n_expert == 0 || n_expert > 512 ||
         !qwen4_bind_experts(&b[0], model_map, model_size, gate_offset, expert_bytes * n_expert, "moe gate experts") ||
         !qwen4_bind_experts(&b[1], model_map, model_size, up_offset, expert_bytes * n_expert, "moe up experts") ||
@@ -54896,6 +54966,21 @@ int ds4_gpu_qwen4_moe_mm_mid_tensor(
                               qwen4_moe_mm_grid((ff_dim + 63u) / 64u, dispatch_experts, 1, args.expert_major),
                               MTLSizeMake(128, 1, 1), nax_fx || nax_comp ? 12288u : 10240u);
     }
+    if (g_exact_mode) {
+        /* --exact: FP32 tiles (kernel_qwen4_moe_mm_mid_x), the float tiles' grid and remainder launches */
+        const int kx = nt == 1u ? QWEN4_K_MOE_MM_MID_X1 : nt == 2u ? QWEN4_K_MOE_MM_MID_X2 :
+                       nt == 8u ? QWEN4_K_MOE_MM_MID_X8 : QWEN4_K_MOE_MM_MID_X4;
+        if (!qwen4_dispatch(kx, &args, sizeof(args), b, 6,
+                            qwen4_moe_mm_grid((ff_dim + 31u) / 32u, dispatch_experts, tiles, args.expert_major),
+                            MTLSizeMake(128, 1, 1), 0)) return 0;
+        if (tails) {
+            const MTLSize tail_grid = MTLSizeMake((ff_dim + 31u) / 32u, dispatch_experts, 1);
+            if (!qwen4_dispatch(QWEN4_K_MOE_MM_MID_X1, &args, sizeof(args), b, 6, tail_grid, MTLSizeMake(128, 1, 1), 0)) return 0;
+            if (nt > 2u && !qwen4_dispatch(QWEN4_K_MOE_MM_MID_X2, &args, sizeof(args), b, 6, tail_grid, MTLSizeMake(128, 1, 1), 0)) return 0;
+            if (nt > 4u && !qwen4_dispatch(QWEN4_K_MOE_MM_MID_X4, &args, sizeof(args), b, 6, tail_grid, MTLSizeMake(128, 1, 1), 0)) return 0;
+        }
+        return 1;
+    }
     const uint64_t half_x_bytes = (uint64_t)n_tokens * in_dim * sizeof(uint16_t);
     const uint64_t half_mid_bytes = (uint64_t)n_tokens * n_out * ff_dim * sizeof(uint16_t);
     /* Allocate both operands before encoding anything. If optional scratch
@@ -54956,7 +55041,8 @@ int ds4_gpu_qwen4_moe_mm_down_tensor(
     if (tails) args.tail_base = nt * 8u;
     qwen4_bind b[6];
     if (n_tokens == 0 || n_slots == 0 || n_out < n_slots || row_bytes == 0 ||
-        (weight_type != 8u && weight_type != 39u && weight_type != 12u && weight_type != 10u && weight_type != 16u && weight_type != 2u) ||
+        (weight_type != 8u && weight_type != 39u && weight_type != 12u && weight_type != 14u && weight_type != 10u &&
+         weight_type != 16u && weight_type != 2u) ||
         (ff_dim % 64) != 0 || out_dim == 0 || n_expert == 0 || n_expert > 512 ||
         !qwen4_bind_experts(&b[0], model_map, model_size, down_offset, expert_bytes * n_expert, "moe down experts") ||
         !qwen4_bind_tensor(&b[1], lists, (uint64_t)n_expert * list_cap * sizeof(int32_t), "moe lists") ||
@@ -55019,6 +55105,21 @@ int ds4_gpu_qwen4_moe_mm_down_tensor(
         return qwen4_dispatch(nax_down_tail, &args, sizeof(args), b, nax_comp ? 6 : 5,
                               qwen4_moe_mm_grid((out_dim + 63u) / 64u, dispatch_experts, 1, args.expert_major),
                               MTLSizeMake(128, 1, 1), 8192u);
+    }
+    if (g_exact_mode) {
+        /* --exact: FP32 tiles (kernel_qwen4_moe_mm_down_x) on the float mid */
+        const int kx = nt == 1u ? QWEN4_K_MOE_MM_DOWN_X1 : nt == 2u ? QWEN4_K_MOE_MM_DOWN_X2 :
+                       nt == 8u ? QWEN4_K_MOE_MM_DOWN_X8 : QWEN4_K_MOE_MM_DOWN_X4;
+        if (!qwen4_dispatch(kx, &args, sizeof(args), b, 5,
+                            qwen4_moe_mm_grid((out_dim + 31u) / 32u, dispatch_experts, tiles, args.expert_major),
+                            MTLSizeMake(128, 1, 1), 0)) return 0;
+        if (tails) {
+            const MTLSize tail_grid = MTLSizeMake((out_dim + 31u) / 32u, dispatch_experts, 1);
+            if (!qwen4_dispatch(QWEN4_K_MOE_MM_DOWN_X1, &args, sizeof(args), b, 5, tail_grid, MTLSizeMake(128, 1, 1), 0)) return 0;
+            if (nt > 2u && !qwen4_dispatch(QWEN4_K_MOE_MM_DOWN_X2, &args, sizeof(args), b, 5, tail_grid, MTLSizeMake(128, 1, 1), 0)) return 0;
+            if (nt > 4u && !qwen4_dispatch(QWEN4_K_MOE_MM_DOWN_X4, &args, sizeof(args), b, 5, tail_grid, MTLSizeMake(128, 1, 1), 0)) return 0;
+        }
+        return 1;
     }
     const bool half = producer.mid == mid && producer.lists == lists && producer.counts == counts &&
         producer.tokens == n_tokens && producer.slots == n_slots && producer.stride == n_out &&
@@ -55376,8 +55477,10 @@ int ds4_gpu_qwen4_moe_stream_tensor(
         table->gate_expert_bytes > table->model_size / table->n_total_expert ||
         table->down_expert_bytes > table->model_size / table->n_total_expert ||
         (mm && ((in_dim % 64u) != 0 || (ff_dim % 64u) != 0 ||
-                (gate_type != 8u && gate_type != 39u && gate_type != 12u && gate_type != 10u && gate_type != 16u && gate_type != 2u) ||
-                (down_type != 8u && down_type != 39u && down_type != 12u && down_type != 10u && down_type != 16u && down_type != 2u)))) return 0;
+                (gate_type != 8u && gate_type != 39u && gate_type != 12u && gate_type != 14u && gate_type != 10u &&
+                 gate_type != 16u && gate_type != 2u) ||
+                (down_type != 8u && down_type != 39u && down_type != 12u && down_type != 14u && down_type != 10u &&
+                 down_type != 16u && down_type != 2u)))) return 0;
     const uint64_t gate_bytes = table->gate_expert_bytes * table->n_total_expert;
     const uint64_t down_bytes = table->down_expert_bytes * table->n_total_expert;
     if (!qwen4_stream_range(table, table->gate_offset, gate_bytes) ||
@@ -55807,6 +55910,40 @@ int ds4_gpu_qwen4_multi_gemv_tensor(
             b[5 + i] = b[5];
         }
     }
+    /* BF16 rows only: one row per simdgroup with loads ahead, the same lane sums (kernel_qwen4_gemv_bf16).
+     * DS4_QWEN4_BF16_GEMV=0 keeps the generic kernel; DS4_QWEN4_BF16_GEMV_NSG: simdgroups per threadgroup. */
+    static int bf16_gemv = -1, bf16_nsg = 0;
+    if (bf16_gemv < 0) {
+        bf16_gemv = ds4_gpu_env_bool("DS4_QWEN4_BF16_GEMV") != 0;
+        bf16_nsg = (int)ds4_gpu_env_u64("DS4_QWEN4_BF16_GEMV_NSG", 2u, 1u, 8u);
+    }
+    /* Q6_K rows only: one row per simdgroup, code bytes read as words (kernel_qwen4_gemv_q6k).
+     * DS4_QWEN4_Q6K_GEMV=0 keeps the generic kernel; DS4_QWEN4_Q6K_GEMV_NSG: simdgroups per threadgroup. */
+    static int q6k_gemv = -1, q6k_nsg = 0;
+    if (q6k_gemv < 0) {
+        q6k_gemv = ds4_gpu_env_bool("DS4_QWEN4_Q6K_GEMV") != 0;
+        q6k_nsg = (int)ds4_gpu_env_u64("DS4_QWEN4_Q6K_GEMV_NSG", 4u, 1u, 8u);
+    }
+    bool all_q6k = q6k_gemv && (in_dim % 256u) == 0;
+    for (uint32_t i = 0; i < n_out; i++) all_q6k = all_q6k && types[i] == 14u;
+    if (all_q6k) {
+        /* a few rows (MTP verify, wide verify blocks): a simdgroup takes two or four tokens of its row.
+         * DS4_QWEN4_Q6K_GEMV_MULTI=0: one token a simdgroup. */
+        static int q6k_multi = -1;
+        if (q6k_multi < 0) q6k_multi = ds4_gpu_env_bool("DS4_QWEN4_Q6K_GEMV_MULTI") != 0;
+        const uint32_t nt = !q6k_multi || n_tokens == 1u ? 1u : n_tokens == 2u ? 2u : 4u;
+        const int kernel = nt == 1u ? QWEN4_K_GEMV_Q6K : nt == 2u ? QWEN4_K_GEMV_Q6K_T2 : QWEN4_K_GEMV_Q6K_T4;
+        return qwen4_dispatch(kernel, &args, sizeof(args), b, 9,
+                              MTLSizeMake((total + (uint32_t)q6k_nsg - 1) / (uint32_t)q6k_nsg, (n_tokens + nt - 1) / nt, 1),
+                              MTLSizeMake(32u * (uint32_t)q6k_nsg, 1, 1), 0);
+    }
+    bool all_bf16 = bf16_gemv && (in_dim % 1024u) == 0;
+    for (uint32_t i = 0; i < n_out; i++) all_bf16 = all_bf16 && types[i] == 30u;
+    if (all_bf16) {
+        return qwen4_dispatch(QWEN4_K_GEMV_BF16, &args, sizeof(args), b, 9,
+                              MTLSizeMake((total + (uint32_t)bf16_nsg - 1) / (uint32_t)bf16_nsg, n_tokens, 1),
+                              MTLSizeMake(32u * (uint32_t)bf16_nsg, 1, 1), 0);
+    }
     return qwen4_dispatch(QWEN4_K_MULTI_GEMV, &args, sizeof(args), b, 9,
                           MTLSizeMake((total + 7) / 8, n_tokens, 1), MTLSizeMake(128, 1, 1), 0);
 }
@@ -55849,8 +55986,11 @@ int ds4_gpu_qwen4_dense_mm_tensor(
     struct { uint32_t n_tokens, in_dim, out_rows, weight_type, row_bytes, n_split, pad1, pad2; } args =
         { n_tokens, in_dim, out_rows, weight_type, row_bytes, 1, 0, 0 };
     qwen4_bind b[3];
-    if (n_tokens == 0 || row_bytes == 0 || (weight_type != 0u && weight_type != 1u && weight_type != 8u) ||
-        (weight_type == 8u && (in_dim % 32) != 0) || (in_dim % 8) != 0 || out_rows == 0) {
+    if (n_tokens == 0 || row_bytes == 0 ||
+        (weight_type != 0u && weight_type != 1u && weight_type != 8u && weight_type != 12u && weight_type != 14u &&
+         weight_type != 30u) ||
+        (weight_type == 8u && (in_dim % 32) != 0) || ((weight_type == 12u || weight_type == 14u) && (in_dim % 256) != 0) ||
+        (in_dim % 8) != 0 || out_rows == 0) {
         fprintf(stderr, "ds4: Qwen3.8 dense mm rejected type %u in %u out %u tokens %u\n",
                 weight_type, in_dim, out_rows, n_tokens);
         return 0;
@@ -55878,6 +56018,15 @@ int ds4_gpu_qwen4_dense_mm_tensor(
         if (n_split > 64u) n_split = 64u;
     }
     args.n_split = n_split;
+    /* Prompt chunks: 64-row x 32-token tiles, the same multiply-accumulates per output (kernel_qwen4_dense_mm64).
+     * DS4_QWEN4_DENSE_MM64_MIN: fewest tokens that take it (0 never). */
+    static int64_t mm64_min = -1;
+    if (mm64_min < 0) mm64_min = (int64_t)ds4_gpu_env_u64("DS4_QWEN4_DENSE_MM64_MIN", 64u, 0u, UINT32_MAX);
+    if (n_split <= 1u && mm64_min > 0 && n_tokens >= (uint64_t)mm64_min) {
+        return qwen4_dispatch(QWEN4_K_DENSE_MM64, &args, sizeof(args), b, 3,
+                              MTLSizeMake((out_rows + 63u) / 64u, (n_tokens + 31u) / 32u, 1), MTLSizeMake(128, 1, 1),
+                              4u * 64u * sizeof(float));
+    }
     if (n_split <= 1u) {
         return qwen4_dispatch(QWEN4_K_DENSE_MM, &args, sizeof(args), b, 3,
                               MTLSizeMake(tiles, (n_tokens + 31) / 32, 1), MTLSizeMake(128, 1, 1), 0);
@@ -56131,3 +56280,16 @@ int ds4_gpu_qwen4_hc_mix_rows_tensor(ds4_gpu_tensor *mixed, const ds4_gpu_tensor
 }
 
 #include "ds4_metal_k3.inc"   /* Kimi K3 / K3.1 Pro on Metal */
+
+/* macOS build fix (4 Dec 2026): entry points the CUDA build defines for DeepSeek V4.1 rows and the Kimi K3 rig.
+ * No Metal path calls them; these keep the Mac link whole. */
+int ds4_gpu_matmul_f32_rows_exact_tensor(ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
+                                         uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim,
+                                         const ds4_gpu_tensor *x, uint64_t rows) {
+    (void)out; (void)model_map; (void)model_size; (void)weight_offset; (void)in_dim; (void)out_dim; (void)x; (void)rows;
+    return 0;
+}
+void ds4_gpu_k3_prompt_buffers_release(void) {}
+void ds4_gpu_k3_attn_budget_pass(uint32_t mb) { (void)mb; }
+void ds4_gpu_k3_expert_split_allow(int on) { (void)on; }
+uint32_t ds4_gpu_k3_cache_grow_pass(uint64_t reserve) { (void)reserve; return 0; }

@@ -1212,8 +1212,15 @@ static bool model_alias_enables_thinking(const char *model) {
             !strcmp(model, "zai/glm-5.3-flash-reasoner"));
 }
 
+/* Qwen 4's template (set from the engine at start): "<think>" / "<think></think>" with no newlines, assistant turns
+ * "<think>{reasoning}</think>{content}", and a first system turn "Reasoning effort is set to E." */
+static bool g_qwen4_v4_chat;
+
 static server_model_syntax server_model_syntax_for_engine(ds4_engine *engine) {
-    if (ds4_engine_is_qwen4(engine)) return SERVER_MODEL_SYNTAX_QWEN;
+    if (ds4_engine_is_qwen4(engine)) {
+        g_qwen4_v4_chat = ds4_engine_qwen4_v4_chat(engine);
+        return SERVER_MODEL_SYNTAX_QWEN;
+    }
     return ds4_engine_is_glm_dsa(engine) ?
            SERVER_MODEL_SYNTAX_GLM : ds4_engine_is_deepseek41(engine) ?
            SERVER_MODEL_SYNTAX_DEEPSEEK41 : SERVER_MODEL_SYNTAX_DEEPSEEK;
@@ -1221,7 +1228,7 @@ static server_model_syntax server_model_syntax_for_engine(ds4_engine *engine) {
 
 static const char *server_model_id_from_engine(ds4_engine *engine) {
     if (ds4_engine_is_deepseek41(engine)) return "deepseek-v4.1-flash";
-    if (ds4_engine_is_qwen4(engine)) return "qwen3.8-flash-next";
+    if (ds4_engine_is_qwen4(engine)) return ds4_engine_qwen4_v4_chat(engine) ? "qwen4-35b-a3b" : "qwen3.8-flash-next";
     if (ds4_engine_is_glm53(engine)) return "glm-5.3-flash";
     if (ds4_engine_is_glm_dsa(engine)) return "glm-5.2";
     return ds4_engine_model_id(engine) == 1 ?
@@ -3538,7 +3545,11 @@ static void append_qwen_assistant_message(buf *out, const chat_msg *m,
         buf_append(&body, end, strlen(end));
     }
     buf_puts(out, "<|im_start|>assistant\n");
-    if (!text_starts_with_think_tag(content)) {
+    if (g_qwen4_v4_chat && !text_starts_with_think_tag(content)) {
+        buf_puts(out, "<think>");
+        append_trimmed_text(out, reasoning);
+        buf_puts(out, "</think>");
+    } else if (!text_starts_with_think_tag(content)) {
         /* an empty reasoning block is exactly the no-thinking generation prompt */
         buf_puts(out, "<think>\n");
         append_trimmed_text(out, reasoning);
@@ -3555,6 +3566,10 @@ static void append_qwen_assistant_message(buf *out, const chat_msg *m,
 }
 
 static void append_qwen_generation_prompt(buf *out, bool think) {
+    if (g_qwen4_v4_chat) {
+        buf_puts(out, think ? "<|im_start|>assistant\n<think>" : "<|im_start|>assistant\n<think></think>");
+        return;
+    }
     buf_puts(out, think ? "<|im_start|>assistant\n<think>\n"
                         : "<|im_start|>assistant\n<think>\n\n</think>\n\n");
 }
@@ -3606,7 +3621,22 @@ static char *render_qwen_chat_prompt_text(const chat_msgs *msgs,
         append_trimmed_text(&system, m->content);
     }
     buf out = {0};
-    if (have_tools || system.len || effort) {
+    if (g_qwen4_v4_chat) {
+        /* the effort turn (with the tools), then the system text as a turn of its own */
+        buf_puts(&out, "<|im_start|>system\nReasoning effort is set to ");
+        buf_puts(&out, ds4_qwen4_v4_effort_word(think_mode));
+        buf_puts(&out, ".");
+        if (have_tools) {
+            buf_puts(&out, "\n\n");
+            append_qwen_tools_prompt_text(&out, tool_schemas);
+        }
+        buf_puts(&out, "<|im_end|>\n");
+        if (system.len) {
+            buf_puts(&out, "<|im_start|>system\n");
+            buf_puts(&out, system.ptr);
+            buf_puts(&out, "<|im_end|>\n");
+        }
+    } else if (have_tools || system.len || effort) {
         buf_puts(&out, "<|im_start|>system\n");
         bool wrote = false;
         if (effort) {
@@ -15732,6 +15762,8 @@ static server_config parse_options(int argc, char **argv) {
             c.tool_memory_max_ids = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--quality")) {
             c.engine.quality = true;
+        } else if (!strcmp(arg, "--exact")) {
+            c.engine.exact = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
             c.engine.ssd_streaming = true;
         } else if (!strcmp(arg, "--ssd-streaming-cold")) {

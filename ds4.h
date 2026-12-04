@@ -151,6 +151,7 @@ typedef struct {
     uint64_t simulate_used_memory_bytes;
     bool warm_weights;
     bool quality;
+    bool exact;          /* --exact: --quality's prompt pass, default decode kernels (Qwen 4) */
     bool glm_mtp;
     bool glm_mtp_timing;
     bool dspark;
@@ -308,6 +309,9 @@ int ds4_engine_model_id(ds4_engine *e);
 bool ds4_engine_is_glm_dsa(ds4_engine *e);
 bool ds4_engine_is_glm53(ds4_engine *e);
 bool ds4_engine_is_qwen4(ds4_engine *e);
+/* Qwen 4 chat template (tokenizer pre "qwen4"): effort system turn first, "<think>" generation prompt */
+bool ds4_engine_qwen4_v4_chat(ds4_engine *e);
+const char *ds4_qwen4_v4_effort_word(ds4_think_mode mode);
 /* Qwen3.8 reasoning-effort system instruction for a think mode (NULL when none) */
 const char *ds4_qwen4_reasoning_effort_text(ds4_think_mode mode);
 const char *ds4_backend_name(ds4_backend backend);
@@ -437,6 +441,10 @@ float ds4_session_directional_steering_ffn(ds4_session *s);
 int ds4_session_set_directional_steering_ffn(ds4_session *s, float scale);
 bool ds4_session_is_distributed(ds4_session *s);
 void ds4_session_set_progress(ds4_session *s, ds4_session_progress_fn fn, void *ud);
+/* A prompt pass may leave a card at work between its progress calls (Qwen3.8 on two cards: the pairs of chunks
+ * follow each other without a wait for both cards). Allow it only where the progress callback does not read or
+ * store the session; off by default. */
+void ds4_session_set_prefill_pipeline(ds4_session *s, bool allow);
 /* UI-only progress. It may report fine-grained progress inside a prefill chunk;
  * callers must not treat it as a durable KV checkpoint boundary. */
 void ds4_session_set_display_progress(ds4_session *s, ds4_session_progress_fn fn, void *ud);

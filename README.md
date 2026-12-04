@@ -1,6 +1,6 @@
 <p align="center"><a href="https://argonautlabs.ai/"><img src="tools/kimi-k3/images/argodrive-mark.svg" width="112" alt="Argonaut Labs"></a></p>
 
-# Argodrive DS4 — Kimi K3.1 Pro, DeepSeek V4.1 Flash 1017, Qwen3.8-Flash-Next and Amazon Ergo
+# Argodrive DS4 — Kimi K3.1 Pro, DeepSeek V4.1 Flash 1017, Qwen 4, Qwen3.8-Flash-Next and Amazon Ergo
 
 Run Kimi K3.1 Pro (2.8T) and DeepSeek V4.1 Flash 1017 locally, on one or two NVIDIA RTX PRO 6000 cards or on a MacBook Pro
 M5 Max, with the experts streamed from NVMe drives, and run Qwen3.8-Flash-Next on one or two RTX PRO 6000 cards. On
@@ -9,6 +9,12 @@ Qwen3.8-Flash-Next fits one card; with both cards working on every token (tensor
 with its own drafter, and at 476 when most of the answer is a copy of the prompt. The engine is built on Salvatore
 Sanfilippo's [ds4](https://github.com/antirez/ds4) and includes the CUDA and Metal ports, the expert caches and the
 weight-preparation tools. It is a source release: model weights, drivers and build tools are separate.
+
+**New on 4 December 2026: Qwen 4 (Qwen4-35B-A3B), released the day before.** It runs on the same Qwen path as
+Qwen3.8-Flash-Next, from llama.cpp's 4-bit file with its values unchanged, in a new `--exact` mode (FP32-accurate
+prompt pass and generation). One RTX PRO 6000 generates 204–209 tok/s and two 229–231, up to 741 with the drafters
+when the answer copies the prompt; llama.cpp on the same file and cards does 191 and 188. A MacBook Pro M5 Max
+generates 105 tok/s (llama.cpp 97.7), 247 with the drafters. [Results](#results), [how to run it](tools/qwen4/README.md).
 
 **New on 3 December 2026: Amazon Ergo (1.1T parameters) on a MacBook Pro and on two RTX PRO 6000.** Our engine runs
 the released 583 GiB 4-bit files as they are, with the experts read from NVMe as the router picks them. On two RTX PRO
@@ -77,6 +83,22 @@ All runs, switches and older results: [DeepSeek README](tools/deepseek-v41/READM
 [Kimi K3.1 Pro on one and two GPUs](https://argonautlabs.ai/research/kimi-k31-single-gpu.html) and
 [DeepSeek V4.1 Flash at 111 tokens per second on two GPUs](https://argonautlabs.ai/research/deepseek-v41-two-gpus.html).
 
+**Qwen 4 (Qwen4-35B-A3B, llama.cpp's 37 GB Q4_K_M file, weights resident). `--exact`; the same output in every card
+mode and with every drafter.**
+
+| Hardware | Workload | Prefill tok/s | Decode tok/s | Date |
+|---|---|---|---|---|
+| **2× RTX PRO 6000** (192 GB, CUDA) | Code rewrite, 2,000 output, MTP + lookup drafters | – | **740.5** | [4 Dec](tools/qwen4/README.md#results) |
+| 2× RTX PRO 6000 | Same, MTP drafter / no drafter | – | 291.2 / 229.7 | [4 Dec](tools/qwen4/README.md#results) |
+| 2× RTX PRO 6000 | Decode at 2K of context; a 32K prompt | **5,353** | **231.4** | [4 Dec](tools/qwen4/README.md#results) |
+| 1× RTX PRO 6000 (96 GB, CUDA) | Code rewrite, MTP + lookup / MTP / no drafter | – | 532.1 / 288.9 / 204.0 | [4 Dec](tools/qwen4/README.md#results) |
+| 1× RTX PRO 6000 | Decode at 2K of context; a 2K prompt | 2,603 | 208.7 | [4 Dec](tools/qwen4/README.md#results) |
+| **MacBook Pro M5 Max** (128 GB, Metal) | Code rewrite, MTP + lookup / MTP / no drafter | – | **246.8** / 128.3 / 100.5 | [4 Dec](tools/qwen4/README.md#macbook-pro-m5-max-128-gb-metal) |
+| MacBook Pro M5 Max | Decode at 2K of context; a 2K prompt | 1,385 | **105.0** | [4 Dec](tools/qwen4/README.md#macbook-pro-m5-max-128-gb-metal) |
+
+Medians of three runs. llama.cpp on the same file: 191.3 tok/s on one card, 188.0 on two (`-sm layer`), 97.7 on the
+Mac (tg128).
+
 **Qwen3.8-Flash-Next (165 GiB Q4 pack, weights resident in VRAM). Same output as plain decoding on one card.**
 
 | Hardware | Workload | Prefill tok/s | Decode tok/s | Date |
@@ -102,7 +124,8 @@ weight download and preparation, the first run and troubleshooting; switches and
 [Kimi README](tools/kimi-k3/README.md). **DeepSeek V4.1 Flash 1017:** the model file, the streaming switches and the
 two-card setup are in the [DeepSeek README](tools/deepseek-v41/README.md). **Qwen3.8-Flash-Next:** the download, the
 commands for one card, both cards and the layer split, and the switches are in the
-[Qwen README](tools/qwen38/README.md). **Amazon Ergo:** on a Mac with 128 GB, `make ergo-ref ds4-ergo` builds the
+[Qwen README](tools/qwen38/README.md). **Qwen 4:** the download, the one-line
+relayout of llama.cpp's file and the commands are in the [Qwen 4 README](tools/qwen4/README.md). **Amazon Ergo:** on a Mac with 128 GB, `make ergo-ref ds4-ergo` builds the
 CPU reference and the Metal engine, which read the released shards where they are, and
 `python3 tools/ergo/ergo_chat.py MODEL_DIR "your question"` asks the model; on Linux with NVIDIA cards
 `make ds4-ergo-cuda` builds the CUDA engine, and `--engine ./ds4-ergo-cuda` points the chat command at it; the rest is

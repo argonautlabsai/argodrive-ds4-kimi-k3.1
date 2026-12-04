@@ -1867,6 +1867,7 @@ static uint64_t row_bytes(uint32_t type, uint64_t n) {
     case 39: return n % 32 ? 0 : n / 32 * 17;
     case 10: return n % 256 ? 0 : n / 256 * 84;
     case 12: return n % 256 ? 0 : n / 256 * 144;
+    case 14: return n % 256 ? 0 : n / 256 * 210;
     case 16: return n % 256 ? 0 : n / 256 * 66;
     default: return 0;
     }
@@ -1966,6 +1967,16 @@ __device__ __forceinline__ float value(const char *row, unsigned i,
         const unsigned q = (b->qs[j / 64 * 32 + j % 32] >> (4 * (group & 1))) & 15;
         return dev_f16_to_f32(b->d) * sc * q - dev_f16_to_f32(b->dmin) * mn;
     }
+    if (TYPE == 14) {
+        /* ggml dequantize_row_q6_K: element j of a block is quarter (j%128)/32 of half j/128, lane l = j%32 */
+        const cuda_block_q6_K *b = (const cuda_block_q6_K *)row + i / 256;
+        const unsigned j = i % 256, h = j / 128, quarter = (j % 128) / 32, l = j % 32;
+        const unsigned ql = b->ql[h * 64 + (quarter & 1) * 32 + l];
+        const unsigned lo = quarter < 2 ? (ql & 15) : (ql >> 4);
+        const unsigned hi = (b->qh[h * 32 + l] >> (2 * quarter)) & 3;
+        const int q = (int)(lo | (hi << 4)) - 32;
+        return dev_f16_to_f32(b->d) * (float)b->scales[h * 8 + l / 16 + 2 * quarter] * (float)q;
+    }
     if (TYPE == 16) {
         const cuda_block_iq2_xxs *b = (const cuda_block_iq2_xxs *)row + i / 256;
         const unsigned j = i % 256, group = j / 32, sub = j % 32 / 8;
@@ -1988,9 +1999,154 @@ __device__ __forceinline__ float scalar(const char *row, unsigned i, unsigned ty
     case 1: return value<1>(row, i);
     case 2: return value<2>(row, i);
     case 8: return value<8>(row, i);
+    case 10: return value<10>(row, i);
+    case 12: return value<12>(row, i);
+    case 14: return value<14>(row, i);
     case 30: return value<30>(row, i);
     case 39: return value<39>(row, i);
     default: return 0;
+    }
+}
+
+/* Q4_K and Q6_K rows (llama.cpp's Qwen 4 files), eight consecutive values of a 256-block a lane, in the layout
+ * ggml's dequantize_row_q4_K / _q6_K walk; each value exactly as value<12> / value<14> gives it (the products are
+ * exact in f32). j0: the first of the lane's eight positions in the block. Q4_K rows need 16-byte alignment, Q6_K
+ * rows 2-byte. */
+__device__ __forceinline__ void kq_decode8(const char *row, unsigned type, unsigned b, unsigned lane,
+                                           float (&v)[8], unsigned &j0) {
+    if (type == 12) {
+        /* one 16-byte load: d | dmin, then the 12 packed 6-bit scale/min bytes */
+        const char *bb = row + (uint64_t)b * 144;
+        const uint4 hd = *(const uint4 *)bb;
+        const unsigned g = lane >> 2, l0 = (lane & 3u) * 8u;
+        const unsigned w[3] = { hd.y, hd.z, hd.w };
+#define KQ_SB(i) ((w[(i) >> 2] >> (8u * ((i) & 3u))) & 255u)
+        unsigned sc, mn;
+        if (g < 4) { sc = KQ_SB(g) & 63; mn = KQ_SB(g + 4) & 63; }
+        else {
+            sc = (KQ_SB(g + 4) & 15) | ((KQ_SB(g - 4) >> 6) << 4);
+            mn = (KQ_SB(g + 4) >> 4) | ((KQ_SB(g) >> 6) << 4);
+        }
+#undef KQ_SB
+        const float d = dev_f16_to_f32((uint16_t)(hd.x & 0xffffu)) * sc;
+        const float m = dev_f16_to_f32((uint16_t)(hd.x >> 16)) * mn;
+        const uint2 q = *(const uint2 *)(bb + 16 + (g >> 1) * 32 + l0);
+        const unsigned sh = (g & 1u) * 4u;
+        #pragma unroll
+        for (unsigned k = 0; k < 4; k++) {
+            v[k] = d * (float)((q.x >> (8 * k + sh)) & 15u) - m;
+            v[4 + k] = d * (float)((q.y >> (8 * k + sh)) & 15u) - m;
+        }
+        j0 = g * 32 + l0;
+    } else {
+        /* 210-byte blocks are only 2-byte aligned: the lane's 8 low-nibble and 8 high-bit bytes as 4 + 4 halfwords */
+        const uint8_t *bb = (const uint8_t *)row + (uint64_t)b * 210;
+        const unsigned jj = lane * 8u, h = jj >> 7, quarter = (jj & 127u) >> 5, l0 = jj & 31u;
+        const uint16_t *ql = (const uint16_t *)(bb + h * 64 + (quarter & 1u) * 32 + l0);
+        const uint16_t *qh = (const uint16_t *)(bb + 128 + h * 32 + l0);
+        const uint16_t l01 = ql[0], l23 = ql[1], l45 = ql[2], l67 = ql[3];
+        const uint16_t h01 = qh[0], h23 = qh[1], h45 = qh[2], h67 = qh[3];
+        const float ds = dev_f16_to_f32(*(const uint16_t *)(bb + 208)) * (float)(int8_t)bb[192 + h * 8 + l0 / 16 + 2 * quarter];
+        const unsigned sl = quarter < 2 ? 0u : 4u, sh = 2u * quarter;
+        const uint16_t lw[4] = { l01, l23, l45, l67 }, hw[4] = { h01, h23, h45, h67 };
+        #pragma unroll
+        for (unsigned i = 0; i < 8; i++) {
+            const unsigned lb = (lw[i >> 1] >> (8u * (i & 1u))) & 255u, hb = (hw[i >> 1] >> (8u * (i & 1u))) & 255u;
+            const int q = (int)(((lb >> sl) & 15u) | (((hb >> sh) & 3u) << 4)) - 32;
+            v[i] = ds * (float)q;
+        }
+        j0 = jj;
+    }
+}
+
+/* warp dot of a Q4_K / Q6_K row with x (n % 256 == 0, x 16-byte aligned); every lane returns the sum */
+__device__ __forceinline__ float dot_kq(const char *row, const float *x, unsigned n, unsigned type) {
+    const unsigned lane = threadIdx.x & 31;
+    float acc = 0;
+    #pragma unroll 2
+    for (unsigned b = 0; b < n / 256; b++) {
+        float v[8];
+        unsigned j0;
+        kq_decode8(row, type, b, lane, v, j0);
+        const float4 x0 = *(const float4 *)(x + b * 256 + j0), x1 = *(const float4 *)(x + b * 256 + j0 + 4);
+        acc += v[0] * x0.x; acc += v[1] * x0.y; acc += v[2] * x0.z; acc += v[3] * x0.w;
+        acc += v[4] * x1.x; acc += v[5] * x1.y; acc += v[6] * x1.z; acc += v[7] * x1.w;
+    }
+    return sum(acc);
+}
+
+/* GEMV of T <= N rows over a Q4_K / Q6_K matrix: W warps per output row (W = 1, 2 or 4 of the block's four), each
+ * decoding its lanes' eight values of every W-th 256-block once and using them for every row of x; the W partial
+ * sums of a row are added in warp order through shared memory. Narrow matrices take W > 1: one warp a row leaves
+ * most of the card idle at 512-2048 rows. */
+template<unsigned TYPE, unsigned N, unsigned W>
+__global__ void matvec_kq(float *out, const char *w, const float *x, unsigned T, unsigned K, unsigned M,
+                          uint64_t stride) {
+    pdl_enter();
+    const unsigned warp = threadIdx.x / 32, lane = threadIdx.x & 31, part = warp % W;
+    const unsigned row = blockIdx.x * (4 / W) + warp / W;
+    const bool live = row < M;
+    const char *wr = w + (uint64_t)(live ? row : 0) * stride;
+    float a[N];
+    #pragma unroll
+    for (unsigned t = 0; t < N; t++) a[t] = 0;
+    if (live) {
+        #pragma unroll 2
+        for (unsigned b = part; b < K / 256; b += W) {
+            float v[8];
+            unsigned j0;
+            kq_decode8(wr, TYPE, b, lane, v, j0);
+            #pragma unroll
+            for (unsigned t = 0; t < N; t++) {
+                if (t < T) {
+                    const float *xt = x + (uint64_t)t * K + b * 256 + j0;
+                    const float4 x0 = *(const float4 *)xt, x1 = *(const float4 *)(xt + 4);
+                    a[t] += v[0] * x0.x; a[t] += v[1] * x0.y; a[t] += v[2] * x0.z; a[t] += v[3] * x0.w;
+                    a[t] += v[4] * x1.x; a[t] += v[5] * x1.y; a[t] += v[6] * x1.z; a[t] += v[7] * x1.w;
+                }
+            }
+        }
+    }
+    if (W == 1) {
+        #pragma unroll
+        for (unsigned t = 0; t < N; t++) {
+            if (t < T) {
+                const float r = sum(a[t]);
+                if (live && !lane) out[(uint64_t)t * M + row] = r;
+            }
+        }
+        return;
+    }
+    __shared__ float part_sum[4][N];
+    #pragma unroll
+    for (unsigned t = 0; t < N; t++) {
+        const float r = sum(a[t]);
+        if (!lane) part_sum[warp][t] = r;
+    }
+    __syncthreads();
+    if (live && part == 0 && lane < N && lane < T) {
+        float r = 0;
+        #pragma unroll
+        for (unsigned p = 0; p < W; p++) r += part_sum[warp + p][lane];
+        out[(uint64_t)lane * M + row] = r;
+    }
+}
+
+/* DS4_QWEN4_KQ_FAST=0: K-quant GEMVs and shared-expert rows through the per-element loops (A/B) */
+static bool kq_fast(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DS4_QWEN4_KQ_FAST"); on = !e || e[0] != '0'; }
+    return on != 0;
+}
+__device__ bool g_kq_fast_dev = true;
+/* the device copy of the switch, set once on each card the GEMVs run on */
+static void kq_dev_sync(void) {
+    if (kq_fast()) return;
+    static card_flag done_c;
+    int &done = done_c.cur();
+    if (done < 0) {
+        const bool off = false;
+        done = cudaMemcpyToSymbol(g_kq_fast_dev, &off, sizeof(off)) == cudaSuccess;
     }
 }
 
@@ -2289,6 +2445,12 @@ __global__ void moe_mv(float *out, const float *x, const int *selected,
             if (!DOWN) b += value<SH>(sh1 + row * srb, i) * xt[i];
         }
         a = sum(a); b = sum(b);
+    } else if (shared && (shared_type == 12 || shared_type == 14) && g_kq_fast_dev && !(K % 256) &&
+               !((uintptr_t)xt & 15) && !((uintptr_t)(sh0 + row * srb) & (shared_type == 12 ? 15 : 1)) &&
+               (DOWN || !((uintptr_t)(sh1 + row * srb) & (shared_type == 12 ? 15 : 1)))) {
+        /* a K-quant shared expert (llama.cpp's Qwen 4 files): the warp row dot, not one scalar decode per value */
+        a = dot_kq(sh0 + row * srb, xt, K, shared_type);
+        if (!DOWN) b = dot_kq(sh1 + row * srb, xt, K, shared_type);
     } else if (shared) {
         for (unsigned i = threadIdx.x & 31; i < K; i += 32) {
             a += scalar(sh0 + row * srb, i, shared_type) * xt[i];
@@ -2688,6 +2850,7 @@ static int moe_mv_dispatch(float *out, const float *x, const int *sel,
         const char *pd = NULL, uint64_t pdb = 0, bool ref = false, unsigned item0 = 0, unsigned items = 0,
         bool probe = false) {
     const uint64_t rb = expert_row_bytes(type, K), srb = row_bytes(st, K);
+    kq_dev_sync();
     /* items > 0: the (row, slot) pairs item0 .. item0+items-1 only (two cards on one step), which the two decode
      * kernels below can do; 0 is returned without a launch where they do not apply. probe: no launch at all, 1 where
      * such a call would run. */
@@ -2727,7 +2890,7 @@ static int moe_mv_dispatch(float *out, const float *x, const int *sel,
     if (st == 8) { QWEN_MOE_SH(TYPE, 8); } else { QWEN_MOE_SH(TYPE, SH_ANY); } break
     switch (type) {
     QWEN_MOE(0); QWEN_MOE(1); QWEN_MOE(2); QWEN_MOE(8); QWEN_MOE(10);
-    QWEN_MOE(12); QWEN_MOE(16); QWEN_MOE(30); QWEN_MOE(39);
+    QWEN_MOE(12); QWEN_MOE(14); QWEN_MOE(16); QWEN_MOE(30); QWEN_MOE(39);
     default: return 0;
     }
 #undef QWEN_MOE
@@ -3092,6 +3255,151 @@ __global__ void matrix_half_tile(float *out, const float *x, const char *w0, con
         if (row < M && item < count) {
             const unsigned pair = lists[(uint64_t)e*cap+item];
             out[((uint64_t)(pair/NS)*NO+pair%NS)*M+row] = tile.c[i/NT][i%NT];
+        }
+    }
+#endif
+}
+
+/* The exponent e of each activation row's largest magnitude (0 for a zero row): the hi/lo tiles below scale a row by
+ * 2^-e, which is exact, so its values fall under 2 and their half pairs neither overflow nor lose the fine part. */
+__global__ void row_exponent(int *exps, const float *x, unsigned K) {
+    pdl_enter();
+    const float *r = x+(uint64_t)blockIdx.x*K;
+    float mx = 0;
+    for (unsigned k = threadIdx.x; k < K; k += blockDim.x) mx = fmaxf(mx, fabsf(r[k]));
+    for (unsigned off = 16; off; off /= 2) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, off));
+    __shared__ float part[32];
+    if (threadIdx.x%32 == 0) part[threadIdx.x/32] = mx;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (unsigned w = 1; w < blockDim.x/32; w++) mx = fmaxf(mx, part[w]);
+        exps[blockIdx.x] = mx > 0 ? max(-100, min(100, (int)((__float_as_uint(mx)>>23)&255)-127)) : 0;
+    }
+}
+
+/* Expert tiles that round to float accuracy on half tensor cores (DS4_QWEN4_HILO, off by default: --exact keeps the
+ * bit-identical --quality tiles). Each FP32 operand becomes a pair of halves, hi = half(v) and lo = half((v - hi) * 2^12),
+ * which holds 22 of its 24 bits: the weights as value4 dequantizes them, the activations after the exact scaling of
+ * their row by 2^-e (row_exponent). Each k step adds hi*hi into one FP32 accumulator and the cross terms lo*hi + hi*lo
+ * into another (lo*lo, 2^-22 of a product, is left out); every 256 k both are added into FP32 totals, as matrix_reg
+ * does with its three TF32 products. The order of additions is the tensor cores', not --quality's register tiles':
+ * float-accurate, not bit-identical to them. Same tiling as matrix_half_tile<TYPE,DOWN,32> (64 rows by 32 tokens). */
+template<unsigned TYPE, bool DOWN>
+__global__ void __launch_bounds__(256) matrix_hilo_tile(float *out, const float *x, const char *w0, const char *w1,
+        const int *lists, const int *counts, const unsigned *tiles, unsigned NE,
+        unsigned NS, unsigned NO, unsigned K, unsigned M, unsigned cap, uint64_t rb, const int *slots,
+        const int *exps) {
+    pdl_enter();
+#if __CUDA_ARCH__ >= 800
+    namespace wm = nvcuda::wmma;
+    constexpr unsigned NT = 32, NR = 64, LD = 72, NA = DOWN ? 2 : 4;   /* A planes: hi/lo of the gate (and the up) rows */
+    const unsigned tid = threadIdx.x, warp = tid/32, nr = (M+NR-1)/NR, job = blockIdx.x/nr;
+    if (job >= tiles[NE]) return;
+    unsigned e = 0, end = NE;
+    while (e < end) {
+        const unsigned mid = (e+end)/2;
+        if (tiles[mid+1] <= job) e = mid+1; else end = mid;
+    }
+    const unsigned count = counts[e], t0 = (job-tiles[e])*NT, r0 = (blockIdx.x%nr)*NR;
+    const unsigned ew = slots ? (unsigned)slots[e] : e;
+    const unsigned wr = warp%4, wc = warp/4;          /* 16 rows by 16 tokens a warp */
+    union Tile {
+        __half ab[(NA*NR+2*NT)*LD];
+        float c[2][NR][NT];
+    };
+    __shared__ __align__(32) Tile tile;
+    __shared__ float bscale[NT];
+    __half (*ah)[LD] = (__half (*)[LD])tile.ab, (*al)[LD] = ah+NR;
+    __half (*uh)[LD] = ah+2*NR, (*ul)[LD] = ah+3*NR;   /* gate/up only */
+    __half (*bh)[LD] = ah+NA*NR, (*bl)[LD] = bh+NT;
+    __shared__ uint64_t grid_table[TYPE == 16 ? 256 : 1];
+    __shared__ uint8_t sign_table[TYPE == 16 ? 128 : 1];
+    if (TYPE == 16) {
+        for (unsigned i = tid; i < 256; i += 256) grid_table[i] = cuda_iq2xxs_grid[i];
+        for (unsigned i = tid; i < 128; i += 256) sign_table[i] = cuda_ksigns_iq2xs[i];
+    }
+    if (tid < NT) {
+        const unsigned item = t0+tid;
+        const unsigned pair = item < count ? lists[(uint64_t)e*cap+item] : 0;
+        const uint64_t row = DOWN ? (uint64_t)(pair/NS)*NO+pair%NS : pair/NS;
+        bscale[tid] = item < count ? ldexpf(1.0f, -exps[row]) : 0.0f;
+    }
+    __syncthreads();
+    wm::fragment<wm::accumulator,16,16,16,float> acc, corr, total, uacc, ucorr, utotal;
+    wm::fill_fragment(acc,0); wm::fill_fragment(corr,0); wm::fill_fragment(total,0);
+    if (!DOWN) { wm::fill_fragment(uacc,0); wm::fill_fragment(ucorr,0); wm::fill_fragment(utotal,0); }
+    for (unsigned k0 = 0; k0 < K; k0 += 64) {
+        for (unsigned i = tid*4; i < NR*64; i += 256*4) {
+            const unsigned row = r0+i/64, k = k0+i%64;
+            const uint64_t off = ((uint64_t)ew*M+row)*rb;
+            const float4 av = row < M && k < K ? value4<TYPE>(w0+off,k,grid_table,sign_table) : make_float4(0,0,0,0);
+            const float *a4 = (const float *)&av;
+            #pragma unroll
+            for (unsigned q = 0; q < 4; q++) {
+                const __half h = __float2half_rn(a4[q]);
+                ah[i/64][i%64+q] = h;
+                al[i/64][i%64+q] = __float2half_rn((a4[q]-__half2float(h))*4096.0f);
+            }
+            if (!DOWN) {
+                const float4 uv = row < M && k < K ? value4<TYPE>(w1+off,k,grid_table,sign_table) : make_float4(0,0,0,0);
+                const float *u4 = (const float *)&uv;
+                #pragma unroll
+                for (unsigned q = 0; q < 4; q++) {
+                    const __half h = __float2half_rn(u4[q]);
+                    uh[i/64][i%64+q] = h;
+                    ul[i/64][i%64+q] = __float2half_rn((u4[q]-__half2float(h))*4096.0f);
+                }
+            }
+        }
+        for (unsigned i = tid; i < NT*64; i += 256) {
+            const unsigned item = t0+i/64, k = k0+i%64;
+            const unsigned pair = item < count ? lists[(uint64_t)e*cap+item] : 0;
+            const uint64_t row = DOWN ? (uint64_t)(pair/NS)*NO+pair%NS : pair/NS;
+            const float v = item < count && k < K ? x[row*K+k]*bscale[i/64] : 0;
+            const __half h = __float2half_rn(v);
+            bh[i/64][i%64] = h;
+            bl[i/64][i%64] = __float2half_rn((v-__half2float(h))*4096.0f);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (unsigned k = 0; k < 64; k += 16) {
+            wm::fragment<wm::matrix_a,16,16,16,__half,wm::row_major> a_h, a_l;
+            wm::fragment<wm::matrix_b,16,16,16,__half,wm::col_major> b_h, b_l;
+            wm::load_matrix_sync(a_h,&ah[wr*16][k],LD);
+            wm::load_matrix_sync(a_l,&al[wr*16][k],LD);
+            wm::load_matrix_sync(b_h,&bh[wc*16][k],LD);
+            wm::load_matrix_sync(b_l,&bl[wc*16][k],LD);
+            wm::mma_sync(corr,a_l,b_h,corr);
+            wm::mma_sync(corr,a_h,b_l,corr);
+            wm::mma_sync(acc,a_h,b_h,acc);
+            if (!DOWN) {
+                wm::load_matrix_sync(a_h,&uh[wr*16][k],LD);
+                wm::load_matrix_sync(a_l,&ul[wr*16][k],LD);
+                wm::mma_sync(ucorr,a_l,b_h,ucorr);
+                wm::mma_sync(ucorr,a_h,b_l,ucorr);
+                wm::mma_sync(uacc,a_h,b_h,uacc);
+            }
+        }
+        if ((k0+64)%256 == 0 || k0+64 >= K) {
+            for (unsigned i = 0; i < acc.num_elements; i++) {
+                total.x[i] += acc.x[i]+corr.x[i]*0x1p-12f;
+                if (!DOWN) utotal.x[i] += uacc.x[i]+ucorr.x[i]*0x1p-12f;
+            }
+            wm::fill_fragment(acc,0); wm::fill_fragment(corr,0);
+            if (!DOWN) { wm::fill_fragment(uacc,0); wm::fill_fragment(ucorr,0); }
+        }
+        __syncthreads();
+    }
+    wm::store_matrix_sync(&tile.c[0][wr*16][wc*16],total,NT,wm::mem_row_major);
+    if (!DOWN) wm::store_matrix_sync(&tile.c[1][wr*16][wc*16],utotal,NT,wm::mem_row_major);
+    __syncthreads();
+    for (unsigned i = tid; i < NR*NT; i += 256) {
+        const unsigned row = r0+i/NT, item = t0+i%NT;
+        if (row < M && item < count) {
+            const unsigned pair = lists[(uint64_t)e*cap+item];
+            const float back = 1.0f/bscale[i%NT];   /* 2^e, exact */
+            const float g = tile.c[0][i/NT][i%NT]*back;
+            out[((uint64_t)(pair/NS)*NO+pair%NS)*M+row] = DOWN ? g : silu(g)*(tile.c[1][i/NT][i%NT]*back);
         }
     }
 #endif
@@ -3643,6 +3951,17 @@ static int expert_ws(float *out, const float *x, const char *w0, const char *w1,
     return launched();
 }
 
+/* matrix_hilo_tile for the experts of an exact prompt pass (--quality / --exact). DS4_QWEN4_HILO=1 on, =0 off;
+ * unset: off (until its check against the CPU reference adopts it into --exact). */
+static bool qwen4_hilo_on(void) {
+    static int mode = -2;
+    if (mode == -2) {
+        const char *e = getenv("DS4_QWEN4_HILO");
+        mode = e && e[0] ? (e[0] != '0' ? 1 : 0) : -1;
+    }
+    return mode == 1;
+}
+
 static int matrix_dispatch(float *out, const float *x, const char *w0, const char *w1,
         const int *lists, const int *counts, unsigned type, unsigned NE, unsigned T,
         unsigned NS, unsigned NO, unsigned K, unsigned M, unsigned cap, bool down, const int *slots = NULL) {
@@ -3674,17 +3993,50 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
 #undef QWEN_HALF
             return launched();
         }
+        /* the exact prompt pass: hi/lo half tiles where they are switched on (matrix_hilo_tile) */
+        if (lists && g_quality_mode && qwen4_hilo_on() && (type == 16 || type == 10 || type == 12 || type == 39)) {
+            const uint64_t rows = down ? (uint64_t)T*NO : (uint64_t)T, tiles_b = ((uint64_t)NE+1)*4, at = (tiles_b+15)/16*16;
+            char *scratch = (char *)tmp_alloc(at+rows*4,"Qwen hi/lo expert tiles");
+            if (!scratch || rows > INT_MAX) return 0;
+            unsigned *tiles = (unsigned *)scratch;
+            int *exps = (int *)(scratch+at);
+            launch(row_exponent, (unsigned)rows, 256, 0, exps, x, K);
+            launch(expert_tiles, 1, 1, 0, tiles,counts,NE,32u);
+            if (!launched()) return 0;
+            const uint64_t blocks = (((uint64_t)T*NS+31)/32+NE)*((M+63)/64);
+            if (blocks > INT_MAX) return 0;
+#define QWEN_HILO(TYPE) case TYPE: \
+            if (down) launch(matrix_hilo_tile<TYPE,true>, (unsigned)blocks, 256, 0, out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb,slots,exps); \
+            else launch(matrix_hilo_tile<TYPE,false>, (unsigned)blocks, 256, 0, out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb,slots,exps); break
+            switch (type) { QWEN_HILO(16); QWEN_HILO(10); QWEN_HILO(12); QWEN_HILO(39); }
+#undef QWEN_HILO
+            return launched();
+        }
         unsigned *tiles = NULL;
         dim3 tcgrid((M+63)/64,1,std::min(8u,(T+15)/16));
+        /* matrix_reg's warps take 8*NC tokens each: NC = 4 (Q4_K and Q6_K experts) halves the weight dequantization a
+         * token costs, and every output keeps its own chain of TF32 products over k in the same order, so the outputs
+         * are those of NC = 2 bit for bit. DS4_QWEN4_REG_NC=2: the narrower tiles. */
+        /* (6 and 8 were slower: an expert averages 64 of a 2K chunk's tokens, so wider tiles run part empty) */
+        static int reg_nc_env = -1;
+        if (reg_nc_env < 0) reg_nc_env = getenv("DS4_QWEN4_REG_NC") ? atoi(getenv("DS4_QWEN4_REG_NC")) : 4;
+        const unsigned reg_nc = lists && reg_nc_env == 4 && (type == 12 || type == 14) ? 4u : 2u;
         if (lists) {
             tiles = (unsigned *)tmp_alloc(((uint64_t)NE+1)*4,"Qwen expert tile schedule");
             if (!tiles) return 0;
-            launch(expert_tiles, 1, 1, 0, tiles,counts,NE,32);
+            launch(expert_tiles, 1, 1, 0, tiles,counts,NE,16u*reg_nc);
             if (!launched()) return 0;
-            const uint64_t jobs = ((uint64_t)T*NS+31)/32+NE;
+            const uint64_t jobs = ((uint64_t)T*NS+16u*reg_nc-1)/(16u*reg_nc)+NE;
             const uint64_t blocks = jobs*((M+31)/32);
             if (blocks > INT_MAX) return 0;
             tcgrid = dim3((unsigned)blocks,1,1);
+        }
+        if (reg_nc == 4) {
+#define QWEN_REG(TYPE,DOWN) launch(matrix_reg<TYPE,DOWN,4>, tcgrid, 128, 0, out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb,slots)
+            if (type == 12) { if (down) QWEN_REG(12,true); else QWEN_REG(12,false); }
+            else { if (down) QWEN_REG(14,true); else QWEN_REG(14,false); }
+#undef QWEN_REG
+            return launched();
         }
 #define QWEN_TC(TYPE) case TYPE: \
         if (!lists) launch(matrix_tc<TYPE>, tcgrid, 128, 0, out,x,w0,T,K,M,rb); \
@@ -3692,7 +4044,7 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
         else launch(matrix_reg<TYPE,false,2>, tcgrid, 128, 0, out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb,slots); break
         switch (type) {
         QWEN_TC(0); QWEN_TC(1); QWEN_TC(2); QWEN_TC(8); QWEN_TC(10);
-        QWEN_TC(12); QWEN_TC(16); QWEN_TC(30); QWEN_TC(39);
+        QWEN_TC(12); QWEN_TC(14); QWEN_TC(16); QWEN_TC(30); QWEN_TC(39);
         default: return 0;
         }
 #undef QWEN_TC
@@ -3704,7 +4056,7 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
     else launch(matrix<TYPE,false,true>, grid, 256, 0, out,x,w0,w1,lists,counts,T,NS,NO,K,M,cap,rb,slots); break
     switch (type) {
     QWEN_MM(0); QWEN_MM(1); QWEN_MM(2); QWEN_MM(8); QWEN_MM(10);
-    QWEN_MM(12); QWEN_MM(16); QWEN_MM(30); QWEN_MM(39);
+    QWEN_MM(12); QWEN_MM(14); QWEN_MM(16); QWEN_MM(30); QWEN_MM(39);
     default: return 0;
     }
 #undef QWEN_MM
@@ -3714,6 +4066,8 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
 template<unsigned TYPE>
 __device__ __forceinline__ float dot(const char *row, const float *x, unsigned n,
         const uint64_t *grid, const uint8_t *signs) {
+    if (TYPE == 14 && g_kq_fast_dev && !(n % 256) && !((uintptr_t)x & 15) && !((uintptr_t)row & 1))
+        return dot_kq(row, x, n, 14);
     float acc = 0;
     if (TYPE == 1 && !(n%4) && !((uintptr_t)x&15) && !((uintptr_t)row&7)) {
         #pragma unroll 4
@@ -4238,6 +4592,29 @@ static int matvec_dispatch(float *out, const char *w, const float *x,
     const dim3 grid((M + 3) / 4, T);
     const uint64_t stride = row_bytes(type, K);
     if (!stride) return 0;
+    kq_dev_sync();
+    if ((type == 12 || type == 14) && T <= 8 && !(K % 256) && !((uintptr_t)x & 15) && kq_fast() &&
+        (type == 14 || (!((uintptr_t)w & 15) && !(stride & 15)))) {
+        /* warps a row: enough of them for the card at 512-2048 rows, never more than the row has 256-blocks */
+        static int split_env = -1;
+        if (split_env < 0) { const char *e = getenv("DS4_QWEN4_KQ_SPLIT"); split_env = e ? atoi(e) : 0; }
+        /* by the whole matrix's rows (select_m), so a card computing part of the rows splits them as one card does */
+        const unsigned Mw = select_m(M);
+        unsigned W = Mw >= 4096 ? 1 : Mw >= 1024 ? 2 : 4;
+        if (split_env == 1 || split_env == 2 || split_env == 4) W = (unsigned)split_env;
+        while (W > 1 && K / 256 < W) W /= 2;
+#define QWEN_KQ_W(TY, NN, WW) launch(matvec_kq<TY,NN,WW>, (M + 4/(WW) - 1) / (4/(WW)), 128, 0, out,w,x,T,K,M,stride)
+#define QWEN_KQ_N(TY, NN) \
+        if (W == 1) QWEN_KQ_W(TY, NN, 1); else if (W == 2) QWEN_KQ_W(TY, NN, 2); else QWEN_KQ_W(TY, NN, 4)
+#define QWEN_KQ(TY) \
+        if (T == 1) { QWEN_KQ_N(TY, 1); } else if (T == 2) { QWEN_KQ_N(TY, 2); } \
+        else if (T <= 4) { QWEN_KQ_N(TY, 4); } else { QWEN_KQ_N(TY, 8); }
+        if (type == 12) { QWEN_KQ(12) } else { QWEN_KQ(14) }
+#undef QWEN_KQ
+#undef QWEN_KQ_N
+#undef QWEN_KQ_W
+        return launched();
+    }
     if (T <= 8 && select_m(M) <= 1536 && K >= 1024 && !(K % 128) && !((uintptr_t)x & 15) &&
         (type == 8 || ((type == 0 || type == 1 || type == 30) && !((uintptr_t)w & 15) && !(stride & 15)))) {
 #define QWEN_SPLIT_K(KERNEL, SMEM) \
@@ -4296,7 +4673,7 @@ static int matvec_dispatch(float *out, const char *w, const float *x,
     else launch(matvec<TYPE>, grid, 128, 0, out,w,x,K,M,stride); break
     switch (type) {
     QWEN_MV(0); QWEN_MV(1); QWEN_MV(2); QWEN_MV(8); QWEN_MV(10);
-    QWEN_MV(12); QWEN_MV(16); QWEN_MV(30); QWEN_MV(39);
+    QWEN_MV(12); QWEN_MV(14); QWEN_MV(16); QWEN_MV(30); QWEN_MV(39);
     default: return 0;
     }
 #undef QWEN_MV
@@ -5016,7 +5393,7 @@ static int dense_blas(float *out, const float *x, const char *w,
 #define QWEN_UNPACK(TYPE) case TYPE: launch(unpack<TYPE>, ((uint64_t)n*K+255)/256, 256, 0, scratch,w+(uint64_t)r*rb,K,n,rb); break
             switch (type) {
             QWEN_UNPACK(1); QWEN_UNPACK(2); QWEN_UNPACK(8); QWEN_UNPACK(10);
-            QWEN_UNPACK(12); QWEN_UNPACK(16); QWEN_UNPACK(30); QWEN_UNPACK(39);
+            QWEN_UNPACK(12); QWEN_UNPACK(14); QWEN_UNPACK(16); QWEN_UNPACK(30); QWEN_UNPACK(39);
             default: return 0;
             }
 #undef QWEN_UNPACK
@@ -6078,7 +6455,7 @@ __global__ void hc_mix(float *out, const float *xn, const float *lo,
     if (stream < hc) {
         const char *row = up+((uint64_t)stream*E+d)*rb;
         if (!(rank%4) && rank <= 512 &&
-            !(TYPE == 0 ? (uintptr_t)row&15 : TYPE == 1 ? (uintptr_t)row&7 : 0)) {
+            !(TYPE == 0 ? (uintptr_t)row&15 : (TYPE == 1 || TYPE == 30) ? (uintptr_t)row&7 : 0)) {
             for (unsigned r = l*4; r < rank; r += 32) {
                 const float4 w = value4<TYPE>(row,r,NULL,NULL), v = *(const float4 *)(activated+r);
                 a += w.x*v.x; a += w.y*v.y; a += w.z*v.z; a += w.w*v.w;
@@ -6903,12 +7280,13 @@ static int qwen4_hc_norm(ds4_gpu_tensor *xn, ds4_gpu_tensor *inj,
         (ni && !tensor(inj, (uint64_t)T * hc * 8 * ni * 4))) return 0;
     const char *gamma = weight(map, size, go, (uint64_t)E * hc * 4);
     const char *wi = ni ? weight(map, size, io, row_bytes(type, (uint64_t)E * hc) * ni) : gamma;
-    if (!gamma || !wi || (type != 0 && type != 1 && type != 8)) return 0;
+    if (!gamma || !wi || (type != 0 && type != 1 && type != 8 && type != 30)) return 0;
     if (select_rows(T) > 8) {
 #define QWEN_HC_NORM(TYPE) launch(hc_norm_prefill<TYPE>, dim3(hc,T), 256, 0, (float *)xn->ptr, \
         ni ? (float *)inj->ptr : nullptr,(const float *)R->ptr,(const float *)gamma,wi,E,hc,ni,eps)
         if (type == 0) { QWEN_HC_NORM(0); }
         else if (type == 1) { QWEN_HC_NORM(1); }
+        else if (type == 30) { QWEN_HC_NORM(30); }
         else { QWEN_HC_NORM(8); }
 #undef QWEN_HC_NORM
         return launched();
@@ -6922,6 +7300,7 @@ static int qwen4_hc_norm(ds4_gpu_tensor *xn, ds4_gpu_tensor *inj,
     const bool pre = !ref && presync_load(T);
     if (type == 0) { if (pre) { QWEN_HC_NORM_PRE(0); } else { QWEN_HC_NORM(0); } }
     else if (type == 1) { if (pre) { QWEN_HC_NORM_PRE(1); } else { QWEN_HC_NORM(1); } }
+    else if (type == 30) { if (pre) { QWEN_HC_NORM_PRE(30); } else { QWEN_HC_NORM(30); } }
     else { if (pre) { QWEN_HC_NORM_PRE(8); } else { QWEN_HC_NORM(8); } }
 #undef QWEN_HC_NORM_PRE
 #undef QWEN_HC_NORM
@@ -6948,7 +7327,7 @@ static int qwen4_hc_gate_mix(ds4_gpu_tensor *out,
     if (!T || !E || !hc || hc > 4 || !rank || !tensor(out, (uint64_t)T * E * 4) ||
         !tensor(xn, (uint64_t)T * E * hc * 4) || !tensor(lo, (uint64_t)T * rank * 4)) return 0;
     const char *w = weight(map, size, offset, row_bytes(type, rank) * E * hc);
-    if (!w || (type != 0 && type != 1 && type != 8)) return 0;
+    if (!w || (type != 0 && type != 1 && type != 8 && type != 30)) return 0;
 #define QWEN_HC(TYPE) launch(hc_mix<TYPE>, dim3((E + 3) / 4, T), 128, 0, (float *)out->ptr, \
         (const float *)xn->ptr,(const float *)lo->ptr,w,E,hc,rank,row_bytes(TYPE,rank))
     const uint64_t rb = row_bytes(type, rank);
@@ -6960,6 +7339,7 @@ static int qwen4_hc_gate_mix(ds4_gpu_tensor *out,
     }
     if (type == 0) { QWEN_HC(0); }
     else if (type == 1) { QWEN_HC(1); }
+    else if (type == 30) { QWEN_HC(30); }
     else { QWEN_HC(8); }
 #undef QWEN_HC
     return launched();
@@ -8196,7 +8576,8 @@ extern "C" int ds4_gpu_qwen4_attn_decode_tensor(ds4_gpu_tensor *out, const ds4_g
     const unsigned max_splits = split ? attn_splits(attn_keys(sparse,stride,pos0+T-1)) : 1;
     if (split && !tensor(partial, ((uint64_t)(T-1)*64+max_splits)*H*(D+2)*4)) return 0;
     const bool group_ok = D == 256 && H/Hkv <= 16 && !((uintptr_t)kc->ptr&15) && !((uintptr_t)vc->ptr&15) &&
-        ds4_cuda_attn_tokentile_arch_ok() && !g_quality_mode && !getenv("DS4_QWEN4_NO_ATTN_MM");
+        ds4_cuda_attn_tokentile_arch_ok() && (!g_quality_mode || (split && g_exact_decode)) &&
+        !getenv("DS4_QWEN4_NO_ATTN_MM");
     unsigned g0 = T;
     if (group_ok && !split && T >= 32) g0 = 0;
     if (group_ok && split)
@@ -8425,8 +8806,8 @@ extern "C" int ds4_gpu_qwen4_attn_decode_rows_tensor(
     (float *)out->ptr,(float *)part->ptr,(const float *)q->ptr,(const float *)gate->ptr, \
     sel_tokens ? (const int *)sel_tokens->ptr : nullptr,n_sel ? (const unsigned *)n_sel->ptr : nullptr, \
     (const attn_row *)table->ptr+entry0,H,Hkv,sel_stride,scale)
-    if (D == 256 && H/Hkv <= 16 && aligned && ds4_cuda_attn_tokentile_arch_ok() && !g_quality_mode &&
-        min_keys >= 128 && !getenv("DS4_QWEN4_NO_ATTN_MM")) {
+    if (D == 256 && H/Hkv <= 16 && aligned && ds4_cuda_attn_tokentile_arch_ok() &&
+        (!g_quality_mode || g_exact_decode) && min_keys >= 128 && !getenv("DS4_QWEN4_NO_ATTN_MM")) {
         launch(attention_group_rows,dim3(Hkv,n_rows,max_splits),256,0,
             (float *)out->ptr,(float *)part->ptr,(const float *)q->ptr,(const float *)gate->ptr,
             sel_tokens ? (const int *)sel_tokens->ptr : nullptr,n_sel ? (const unsigned *)n_sel->ptr : nullptr,

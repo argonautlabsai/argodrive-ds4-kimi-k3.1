@@ -77,6 +77,14 @@ typedef struct {
     uint8_t qs[CUDA_QK_K / 2];
 } cuda_block_q4_K;
 
+/* ggml block_q6_K: low nibbles, high two bits, 16 int8 sub-block scales, f16 d (210 bytes for 256 values) */
+typedef struct {
+    uint8_t ql[CUDA_QK_K / 2];
+    uint8_t qh[CUDA_QK_K / 4];
+    int8_t scales[CUDA_QK_K / 16];
+    uint16_t d;
+} cuda_block_q6_K;
+
 typedef struct {
     float d;
     int8_t qs[CUDA_QK_K];
@@ -139,6 +147,9 @@ static ds4_per_tier<cudaStream_t> g_model_upload_stream_pt;
 #define g_model_upload_stream (g_model_upload_stream_pt.v[g_stream_tier])
 static int g_cublas_ready;
 static int g_quality_mode;
+/* --exact: quality's prompt pass with the default decode kernels (Qwen's grouped decode attention keeps the FP32
+ * queries and probabilities as half hi + lo pairs, so it rounds like the scalar kernel to float accuracy) */
+static int g_exact_decode;
 static int g_decode_fast_attention;
 static int g_decode_score_vec4;
 static int g_xdev_sync_debug;
@@ -7095,6 +7106,10 @@ extern "C" void ds4_gpu_print_memory_report(const char *label) {
     (void)cudaMemGetInfo(&free_b, &total_b);
     fprintf(stderr, "ds4: CUDA memory report %s: free %.2f MiB total %.2f MiB\n",
             label ? label : "", (double)free_b / 1048576.0, (double)total_b / 1048576.0);
+}
+
+extern "C" void ds4_gpu_set_exact(bool exact) {
+    g_exact_decode = exact ? 1 : 0;
 }
 
 extern "C" void ds4_gpu_set_quality(bool quality) {
@@ -47374,10 +47389,11 @@ __global__ static void pair_send_kernel(W *d0, const W *s0, uint32_t n0, W *d1, 
     }
 }
 
-/* Diagnostics (DS4_QWEN4_LAYER_TRACE, 2 Dec 2026): timed points on the current card's queue, to see where a prompt
- * chunk's time goes on the card's own clock. A point is a driver event with timing on; _begin drains the card's queue
- * and records point 0, and _ms gives a later point's time since then. Not on any path unless the switch is set. */
-enum { CUDA_TRACE_POINTS = 256 };
+/* Diagnostics (DS4_QWEN4_LAYER_TRACE and DS4_QWEN4_BLOCK_TRACE, 2 Dec 2026): timed points on the current card's
+ * queue, to see where a prompt chunk's or a decode block's time goes on the card's own clock. A point is a driver
+ * event with timing on; _begin drains the card's queue and records point 0, and _ms gives a later point's time since
+ * then. Not on any path unless a switch is set. */
+enum { CUDA_TRACE_POINTS = 512 };
 static cudaEvent_t g_trace_ev[2][CUDA_TRACE_POINTS];
 
 extern "C" int ds4_gpu_trace_point(uint32_t idx) {

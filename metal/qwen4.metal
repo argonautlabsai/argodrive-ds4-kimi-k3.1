@@ -53,6 +53,12 @@ struct qwen4_w_f32 {
     qwen4_w_f32(device const char *base) : p((device const float *)base) {}
     float at(uint64_t i) const { return p[i]; }
 };
+/* bf16 rows (llama.cpp's Qwen 4 files): the value is the top half of an f32, exact */
+struct qwen4_w_bf16 {
+    device const ushort *p;
+    qwen4_w_bf16(device const char *base) : p((device const ushort *)base) {}
+    float at(uint64_t i) const { return as_type<float>((uint)p[i] << 16); }
+};
 struct qwen4_w_q8 {
     device const char *p;
     qwen4_w_q8(device const char *base) : p(base) {}
@@ -134,6 +140,7 @@ kernel void kernel_qwen4_hc_norm<W>(constant ds4_metal_args_qwen4_hc_norm &, dev
 QWEN4_HC_NORM_INSTANCE(f16, qwen4_w_f16)
 QWEN4_HC_NORM_INSTANCE(f32, qwen4_w_f32)
 QWEN4_HC_NORM_INSTANCE(q8, qwen4_w_q8)
+QWEN4_HC_NORM_INSTANCE(bf16, qwen4_w_bf16)
 
 /* Large batches have enough (token, stream) groups to compute the stream RMS
  * once and reuse it for all eight chunks.  Keep the 128-thread RMS reduction,
@@ -205,6 +212,7 @@ kernel void kernel_qwen4_hc_norm_reuse<W>(constant ds4_metal_args_qwen4_hc_norm 
 QWEN4_HC_NORM_REUSE_INSTANCE(f16, qwen4_w_f16)
 QWEN4_HC_NORM_REUSE_INSTANCE(f32, qwen4_w_f32)
 QWEN4_HC_NORM_REUSE_INSTANCE(q8, qwen4_w_q8)
+QWEN4_HC_NORM_REUSE_INSTANCE(bf16, qwen4_w_bf16)
 
 /* 2*sigmoid(inj/hc) with inj[s] = sum of the hc*chunks norm partials for s */
 static inline float qwen4_hc_inject_weight(device const float *inj_part, uint hc, uint s) {
@@ -284,6 +292,7 @@ kernel void kernel_qwen4_hc_gate_mix<W>(constant ds4_metal_args_qwen4_hc_gate_mi
 QWEN4_HC_MIX_INSTANCE(f16, qwen4_w_f16)
 QWEN4_HC_MIX_INSTANCE(f32, qwen4_w_f32)
 QWEN4_HC_MIX_INSTANCE(q8, qwen4_w_q8)
+QWEN4_HC_MIX_INSTANCE(bf16, qwen4_w_bf16)
 
 /* F16 gate/mix with eight terms loaded ahead per lane round. The generic,
  * prefetched and reuse kernels all pin acc += (x*w)*sigmoid(x) without FMA;
@@ -391,6 +400,68 @@ kernel void kernel_qwen4_hc_gate_mix_f16_reuse(
 #pragma clang fp contract(off)
         const float2 a = low_sig[r];
         const float t = a.x * (float)wr[r];
+        const float u = t * a.y;
+        acc = acc + u;
+    }
+    acc += simd_shuffle_xor(acc, 1);
+    acc += simd_shuffle_xor(acc, 2);
+    acc += simd_shuffle_xor(acc, 4);
+    float g = qwen4_sigmoid(acc) * xn[(uint64_t)tok * E * hc + s * E + d];
+    g += simd_shuffle_xor(g, 8);
+    g += simd_shuffle_xor(g, 16);
+    if (tiisg == 0) mixed[(uint64_t)tok * E + d] = g / (float)hc;
+}
+
+/* kernel_qwen4_hc_gate_mix_f16_reuse for BF16 rows (llama.cpp's Qwen 4 files): x and sigmoid(x) of the low-rank
+ * inputs once per threadgroup instead of once per (stream, row) term, the plain kernel's lane map and its
+ * (x * w) * sigmoid(x) term added without contraction, as the F16 kernels pin it. */
+kernel void kernel_qwen4_hc_gate_mix_bf16_reuse(
+        constant ds4_metal_args_qwen4_hc_gate_mix & args,
+        device const float *xn,
+        device const float *lo,
+        device const char  *w_up,
+        device float       *mixed,
+        threadgroup float2 *low_sig [[threadgroup(0)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint hc = args.n_hc, E = args.n_embd, rank = args.n_rank;
+    const uint d = tgpig.x * (ntg.x / 32) + sgitg;
+    const uint tok = tgpig.y;
+    if (tok >= args.n_tokens) return;
+    device const float *l = lo + (uint64_t)tok * rank;
+    const float inv_hc = 1.0f / (float)hc;
+    for (uint r = tid; r < rank; r += ntg.x) {
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+        const float x = l[r] * inv_hc;
+        low_sig[r] = float2(x, qwen4_sigmoid(x));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d >= E) return;
+    const uint s = tiisg / 8, lane = tiisg % 8;
+    device const ushort *wr = (device const ushort *)w_up + (uint64_t)(s * E + d) * rank;
+    float acc = 0.0f;
+    uint r = lane;
+    for (; r + 56u < rank; r += 64u) {
+        float wv[8];
+        float2 av[8];
+        for (uint i = 0; i < 8; i++) { wv[i] = as_type<float>((uint)wr[r + 8u * i] << 16); av[i] = low_sig[r + 8u * i]; }
+        for (uint i = 0; i < 8; i++) {
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+            const float t = av[i].x * wv[i];
+            const float u = t * av[i].y;
+            acc = acc + u;
+        }
+    }
+    for (; r < rank; r += 8u) {
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+        const float2 a = low_sig[r];
+        const float t = a.x * as_type<float>((uint)wr[r] << 16);
         const float u = t * a.y;
         acc = acc + u;
     }
@@ -514,6 +585,7 @@ kernel void kernel_qwen4_hc_gate_mix_pair<W>(constant ds4_metal_args_qwen4_hc_ga
 QWEN4_HC_MIX_PAIR_INSTANCE(f16, qwen4_w_f16)
 QWEN4_HC_MIX_PAIR_INSTANCE(f32, qwen4_w_f32)
 QWEN4_HC_MIX_PAIR_INSTANCE(q8, qwen4_w_q8)
+QWEN4_HC_MIX_PAIR_INSTANCE(bf16, qwen4_w_bf16)
 
 struct ds4_metal_args_qwen4_hc_combine {
     uint32_t n_tokens;
@@ -2822,6 +2894,25 @@ static inline float qwen4_row_dot(device const char *row, device const float *x,
             device const float *y = x + ib * 256 + group * 32 + l;
             for (uint i = 0; i < 8; i++) acc += (ds * (float)((qs[i] >> shift) & 0xFu) - dm) * y[i];
         }
+    } else if (weight_type == 14) {
+        /* q6_K: 210-byte super-blocks of 256 (128 low-nibble bytes, 64 high-bit bytes, 16 int8 scales, d);
+         * lane owns 8 consecutive elements j = lane*8.. of every block, decoded as ggml dequantize_row_q6_K:
+         * half h = j/128, quarter = (j%128)/32, l = j%32 */
+        const uint nb = in_dim / 256;
+        const uint j0 = (uint)tiisg * 8u, h = j0 / 128u, quarter = (j0 % 128u) / 32u, l0 = j0 % 32u;
+        const uint shift_lo = quarter < 2u ? 0u : 4u, shift_hi = 2u * quarter;
+        for (uint ib = 0; ib < nb; ib++) {
+            device const uchar *blk = (device const uchar *)(row + (uint64_t)ib * 210);
+            const float d = (float)(*(device const half *)(blk + 208));
+            device const uchar *ql = blk + h * 64u + (quarter & 1u) * 32u + l0;
+            device const uchar *qh = blk + 128u + h * 32u + l0;
+            const float ds = d * (float)((device const char *)blk)[192u + h * 8u + l0 / 16u + 2u * quarter];
+            device const float *y = x + ib * 256 + j0;
+            for (uint i = 0; i < 8; i++) {
+                const int q = (int)(((ql[i] >> shift_lo) & 0xFu) | (((qh[i] >> shift_hi) & 3u) << 4)) - 32;
+                acc += (ds * (float)q) * y[i];
+            }
+        }
     } else if (weight_type == 10) {
         /* q2_K: 84-byte super-blocks of 256 (16 scale/min nibble pairs, 64 packed 2-bit bytes, d, dmin);
          * lane owns 8 consecutive elements: group = lane/2 (16 per block), l = (lane%2)*8 */
@@ -2955,6 +3046,140 @@ kernel void kernel_qwen4_multi_gemv(
         if (tiisg == 0) o[(uint64_t)tok * args.out_rows[i] + local] = v;
     }
 }
+
+/* BF16 rows (the hc mixers' 8192 -> 256 down projections of llama.cpp's Qwen 4 files) as kernel_qwen4_multi_gemv
+ * computes them, one row per simdgroup instead of two after each other, and eight of a lane's four-element terms
+ * loaded before they are added. Each lane still adds the same terms (elements lane*4 + 128k) in the same order with
+ * the same four-product expression, then simd_sum: the same rounding as qwen4_row_dot's type-30 path. A 256-row
+ * matrix had 32 threadgroups of four simdgroups, each walking 64 dependent loads per row: latency-bound at ~100
+ * GB/s. Needs in_dim % 1024 == 0 (eight 128-element trips). */
+kernel void kernel_qwen4_gemv_bf16(
+        constant ds4_metal_args_qwen4_gemv & args,
+        device const float *x,
+        device const char  *w0,
+        device const char  *w1,
+        device const char  *w2,
+        device const char  *w3,
+        device float       *o0,
+        device float       *o1,
+        device float       *o2,
+        device float       *o3,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort3 ntg [[threads_per_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint tok = tgpig.y;
+    if (tok >= args.n_tokens) return;
+    const uint total = args.out_rows[0] + args.out_rows[1] + args.out_rows[2] + args.out_rows[3];
+    const uint r = tgpig.x * (ntg.x / 32u) + (uint)sgitg;
+    if (r >= total) return;
+    uint i = 0, local = r;
+    while (i + 1 < args.n_out && local >= args.out_rows[i]) { local -= args.out_rows[i]; i++; }
+    device const char *w = i == 0 ? w0 : i == 1 ? w1 : i == 2 ? w2 : w3;
+    device float *o = i == 0 ? o0 : i == 1 ? o1 : i == 2 ? o2 : o3;
+    device const ushort4 *w4 = (device const ushort4 *)(w + (uint64_t)local * args.row_bytes[i]);
+    device const float4 *x4 = (device const float4 *)(x + (uint64_t)tok * args.in_dim);
+    const uint n4 = args.in_dim / 4u;
+    float acc = 0.0f;
+    for (uint b = tiisg; b < n4; b += 256u) {
+        ushort4 wv[8];
+        float4 xv[8];
+        for (uint u = 0; u < 8u; u++) {
+            wv[u] = w4[b + 32u * u];
+            xv[u] = x4[b + 32u * u];
+        }
+        for (uint u = 0; u < 8u; u++) {
+            /* qwen4_row_dot's acc += w0*x0 + w1*x1 + w2*x2 + w3*x3 compiles (fast math) to four fused
+             * multiply-adds into acc in element order; written out so vector loads cannot change it */
+#pragma clang fp contract(off) reassociate(off)
+            acc = fma(as_type<float>((uint)wv[u].w << 16), xv[u].w,
+                  fma(as_type<float>((uint)wv[u].z << 16), xv[u].z,
+                  fma(as_type<float>((uint)wv[u].y << 16), xv[u].y,
+                  fma(as_type<float>((uint)wv[u].x << 16), xv[u].x, acc))));
+        }
+    }
+    acc = simd_sum(acc);
+    if (tiisg == 0) o[(uint64_t)tok * args.out_rows[i] + local] = acc;
+}
+
+/* Q6_K rows (the GDN qkv/gate projections and the output head of llama.cpp's Qwen 4 Q4_K_M) as
+ * kernel_qwen4_multi_gemv computes them through qwen4_row_dot's type-14 path: lane owns elements lane*8..+7 of
+ * every 256-block, blocks in order, then simd_sum. The fast-math compiler factors the block's scale out of
+ * acc += (ds * q) * y over a lane's eight elements: t = q0*y0, t = fma(qk, yk, t) for k = 1..7, acc = fma(ds, t, acc)
+ * (found by testing candidate orders against the decode logits); written out here, so the codes can be decoded
+ * four to a word from word loads. One row per simdgroup; NT tokens a simdgroup share the row's loads and decode. */
+template <uint NT>
+kernel void kernel_qwen4_gemv_q6k(
+        constant ds4_metal_args_qwen4_gemv & args,
+        device const float *x,
+        device const char  *w0,
+        device const char  *w1,
+        device const char  *w2,
+        device const char  *w3,
+        device float       *o0,
+        device float       *o1,
+        device float       *o2,
+        device float       *o3,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort3 ntg [[threads_per_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint tok0 = tgpig.y * NT;
+    if (tok0 >= args.n_tokens) return;
+    const uint nt = min(NT, args.n_tokens - tok0);
+    const uint total = args.out_rows[0] + args.out_rows[1] + args.out_rows[2] + args.out_rows[3];
+    const uint r = tgpig.x * (ntg.x / 32u) + (uint)sgitg;
+    if (r >= total) return;
+    uint i = 0, local = r;
+    while (i + 1 < args.n_out && local >= args.out_rows[i]) { local -= args.out_rows[i]; i++; }
+    device const char *w = i == 0 ? w0 : i == 1 ? w1 : i == 2 ? w2 : w3;
+    device float *o = i == 0 ? o0 : i == 1 ? o1 : i == 2 ? o2 : o3;
+    device const char *row = w + (uint64_t)local * args.row_bytes[i];
+    const uint nb = args.in_dim / 256;
+    const uint j0 = (uint)tiisg * 8u, h = j0 / 128u, quarter = (j0 % 128u) / 32u, l0 = j0 % 32u;
+    const uint shift_lo = quarter < 2u ? 0u : 4u, shift_hi = 2u * quarter;
+    float acc[NT];
+    for (uint t = 0; t < NT; t++) acc[t] = 0.0f;
+    for (uint ib = 0; ib < nb; ib++) {
+        device const uchar *blk = (device const uchar *)(row + (uint64_t)ib * 210);
+        const float d = (float)(*(device const half *)(blk + 208));
+        /* blocks of 210 bytes are only two-byte aligned: halfword loads */
+        const ushort4 qlh = *(device const packed_ushort4 *)(blk + h * 64u + (quarter & 1u) * 32u + l0);
+        const ushort4 qhh = *(device const packed_ushort4 *)(blk + 128u + h * 32u + l0);
+        const uint qlw[2] = {(uint)qlh.x | ((uint)qlh.y << 16), (uint)qlh.z | ((uint)qlh.w << 16)};
+        const uint qhw[2] = {(uint)qhh.x | ((uint)qhh.y << 16), (uint)qhh.z | ((uint)qhh.w << 16)};
+        const float ds = d * (float)((device const char *)blk)[192u + h * 8u + l0 / 16u + 2u * quarter];
+        /* the eight 6-bit codes, four to a word: low nibble | two high bits << 4 */
+        const uchar4 c0 = as_type<uchar4>(((qlw[0] >> shift_lo) & 0x0F0F0F0Fu) | (((qhw[0] >> shift_hi) & 0x03030303u) << 4));
+        const uchar4 c1 = as_type<uchar4>(((qlw[1] >> shift_lo) & 0x0F0F0F0Fu) | (((qhw[1] >> shift_hi) & 0x03030303u) << 4));
+        const float qf[8] = {(float)((int)c0.x - 32), (float)((int)c0.y - 32), (float)((int)c0.z - 32), (float)((int)c0.w - 32),
+                             (float)((int)c1.x - 32), (float)((int)c1.y - 32), (float)((int)c1.z - 32), (float)((int)c1.w - 32)};
+        for (uint t = 0; t < NT; t++) {
+#pragma clang fp contract(off) reassociate(off)
+            if (t >= nt) break;
+            device const float *yp = x + (uint64_t)(tok0 + t) * args.in_dim + ib * 256 + j0;
+            const float4 ya = *(device const packed_float4 *)yp, yb = *(device const packed_float4 *)(yp + 4);
+            float s = qf[0] * ya.x;
+            s = fma(qf[1], ya.y, s); s = fma(qf[2], ya.z, s); s = fma(qf[3], ya.w, s);
+            s = fma(qf[4], yb.x, s); s = fma(qf[5], yb.y, s); s = fma(qf[6], yb.z, s); s = fma(qf[7], yb.w, s);
+            acc[t] = fma(ds, s, acc[t]);
+        }
+    }
+    for (uint t = 0; t < NT; t++) {
+        if (t >= nt) break;
+        const float v = simd_sum(acc[t]);
+        if (tiisg == 0) o[(uint64_t)(tok0 + t) * args.out_rows[i] + local] = v;
+    }
+}
+#define QWEN4_GEMV_Q6K_INSTANCE(NT_, NAME_) \
+template [[host_name(NAME_)]] kernel void kernel_qwen4_gemv_q6k<NT_>( \
+    constant ds4_metal_args_qwen4_gemv &, device const float *, device const char *, device const char *, \
+    device const char *, device const char *, device float *, device float *, device float *, device float *, \
+    uint3, ushort3, ushort, ushort);
+QWEN4_GEMV_Q6K_INSTANCE(1, "kernel_qwen4_gemv_q6k")
+QWEN4_GEMV_Q6K_INSTANCE(2, "kernel_qwen4_gemv_q6k_t2")
+QWEN4_GEMV_Q6K_INSTANCE(4, "kernel_qwen4_gemv_q6k_t4")
+#undef QWEN4_GEMV_Q6K_INSTANCE
 
 /* Decode specialization keeps the original per-lane accumulation order. */
 constant uint qwen4_mv_type [[function_constant(901)]];
@@ -4061,6 +4286,20 @@ kernel void kernel_qwen4_moe_build_lists(
 /* dequantize 8 consecutive values (quarter q of 32-wide block b of a row) */
 template <typename D>
 static inline void qwen4_mm_stage8(device const char *row, uint b, uint q, uint type, threadgroup D *dst) {
+    if (type == 14) {
+        /* q6_K: 32-block b is quarter (b%4) of half (b%8)/4 of super-block b/8; q selects 8 of its 32 lanes.
+         * Values as ggml dequantize_row_q6_K: d * scale * (6-bit code - 32). Exact in float, not in half. */
+        const uint sb = b / 8, h = (b % 8) / 4, quarter = b % 4, l0 = q * 8;
+        device const uchar *blk = (device const uchar *)(row + (uint64_t)sb * 210);
+        const float d = (float)(*(device const half *)(blk + 208));
+        device const uchar *ql = blk + h * 64u + (quarter & 1u) * 32u + l0;
+        device const uchar *qh = blk + 128u + h * 32u + l0;
+        const float ds = d * (float)((device const char *)blk)[192u + h * 8u + l0 / 16u + 2u * quarter];
+        const uint shift_lo = quarter < 2u ? 0u : 4u, shift_hi = 2u * quarter;
+        for (uint i = 0; i < 8; i++)
+            dst[i] = (D)(ds * (float)((int)(((ql[i] >> shift_lo) & 0xFu) | (((qh[i] >> shift_hi) & 3u) << 4)) - 32));
+        return;
+    }
     if (type == 2) {
         /* q4_0: 18-byte blocks of 32 (f16 scale, 16 nibble bytes; low nibbles first) */
         device const uchar *blk = (device const uchar *)(row + (uint64_t)b * 18);
@@ -4687,6 +4926,209 @@ kernel void kernel_qwen4_moe_mm_down(
     }
 }
 
+/* --exact: the routed-expert prompt tiles in FP32. kernel_qwen4_moe_mm_mid/down stage the dequantized weights and
+ * the activations as halves (simdgroup_half8x8): about 2^-11 relative error per operand, KL ~3e-3 on longer prompts
+ * against the one-token decode path. These keep the same tiling (32 expert rows x 8*NT tokens, every expert row read
+ * once per token tile) with float operands, as kernel_qwen4_dense_mm does: weights dequantized to float by
+ * qwen4_mm_stage8, activations as stored, FP32 multiply-accumulate on simdgroup_float8x8. K steps of 32. */
+template <uint NT>
+kernel void kernel_qwen4_moe_mm_mid_x(
+        constant ds4_metal_args_qwen4_moe_mm & args,
+        device const char *gate_base, device const char *up_base,
+        device const int32_t *lists, device const int32_t *counts,
+        device const float *x, device float *mid,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint KS = 32u, TT = QWEN4_MM_TOKS * NT;
+    threadgroup float Ag[QWEN4_MM_ROWS * KS];
+    threadgroup float Au[QWEN4_MM_ROWS * KS];
+    threadgroup float Bs[KS * TT];
+    threadgroup float Cs[4 * 2 * 64];
+    const uint2 block = qwen4_moe_mm_block(args, tgpig);
+    const uint rb = block.x, e = qwen4_moe_mm_expert(args, tgpig.y);
+    if (e >= args.n_expert) return;
+    const uint count = (uint)counts[e];
+    if (!count) return;
+    uint work_count = count, work_start = 0;
+    if (qwen4_moe_tail_base) {
+        const uint remainder = count % qwen4_moe_tail_base;
+        const uint tail_tt = remainder <= 8u ? 8u : remainder <= 16u ? 16u : remainder <= 32u ? 32u : 64u;
+        if (TT < qwen4_moe_tail_base) {
+            if (!remainder || tail_tt != TT) return;
+            work_start = count - remainder;
+            work_count = remainder;
+        } else if (remainder && tail_tt < TT) {
+            work_count = count - remainder;
+        }
+    }
+    device const char *gbase = qwen4_expert_base(gate_base, e, args.expert_bytes);
+    device const char *ubase = qwen4_expert_base(up_base, e, args.expert_bytes);
+    device const int32_t *list = lists + (uint64_t)e * args.list_cap;
+    const uint row0 = rb * QWEN4_MM_ROWS;
+    const uint nk = args.in_dim / KS;
+    const uint type = qwen4_moe_weight_type ? qwen4_moe_weight_type : args.weight_type;
+    for (uint tile = block.y; tile * TT < work_count; tile += args.tiles_per_launch) {
+        const uint t0 = work_start + tile * TT;
+        const uint n_tile = min((uint)TT, work_count - tile * TT);
+        simdgroup_float8x8 Cg[NT], Cu[NT];
+        for (uint nt = 0; nt < NT; nt++) {
+            Cg[nt] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            Cu[nt] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+        const uint my_tok = tid % TT;
+        const int my_pair = my_tok < n_tile ? list[t0 + my_tok] : -1;
+        const uint my_t = my_pair >= 0 ? (uint)my_pair / args.n_slots : 0;
+        for (uint kb = 0; kb < nk; kb++) {
+            {
+                const uint r = tid / 4, q = tid % 4;
+                threadgroup float *dg = Ag + r * KS + q * 8u;
+                threadgroup float *du = Au + r * KS + q * 8u;
+                if (row0 + r < args.out_rows) {
+                    qwen4_mm_stage8(gbase + (uint64_t)(row0 + r) * args.row_bytes, kb, q, type, dg);
+                    qwen4_mm_stage8(ubase + (uint64_t)(row0 + r) * args.row_bytes, kb, q, type, du);
+                } else {
+                    for (uint i = 0; i < 8u; i++) { dg[i] = 0.0f; du[i] = 0.0f; }
+                }
+            }
+            {
+                const uint tok = tid % TT, kq = tid / TT;
+                constexpr uint KPT = KS * TT / 128;
+                device const float *xr = x + (uint64_t)my_t * args.in_dim + kb * KS + kq * KPT;
+                for (uint j = 0; j < KPT; j++)   /* KPT is 2 for 8-token tiles */
+                    Bs[(kq * KPT + j) * TT + tok] = my_pair >= 0 ? xr[j] : 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint sub = 0; sub < KS / 8; sub++) {
+                simdgroup_float8x8 ag, au, b;
+                simdgroup_load(ag, Ag + (sgitg * 8) * KS + sub * 8, KS, 0, false);
+                simdgroup_load(au, Au + (sgitg * 8) * KS + sub * 8, KS, 0, false);
+                for (uint nt = 0; nt < NT; nt++) {
+                    simdgroup_load(b, Bs + sub * 8 * TT + nt * 8, TT, 0, false);
+                    simdgroup_multiply_accumulate(Cg[nt], ag, b, Cg[nt]);
+                    simdgroup_multiply_accumulate(Cu[nt], au, b, Cu[nt]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint nt = 0; nt < NT; nt++) {
+            simdgroup_store(Cg[nt], Cs + ((uint)sgitg * 2u) * 64u, 8, 0, false);
+            simdgroup_store(Cu[nt], Cs + ((uint)sgitg * 2u + 1u) * 64u, 8, 0, false);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint idx = tid; idx < 4 * 64; idx += 128) {
+                const uint sg = idx / 64, el = idx % 64, r = el / 8, tok = nt * 8 + el % 8;
+                const uint row = row0 + sg * 8 + r;
+                if (tok >= n_tile || row >= args.out_rows) continue;
+                const int pair = list[t0 + tok];
+                const uint t = (uint)pair / args.n_slots, slot = (uint)pair % args.n_slots;
+                const float g = Cs[(sg * 2u) * 64u + el], u = Cs[(sg * 2u + 1u) * 64u + el];
+                mid[((uint64_t)t * args.n_out + slot) * args.out_rows + row] = qwen4_silu(g) * u;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+template <uint NT>
+kernel void kernel_qwen4_moe_mm_down_x(
+        constant ds4_metal_args_qwen4_moe_mm & args,
+        device const char    *down_base,
+        device const int32_t *lists,
+        device const int32_t *counts,
+        device const float   *midv,       /* [T][n_out][in_dim] */
+        device float         *part,       /* [T][n_out][out_rows] */
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint KS = 32u, TT = QWEN4_MM_TOKS * NT;
+    const uint2 block = qwen4_moe_mm_block(args, tgpig);
+    const uint rb = block.x, e = qwen4_moe_mm_expert(args, tgpig.y);
+    if (e >= args.n_expert) return;
+    const uint count = (uint)counts[e];
+    if (!count) return;
+    uint work_count = count, work_start = 0;
+    if (qwen4_moe_tail_base) {
+        const uint remainder = count % qwen4_moe_tail_base;
+        const uint tail_tt = remainder <= 8u ? 8u : remainder <= 16u ? 16u : remainder <= 32u ? 32u : 64u;
+        if (TT < qwen4_moe_tail_base) {
+            if (!remainder || tail_tt != TT) return;
+            work_start = count - remainder;
+            work_count = remainder;
+        } else if (remainder && tail_tt < TT) {
+            work_count = count - remainder;
+        }
+    }
+    threadgroup float As[QWEN4_MM_ROWS * KS];
+    threadgroup float Bs[KS * TT];
+    threadgroup float Cs[4][64];
+    device const char *dbase = qwen4_expert_base(down_base, e, args.expert_bytes);
+    device const int32_t *list = lists + (uint64_t)e * args.list_cap;
+    const uint row0 = rb * QWEN4_MM_ROWS;
+    const uint nk = args.in_dim / KS;
+    const uint type = qwen4_moe_weight_type ? qwen4_moe_weight_type : args.weight_type;
+    for (uint tile = block.y; tile * TT < work_count; tile += args.tiles_per_launch) {
+        const uint t0 = work_start + tile * TT;
+        const uint n_tile = min((uint)TT, work_count - tile * TT);
+        simdgroup_float8x8 C[NT];
+        for (uint nt = 0; nt < NT; nt++) C[nt] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        const uint my_tok = tid % TT;
+        const int my_pair = my_tok < n_tile ? list[t0 + my_tok] : -1;
+        const uint64_t my_row = my_pair >= 0 ?
+            ((uint64_t)((uint)my_pair / args.n_slots) * args.n_out + (uint)my_pair % args.n_slots) : 0;
+        for (uint kb = 0; kb < nk; kb++) {
+            {
+                const uint r = tid / 4, q = tid % 4;
+                threadgroup float *dd = As + r * KS + q * 8u;
+                if (row0 + r < args.out_rows) qwen4_mm_stage8(dbase + (uint64_t)(row0 + r) * args.row_bytes, kb, q, type, dd);
+                else for (uint i = 0; i < 8u; i++) dd[i] = 0.0f;
+            }
+            {
+                const uint tok = tid % TT, kq = tid / TT;
+                constexpr uint KPT = KS * TT / 128;
+                device const float *mr = midv + my_row * args.in_dim + kb * KS + kq * KPT;
+                for (uint j = 0; j < KPT; j++)   /* KPT is 2 for 8-token tiles */
+                    Bs[(kq * KPT + j) * TT + tok] = my_pair >= 0 ? mr[j] : 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint sub = 0; sub < KS / 8; sub++) {
+                simdgroup_float8x8 a, b;
+                simdgroup_load(a, As + (sgitg * 8) * KS + sub * 8, KS, 0, false);
+                for (uint nt = 0; nt < NT; nt++) {
+                    simdgroup_load(b, Bs + sub * 8 * TT + nt * 8, TT, 0, false);
+                    simdgroup_multiply_accumulate(C[nt], a, b, C[nt]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint nt = 0; nt < NT; nt++) {
+            simdgroup_store(C[nt], Cs[sgitg], 8, 0, false);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint idx = tid; idx < 4 * 64; idx += 128) {
+                const uint sg = idx / 64, el = idx % 64, r = el / 8, tok = nt * 8 + el % 8;
+                const uint row = row0 + sg * 8 + r;
+                if (tok >= n_tile || row >= args.out_rows) continue;
+                const int pair = list[t0 + tok];
+                const uint t = (uint)pair / args.n_slots, slot = (uint)pair % args.n_slots;
+                part[((uint64_t)t * args.n_out + slot) * args.out_rows + row] = Cs[sg][el];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+#define QWEN4_MOE_MM_X_INSTANCE(NT_) \
+template [[host_name("kernel_qwen4_moe_mm_mid_x" #NT_)]] kernel void kernel_qwen4_moe_mm_mid_x<NT_>( \
+    constant ds4_metal_args_qwen4_moe_mm &, device const char *, device const char *, device const int32_t *, \
+    device const int32_t *, device const float *, device float *, uint3, ushort, ushort); \
+template [[host_name("kernel_qwen4_moe_mm_down_x" #NT_)]] kernel void kernel_qwen4_moe_mm_down_x<NT_>( \
+    constant ds4_metal_args_qwen4_moe_mm &, device const char *, device const int32_t *, device const int32_t *, \
+    device const float *, device float *, uint3, ushort, ushort);
+QWEN4_MOE_MM_X_INSTANCE(1)
+QWEN4_MOE_MM_X_INSTANCE(2)
+QWEN4_MOE_MM_X_INSTANCE(4)
+QWEN4_MOE_MM_X_INSTANCE(8)
+#undef QWEN4_MOE_MM_X_INSTANCE
+
 template [[host_name("kernel_qwen4_moe_mm_down_nt1")]]
 kernel void kernel_qwen4_moe_mm_down<1, float, 64>(constant ds4_metal_args_qwen4_moe_mm &, device const char *, device const int32_t *, device const int32_t *, device const float *, device float *, uint3, ushort, ushort);
 
@@ -5109,8 +5551,11 @@ struct ds4_metal_args_qwen4_dense_mm {
 /* 8 consecutive weights of row `row` starting at element k0 (k0 % 8 == 0);
  * f32/f16 rows may end mid-tile (in_dim % 32 != 0), q8_0 rows cannot */
 static inline void qwen4_dm_stage8(device const char *row, uint k0, uint k_end, uint type, threadgroup float *dst) {
-    if (type == 8) {
-        qwen4_mm_stage8<float>(row, k0 / 32, (k0 % 32) / 8, 8u, dst);
+    if (type == 8 || type == 12 || type == 14) {   /* q4_K / q6_K rows are whole 256-blocks (host checks) */
+        qwen4_mm_stage8<float>(row, k0 / 32, (k0 % 32) / 8, type, dst);
+    } else if (type == 30) {
+        device const ushort *w = (device const ushort *)row + k0;
+        for (uint i = 0; i < 8; i++) dst[i] = k0 + i < k_end ? as_type<float>((uint)w[i] << 16) : 0.0f;
     } else if (type == 1) {
         device const half *w = (device const half *)row + k0;
         for (uint i = 0; i < 8; i++) dst[i] = k0 + i < k_end ? (float)w[i] : 0.0f;
@@ -5186,6 +5631,75 @@ kernel void kernel_qwen4_dense_mm(
         if (row < args.out_rows && t < args.n_tokens) {
             out[(uint64_t)tgpig.z * args.n_tokens * args.out_rows +
                 (uint64_t)t * args.out_rows + row] = Cs[sg][j][el];
+        }
+    }
+}
+
+/* kernel_qwen4_dense_mm on bigger tiles for prompt chunks (no k-split): RR rows x TT tokens a threadgroup, each
+ * simdgroup SI*8 rows x SJ*8 tokens of accumulators, so a staged 8-wide k slice feeds more multiplies per operand
+ * load. Every output still starts at zero and takes the same multiply-accumulates of the same staged values
+ * (qwen4_dm_stage8, x as float) in the same k-block and k-slice order: the 32 x 32 kernel's outputs bit for bit. */
+kernel void kernel_qwen4_dense_mm64(
+        constant ds4_metal_args_qwen4_dense_mm & args,
+        device const char  *w,
+        device const float *x,
+        device float       *out,
+        threadgroup float  *shm [[threadgroup(0)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint R = 64, TK = 32, K = QWEN4_DM_K, SI = 2, SJ = 4;   /* SG tile: SI*8 rows x SJ*8 tokens */
+    constexpr uint NSR = R / (SI * 8);                                   /* simdgroups along rows */
+    const uint row0 = tgpig.x * R;
+    const uint t0 = tgpig.y * TK;
+    if (row0 >= args.out_rows || t0 >= args.n_tokens) return;
+    threadgroup float As[R * K];
+    threadgroup float Bs[K * TK];
+    const uint sr = sgitg % NSR, st = sgitg / NSR;
+    simdgroup_float8x8 C[SI][SJ];
+    for (uint i = 0; i < SI; i++) for (uint j = 0; j < SJ; j++) C[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    const uint nk = (args.in_dim + K - 1) / K;
+    for (uint kb = 0; kb < nk; kb++) {
+        for (uint item = tid; item < R * 4; item += 128) {
+            const uint r = item / 4, q = item % 4;
+            if (row0 + r < args.out_rows) {
+                qwen4_dm_stage8(w + (uint64_t)(row0 + r) * args.row_bytes, kb * K + q * 8, args.in_dim,
+                                args.weight_type, As + r * K + q * 8);
+            } else {
+                for (uint i = 0; i < 8; i++) As[r * K + q * 8 + i] = 0.0f;
+            }
+        }
+        for (uint item = tid; item < TK * 4; item += 128) {
+            const uint tok = item % TK, kq = item / TK;
+            const uint t = t0 + tok;
+            for (uint i = 0; i < 8; i++) {
+                const uint kk = kq * 8 + i;
+                Bs[kk * TK + tok] = t < args.n_tokens && kb * K + kk < args.in_dim ?
+                                   x[(uint64_t)t * args.in_dim + kb * K + kk] : 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint sub = 0; sub < K / 8; sub++) {
+            simdgroup_float8x8 a[SI], bm[SJ];
+            for (uint i = 0; i < SI; i++) simdgroup_load(a[i], As + (sr * SI * 8 + i * 8) * K + sub * 8, K, 0, false);
+            for (uint j = 0; j < SJ; j++) simdgroup_load(bm[j], Bs + sub * 8 * TK + st * SJ * 8 + j * 8, TK, 0, false);
+            for (uint i = 0; i < SI; i++) for (uint j = 0; j < SJ; j++) simdgroup_multiply_accumulate(C[i][j], a[i], bm[j], C[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < SI; i++) for (uint j = 0; j < SJ; j++) {
+        const uint row = row0 + sr * SI * 8 + i * 8, t = t0 + st * SJ * 8 + j * 8;
+        if (row + 8 <= args.out_rows && t + 8 <= args.n_tokens) {
+            simdgroup_store(C[i][j], out + (uint64_t)t * args.out_rows + row, args.out_rows, 0, true);
+        } else {
+            threadgroup float *cs = shm + (uint)sgitg * 64u;
+            simdgroup_store(C[i][j], cs, 8, 0, false);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint e = tid % 32u; e < 64u; e += 32u) {
+                const uint r = e / 8, tk = e % 8;
+                if (row + r < args.out_rows && t + tk < args.n_tokens) out[(uint64_t)(t + tk) * args.out_rows + row + r] = cs[e];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 }

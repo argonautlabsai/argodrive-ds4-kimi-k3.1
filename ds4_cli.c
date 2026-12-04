@@ -570,6 +570,7 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
 
     const double t_prefill0 = cli_now_sec();
     ds4_session_set_progress(session, cli_prefill_progress_cb, &progress);
+    ds4_session_set_prefill_pipeline(session, true);   /* the callback only prints */
     ds4_session_set_display_progress(session,
                                      progress.use_color ? cli_prefill_progress_cb : NULL,
                                      progress.use_color ? &progress : NULL);
@@ -775,6 +776,7 @@ static int run_logits_dump(ds4_engine *engine, const cli_config *cfg, const ds4_
         .use_color = ds4_log_is_tty(stderr),
     };
     ds4_session_set_progress(session, cli_prefill_progress_cb, &progress);
+    ds4_session_set_prefill_pipeline(session, true);   /* the callback only prints */
     ds4_session_set_display_progress(session,
                                      progress.use_color ? cli_prefill_progress_cb : NULL,
                                      progress.use_color ? &progress : NULL);
@@ -863,6 +865,7 @@ static int run_logprob_dump(ds4_engine *engine, const cli_config *cfg, const ds4
         .use_color = ds4_log_is_tty(stderr),
     };
     ds4_session_set_progress(session, cli_prefill_progress_cb, &progress);
+    ds4_session_set_prefill_pipeline(session, true);   /* the callback only prints */
     ds4_session_set_display_progress(session,
                                      progress.use_color ? cli_prefill_progress_cb : NULL,
                                      progress.use_color ? &progress : NULL);
@@ -992,6 +995,7 @@ static int run_decode_consistency(ds4_engine *engine, const cli_config *cfg,
         .use_color = ds4_log_is_tty(stderr),
     };
     ds4_session_set_progress(live, cli_prefill_progress_cb, &progress);
+    ds4_session_set_prefill_pipeline(live, true);   /* the callback only prints */
     ds4_session_set_display_progress(live,
                                      progress.use_color ? cli_prefill_progress_cb : NULL,
                                      progress.use_color ? &progress : NULL);
@@ -2062,6 +2066,8 @@ static cli_config parse_options(int argc, char **argv) {
             c.gen.seed = parse_u64(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--quality")) {
             c.engine.quality = true;
+        } else if (!strcmp(arg, "--exact")) {
+            c.engine.exact = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
             c.engine.ssd_streaming = true;
         } else if (!strcmp(arg, "--ssd-streaming-cold")) {
