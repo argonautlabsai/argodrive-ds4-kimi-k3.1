@@ -71,8 +71,10 @@ each project runs them, not of the two quantization methods.
 ## Running it
 
 The layout is not GGUF: a routed expert's two matrices may be of different types from its neighbours', which GGUF's one
-type per tensor cannot express. It runs with the Argodrive engine for Ergo (CUDA, one or more NVIDIA cards, experts
-read from a drive as the router asks for them): `ds4-ergo-cuda MODEL_DIR --ids ... --tp --tp-dense own`.
+type per tensor cannot express. It runs with the Argodrive engine for Ergo, with the experts read from one or more
+drives as the router asks for them: on NVIDIA cards `ds4-ergo-cuda MODEL_DIR --ids ... --tp --tp-dense own`, and on a
+Mac with Apple silicon and 128 GB `ds4-ergo MODEL_DIR --ids ... [--mirror DIR]` (or `tools/ergo/ergo_chat.py MODEL_DIR
+"question"`).
 Source, the layout's specification and how this build was made:
 [github.com/argonautlabsai/argodrive-ds4-kimi-k3.1](https://github.com/argonautlabsai/argodrive-ds4-kimi-k3.1)
 (`tools/ergo/README.md`, "The 2-bit variant").
@@ -89,6 +91,19 @@ variant in the same session:
 
 A card's memory holds 1.8 times as many 2-bit experts, and they are read in 55 % of the time. With the experts on
 slower storage the gain is smaller: speed here is mostly reading.
+
+On a **MacBook Pro M5 Max (128 GB)**, the same chat, 60 GiB for experts in memory, the internal SSD plus up to two
+Thunderbolt 5 NVMe drives, cold / repeated (4 December 2026):
+
+| drives | Amazon-FMR/Ergo (MXFP4) | this variant | every routed expert in 2 bits |
+|---|---|---|---|
+| 1 | 1.43 / 1.52 tok/s | 2.13 / 2.27 tok/s | 3.10 / 3.32 tok/s |
+| 2 | 1.99 / 2.09 tok/s | 2.85 / 3.00 tok/s | 3.91 / 4.14 tok/s |
+| 3 | 2.40 / 2.51 tok/s | **3.14 / 3.27 tok/s** | 4.05 / 4.24 tok/s |
+
+The Metal engine's 2-bit products give exactly the results of the documented CPU order, and its replies stay as close
+to the CUDA engine's as the release's do. The Mac holds fewer experts in memory than two cards (60 GiB against
+147 GiB), so a token still reads 4.3 GiB of this variant there.
 
 ## How it was made
 
