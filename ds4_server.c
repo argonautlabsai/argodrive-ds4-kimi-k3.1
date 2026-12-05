@@ -1191,6 +1191,10 @@ static bool model_alias_disables_thinking(const char *model) {
             !strcmp(model, "qwen3.8-flash-next-no-think") ||
             !strcmp(model, "qwen3.8-flash-next-nothink") ||
             !strcmp(model, "qwen/qwen3.8-flash-next-chat") ||
+            !strcmp(model, "qwen4-35b-a3b-chat") ||
+            !strcmp(model, "qwen4-35b-a3b-no-think") ||
+            !strcmp(model, "qwen4-35b-a3b-nothink") ||
+            !strcmp(model, "qwen/qwen4-35b-a3b-chat") ||
             !strcmp(model, "glm-5.2-chat") ||
             !strcmp(model, "glm-5.2-no-think") ||
             !strcmp(model, "glm-5.2-nothink") ||
@@ -1206,6 +1210,8 @@ static bool model_alias_enables_thinking(const char *model) {
            (!strcmp(model, "deepseek-reasoner") ||
             !strcmp(model, "qwen3.8-flash-next-reasoner") ||
             !strcmp(model, "qwen/qwen3.8-flash-next-reasoner") ||
+            !strcmp(model, "qwen4-35b-a3b-reasoner") ||
+            !strcmp(model, "qwen/qwen4-35b-a3b-reasoner") ||
             !strcmp(model, "glm-5.2-reasoner") ||
             !strcmp(model, "zai/glm-5.2-reasoner") ||
             !strcmp(model, "glm-5.3-flash-reasoner") ||
@@ -1247,6 +1253,14 @@ static bool server_model_alias_known(const char *id) {
             !strcmp(id, "qwen/qwen3.8-flash-next") ||
             !strcmp(id, "qwen/qwen3.8-flash-next-chat") ||
             !strcmp(id, "qwen/qwen3.8-flash-next-reasoner") ||
+            !strcmp(id, "qwen4-35b-a3b") ||
+            !strcmp(id, "qwen4-35b-a3b-chat") ||
+            !strcmp(id, "qwen4-35b-a3b-no-think") ||
+            !strcmp(id, "qwen4-35b-a3b-nothink") ||
+            !strcmp(id, "qwen4-35b-a3b-reasoner") ||
+            !strcmp(id, "qwen/qwen4-35b-a3b") ||
+            !strcmp(id, "qwen/qwen4-35b-a3b-chat") ||
+            !strcmp(id, "qwen/qwen4-35b-a3b-reasoner") ||
             !strcmp(id, "deepseek-v4-pro") ||
             !strcmp(id, "glm-5.2") ||
             !strcmp(id, "glm-5.2-chat") ||
@@ -10249,7 +10263,8 @@ static bool server_encode_image(server *s, const server_image_input *input,
         return false;
     /* Row width must match the encoder's allocation: the mmproj projection
      * dim is validated to equal the model's n_embd at load (Qwen3.8 is
-     * 2560-wide, not 4096; a wrong width over-reads the source in put). */
+     * 2560-wide and Qwen 4 2048-wide, not 4096; a wrong width over-reads the
+     * source in put). */
     server_image_cache_put(&s->image_cache, input, out,
                             (uint32_t)ds4_engine_embd_dim(s->engine),
                             SERVER_IMAGE_CACHE_BYTES);
@@ -15207,13 +15222,9 @@ static bool send_models(server *s, int fd) {
     buf_puts(&b, "{\"object\":\"list\",\"data\":[");
     if (ds4_engine_is_deepseek41(s->engine)) {
         append_model_json(&b, s, server_model_id_from_engine(s->engine));
-    } else if (ds4_engine_is_qwen4(s->engine)) {
-        append_model_json(&b, s, "qwen3.8-flash-next");
-        buf_putc(&b, ',');
-        append_model_json(&b, s, "qwen3.8-flash-next-chat");
-        buf_putc(&b, ',');
-        append_model_json(&b, s, "qwen3.8-flash-next-reasoner");
-    } else if (ds4_engine_is_glm_dsa(s->engine)) {
+    } else if (ds4_engine_is_qwen4(s->engine) || ds4_engine_is_glm_dsa(s->engine)) {
+        /* the loaded model's id (Qwen3.8-Flash-Next or Qwen4-35B-A3B on the Qwen path) and its -chat / -reasoner
+         * aliases; a request may still name any model */
         const char *base = server_model_id_from_engine(s->engine);
         char variant[64];
         append_model_json(&b, s, base);
@@ -18293,6 +18304,17 @@ static void test_model_alias_thinking_controls(void) {
     TEST_ASSERT(server_model_alias_known("glm-5.3-flash"));
     TEST_ASSERT(server_model_alias_known("glm-5.3-flash-chat"));
     TEST_ASSERT(server_model_alias_known("glm-5.3-flash-reasoner"));
+    TEST_ASSERT(model_alias_disables_thinking("qwen4-35b-a3b-chat"));
+    TEST_ASSERT(model_alias_disables_thinking("qwen/qwen4-35b-a3b-chat"));
+    TEST_ASSERT(!model_alias_disables_thinking("qwen4-35b-a3b"));
+    TEST_ASSERT(model_alias_enables_thinking("qwen4-35b-a3b-reasoner"));
+    TEST_ASSERT(model_alias_enables_thinking("qwen/qwen4-35b-a3b-reasoner"));
+    TEST_ASSERT(server_model_alias_known("qwen4-35b-a3b"));
+    TEST_ASSERT(server_model_alias_known("qwen4-35b-a3b-chat"));
+    TEST_ASSERT(server_model_alias_known("qwen4-35b-a3b-reasoner"));
+    TEST_ASSERT(server_model_alias_known("qwen3.8-flash-next"));
+    TEST_ASSERT(server_model_alias_known("qwen3.8-flash-next-chat"));
+    TEST_ASSERT(server_model_alias_known("qwen3.8-flash-next-reasoner"));
 }
 
 static void test_api_thinking_controls_parse(void) {

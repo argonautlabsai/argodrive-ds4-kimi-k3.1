@@ -1453,7 +1453,12 @@ extern "C" int ds4_gpu_decode_graphs_supported(void) {
 /* Stream the decode-island kernels launch on.  Legacy NULL stream in
  * eager mode (unchanged behavior); the capture stream while a capture
  * or replay is in flight. */
+/* Qwen full TP (ds4_qwen4_ftp.cuh): while a card's thread queues work beside its main stream (the shared expert of
+ * a decode step), its launches go to that card's side stream. */
+static thread_local cudaStream_t g_ftp_side_now;
+
 static inline cudaStream_t cuda_decode_stream(void) {
+    if (g_ftp_side_now) return g_ftp_side_now;
     if (g_dsv41_shared.active) return g_dsv41_shared.stream;
     if (g_tp2g_capturing >= 0) return g_tp2g_stream[g_tp2g_capturing];   /* TP2-G */
     return g_decode_graph_capturing ? g_decode_graph_stream : (cudaStream_t)0;

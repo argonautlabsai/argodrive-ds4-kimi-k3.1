@@ -609,6 +609,13 @@ int ds4_image_preprocess_glm53(
     return 1;
 }
 
+/* Python's round(): halves go to the even neighbour (round(62.5) == 62) */
+static double ds4_round_half_even(double x) {
+    double r = floor(x + 0.5);
+    if (r - x == 0.5 && fmod(r, 2.0) != 0.0) r -= 1.0;
+    return r;
+}
+
 int ds4_image_preprocess_qwen4(
         ds4_image_patches *out,
         const ds4_image *image,
@@ -621,7 +628,7 @@ int ds4_image_preprocess_qwen4(
     memset(out, 0, sizeof(*out));
     if (!image || !image->rgb || image->width == 0 || image->height == 0 ||
         min_image_tokens == 0 || max_image_tokens < min_image_tokens) {
-        ds4_image_error(error, error_cap, "invalid Qwen3.8 image preprocessing parameters");
+        ds4_image_error(error, error_cap, "invalid Qwen image preprocessing parameters");
         return 0;
     }
     const double h = image->height, w = image->width;
@@ -629,11 +636,14 @@ int ds4_image_preprocess_qwen4(
         ds4_image_error(error, error_cap, "image aspect ratio must be below 200");
         return 0;
     }
-    /* Qwen2VL smart_resize: round to the factor, then scale into [min, max] pixels */
+    /* Qwen2VL smart_resize: round to the factor with Python's round, as the
+     * HF processor and llama.cpp do (a 2000-pixel edge gives 1984, not 2016;
+     * an edge under 16 pixels gives 0 and the min-pixels branch scales it up),
+     * then scale into [min, max] pixels */
     const double min_pixels = (double)min_image_tokens * factor * factor;
     const double max_pixels = (double)max_image_tokens * factor * factor;
-    double h_bar = fmax(factor, round(h / factor) * factor);
-    double w_bar = fmax(factor, round(w / factor) * factor);
+    double h_bar = ds4_round_half_even(h / factor) * factor;
+    double w_bar = ds4_round_half_even(w / factor) * factor;
     if (h_bar * w_bar > max_pixels) {
         const double beta = sqrt(h * w / max_pixels);
         h_bar = fmax(factor, floor(h / beta / factor) * factor);
@@ -643,6 +653,8 @@ int ds4_image_preprocess_qwen4(
         h_bar = ceil(h * beta / factor) * factor;
         w_bar = ceil(w * beta / factor) * factor;
     }
+    h_bar = fmax(factor, h_bar);
+    w_bar = fmax(factor, w_bar);
     const uint32_t target_height = (uint32_t)h_bar, target_width = (uint32_t)w_bar;
     if (target_width > DS4_IMAGE_MAX_DIMENSION || target_height > DS4_IMAGE_MAX_DIMENSION ||
         (uint64_t)target_width * target_height > DS4_IMAGE_MAX_PIXELS) {

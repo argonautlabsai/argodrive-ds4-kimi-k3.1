@@ -22,7 +22,9 @@
  * the experts' rows (both cards then form the weighted sum in the one-card slot order and update the stream). */
 
 enum { QWEN4_FTP_SLOT_HEADS = 0, QWEN4_FTP_SLOT_BLOCK = 1, QWEN4_FTP_SLOT_MOE = 2, QWEN4_FTP_SLOT_ARGMAX = 3,
-       QWEN4_FTP_SEGS = 8 };
+       QWEN4_FTP_SLOT_SHARED = 4, QWEN4_FTP_SLOT_MOE_HALF = 5, QWEN4_FTP_SLOT_SHMID = 6,
+       QWEN4_FTP_SLOT_SIDE = 7,   /* posted by a card's side stream to its own main stream */
+       QWEN4_FTP_SEGS = 8, QWEN4_FTP_ROW_SEGS = 256 };
 
 typedef struct {
     uint32_t k0, nk;     /* GDN key heads */
@@ -47,6 +49,9 @@ static bool qwen4_ftp_requested(void) {
     return s && s[0] && strcmp(s, "0") != 0;
 }
 
+static bool qwen4_ftp_placement_load(void);
+static void qwen4_ftp_route_counts_init(void);
+
 /* The shard of each card. Head counts must split evenly; experts and vocabulary rows split at the middle. */
 static bool qwen4_ftp_plan(void) {
     const uint32_t K = DS4_N_LIN_K_HEAD, V = DS4_N_LIN_V_HEAD, H = DS4_N_HEAD, HKV = DS4_N_HEAD_KV;
@@ -61,6 +66,8 @@ static bool qwen4_ftp_plan(void) {
         const char *e = getenv("DS4_QWEN4_FTP_OUT_WHOLE");
         g_qwen4_ftp_out_whole = !(e && e[0] && strcmp(e, "0") == 0);
     }
+    if (!qwen4_ftp_placement_load()) return false;
+    qwen4_ftp_route_counts_init();
     for (int c = 0; c < 2; c++) {
         qwen4_ftp_shard *s = &g_qwen4_ftp_shard[c];
         s->nk = K / 2u; s->k0 = (uint32_t)c * s->nk;
@@ -90,12 +97,85 @@ static bool qwen4_ftp_shared_here(uint32_t il) {
 }
 static bool qwen4_ftp_shared_both(uint32_t il) { return ds4_qwen4_layer_is_nextn(il); }
 
+/* the shared experts' weights on both cards (about 2 MiB a layer) */
+static bool qwen4_ftp_shexp_both(void) {
+    static int v = -1;
+    if (v < 0) v = (int)qwen4_env_u32("DS4_QWEN4_FTP_SHEXP_BOTH", 1u);
+    return v != 0;
+}
+
 /* Row segments (global row, rows), in shard order, of a card's part of a sharded matrix. 0: replicated. */
-typedef struct { uint32_t n, g0[QWEN4_FTP_SEGS], len[QWEN4_FTP_SEGS]; } qwen4_ftp_rows;
+typedef struct { uint32_t n, g0[QWEN4_FTP_ROW_SEGS], len[QWEN4_FTP_ROW_SEGS]; } qwen4_ftp_rows;
 
 static void qwen4_ftp_rows_add(qwen4_ftp_rows *r, uint32_t g0, uint32_t len) {
-    if (r->n < QWEN4_FTP_SEGS) { r->g0[r->n] = g0; r->len[r->n] = len; r->n++; }
+    if (r->n && r->g0[r->n - 1] + r->len[r->n - 1] == g0) { r->len[r->n - 1] += len; return; }   /* a run */
+    if (r->n < QWEN4_FTP_ROW_SEGS) { r->g0[r->n] = g0; r->len[r->n] = len; r->n++; }
 }
+
+/* ---- Expert placement (DS4_QWEN4_FTP_PLACEMENT=file) ----
+ * Which routed experts a card owns, per layer. Without a file: the first half of the experts on the first card. A file
+ * names, for each layer, the 256 expert ids in a new order ("virtual" ids 0..255); the first card owns the first half of
+ * that order. Its weights are installed in that order, and the router's choices are renamed to virtual ids (one small
+ * kernel a layer) before the experts run: the slots, their weights and the order of the sum stay as they are, so the
+ * output does not change; only which card computes an expert does. Lines: "layer e_0 e_1 ... e_255" (missing layers
+ * keep the identity); tools/qwen4/ftp_placement.py writes such a file from expert counts
+ * (DS4_QWEN4_FTP_ROUTE_COUNTS=file writes those). */
+static int32_t *g_qwen4_ftp_order;   /* [layer][N]: physical expert at each virtual id, NULL: identity */
+static int32_t *g_qwen4_ftp_virt;    /* [layer][N]: virtual id of each physical expert */
+static ds4_gpu_tensor *g_qwen4_ftp_virt_dev[2];
+
+static bool qwen4_ftp_placement_load(void) {
+    const char *path = getenv("DS4_QWEN4_FTP_PLACEMENT");
+    if (!path || !path[0]) return true;
+    const uint32_t L = DS4_N_LAYER, N = DS4_N_EXPERT;
+    FILE *fp = fopen(path, "r");
+    if (!fp) { fprintf(stderr, "ds4: Qwen full TP placement %s: %s\n", path, strerror(errno)); return false; }
+    g_qwen4_ftp_order = xmalloc((size_t)L * N * sizeof(int32_t));
+    g_qwen4_ftp_virt = xmalloc((size_t)L * N * sizeof(int32_t));
+    for (uint32_t l = 0; l < L; l++) for (uint32_t e = 0; e < N; e++) g_qwen4_ftp_order[(size_t)l * N + e] = (int32_t)e;
+    unsigned layers = 0;
+    int il;
+    bool ok = true;
+    while (ok && fscanf(fp, "%d", &il) == 1) {
+        if (il < 0 || (uint32_t)il >= L) { ok = false; break; }
+        bool seen[1024] = {false};
+        for (uint32_t v = 0; v < N && ok; v++) {
+            int e;
+            ok = fscanf(fp, "%d", &e) == 1 && e >= 0 && (uint32_t)e < N && N <= 1024 && !seen[e];
+            if (ok) { seen[e] = true; g_qwen4_ftp_order[(size_t)il * N + v] = e; }
+        }
+        layers++;
+    }
+    fclose(fp);
+    if (!ok) {
+        fprintf(stderr, "ds4: Qwen full TP placement %s: not a permutation of %u experts a layer\n", path, N);
+        return false;
+    }
+    for (uint32_t l = 0; l < L; l++)
+        for (uint32_t v = 0; v < N; v++) g_qwen4_ftp_virt[(size_t)l * N + g_qwen4_ftp_order[(size_t)l * N + v]] = (int32_t)v;
+    fprintf(stderr, "ds4: Qwen full TP: expert placement from %s (%u layers)\n", path, layers);
+    return true;
+}
+
+/* the virtual ids on both cards (at engine open, after ds4_gpu_ftp_init) */
+static bool qwen4_ftp_placement_upload(void) {
+    if (!g_qwen4_ftp_order) return true;
+    const uint64_t bytes = (uint64_t)DS4_N_LAYER * DS4_N_EXPERT * sizeof(int32_t);
+    for (int c = 0; c < 2; c++) {
+        if (!g_qwen4_ftp_virt_dev[c]) g_qwen4_ftp_virt_dev[c] = ds4_gpu_tensor_alloc_ptr_on(c, bytes);
+        if (!g_qwen4_ftp_virt_dev[c] || !ds4_gpu_tensor_write(g_qwen4_ftp_virt_dev[c], 0, g_qwen4_ftp_virt, bytes))
+            return false;
+    }
+    return true;
+}
+
+/* card c's experts of layer il as row segments of the expert tensors, in its virtual order */
+static void qwen4_ftp_expert_rows(qwen4_ftp_rows *r, const qwen4_ftp_shard *s, int il) {
+    if (!g_qwen4_ftp_order || il < 0) { qwen4_ftp_rows_add(r, s->e0, s->ne); return; }
+    const int32_t *ord = g_qwen4_ftp_order + (size_t)il * DS4_N_EXPERT;
+    for (uint32_t v = s->e0; v < s->e0 + s->ne; v++) qwen4_ftp_rows_add(r, (uint32_t)ord[v], 1u);
+}
+
 
 /* GDN value heads of a card: (j K + k0 .. j K + k0 + nk - 1) for j < V / K, scaled by `unit` rows a head */
 static void qwen4_ftp_value_rows(qwen4_ftp_rows *r, const qwen4_ftp_shard *s, uint32_t base, uint32_t unit) {
@@ -140,11 +220,13 @@ static int qwen4_ftp_tensor_plan(const ds4_weights *w, const ds4_tensor *t, int 
         }
     }
     if (t == l->ffn_gate_exps || t == l->ffn_up_exps || t == l->ffn_down_exps) {
-        qwen4_ftp_rows_add(r, s->e0, s->ne);
+        qwen4_ftp_expert_rows(r, s, il);
         return 1;
     }
     if (t == l->ffn_gate_shexp || t == l->ffn_up_shexp || t == l->ffn_down_shexp) {
-        if (ds4_qwen4_layer_is_nextn((uint32_t)il)) return 0;
+        /* on both cards (a prompt chunk splits it between them: qwen4_ftp_moe), or on the card that runs it in decode
+         * (DS4_QWEN4_FTP_SHEXP_BOTH=0) */
+        if (ds4_qwen4_layer_is_nextn((uint32_t)il) || qwen4_ftp_shexp_both()) return 0;
         return ((uint32_t)il & 1u) == (uint32_t)(card ? 1 : 0) ? 2 : 3;
     }
     return 0;
@@ -188,7 +270,7 @@ static int qwen4_ftp_install(const ds4_model *model, const ds4_weights *w, qwen4
                 fprintf(stderr, "ds4: Qwen full TP: cannot divide %.*s\n", (int)t->name.len, t->name.ptr);
                 return -1;
             }
-            uint64_t offs[QWEN4_FTP_SEGS], lens[QWEN4_FTP_SEGS];
+            uint64_t offs[QWEN4_FTP_ROW_SEGS], lens[QWEN4_FTP_ROW_SEGS];
             for (uint32_t k = 0; k < r.n; k++) {
                 offs[k] = t->abs_offset + (uint64_t)r.g0[k] * ub;
                 lens[k] = (uint64_t)r.len[k] * ub;
@@ -222,7 +304,7 @@ static int qwen4_ftp_install(const ds4_model *model, const ds4_weights *w, qwen4
     X(snap0_ple_hist) X(pos3) X(host_pos3) X(host_row) X(ngram_ahead) X(pin_base) X(pin_ngram) \
     X(pin_top) X(steer_dirs) X(other_set) X(pos3_other) X(tw_ple_hist) X(tw_logits) \
     X(ftp_full) X(ftp_wide) X(ftp_part_in) X(ftp_sel) X(ftp_ga) X(ftp_gb) X(ftp_pairs) \
-    X(ftp_x_full) X(ftp_x_blk) X(ftp_x_part_in) X(ftp_x_sh) X(ftp_x_pairs)
+    X(ftp_x_full) X(ftp_x_blk) X(ftp_x_part_in) X(ftp_x_sh) X(ftp_x_shmid) X(ftp_x_pairs)
 #define QWEN4_FTP_CARD_ARRAYS(X) \
     X(layer_lin_state) X(layer_lin_hist) X(layer_k_cache) X(layer_v_cache) X(layer_ik_cache) X(layer_block_key) \
     X(snap_lin_state) X(snap_lin_hist) X(snap2_lin_state) X(snap2_lin_hist) X(snap0_lin_state) X(snap0_lin_hist) \
@@ -473,14 +555,30 @@ static bool qwen4_ftp_proj(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4
         }
         return true;
     }
+    /* a prompt chunk: the card's rows alone with the kernel of the whole shape (cuBLASLt, checked), else the whole
+     * shape's GEMMs with only this card's rows unpacked */
+    const int part = ds4_gpu_ftp_dense_part_tensor(out, Ml, 0, x, m->map, m->size, w->abs_offset, w->type, T, K, M, r->n,
+                                                   r->g0, r->len);
+    if (part >= 0) {
+        if (!part) fprintf(stderr, "ds4: Qwen full TP: %.*s rows failed (T=%u)\n", (int)w->name.len, w->name.ptr, T);
+        return part > 0;
+    }
     if (!ds4_gpu_ftp_dense_wide_tensor(g->ftp_wide, x, m->map, m->size, w->abs_offset, w->type, T, K, M, r->n, r->g0,
                                        r->len)) {
         fprintf(stderr, "ds4: Qwen full TP: %.*s whole-shape product failed (T=%u)\n", (int)w->name.len, w->name.ptr, T);
         return false;
     }
-    uint32_t dst[QWEN4_FTP_SEGS], at = 0;
+    uint32_t dst[QWEN4_FTP_ROW_SEGS], at = 0;
     for (uint32_t k = 0; k < r->n; k++) { dst[k] = at; at += r->len[k]; }
     return ds4_gpu_ftp_push_rows(UINT32_MAX, g->ftp_wide, 0, M, out, NULL, 0, Ml, T, r->n, r->g0, dst, r->len) != 0;
+}
+
+/* The wait for the other card's heads before the output projection. (Measured 4 Dec 2026 and not kept: the wait taken
+ * by the projection's GEMV into its own start, 222.4 against 226.5 tok/s, every block of the GEMV polling the counter;
+ * and taken by the push of this card's heads at its end, no faster.) */
+static bool qwen4_ftp_wait_heads(uint32_t T) {
+    (void)T;
+    return ds4_gpu_ftp_wait(QWEN4_FTP_SLOT_HEADS) != 0;
 }
 
 /* The block output: this card's output rows of w over the gathered input `full` (T rows of K), handed to both cards'
@@ -490,20 +588,41 @@ static bool qwen4_ftp_out_rows(ds4_qwen4_gpu_graph *g, const ds4_model *m, const
     const qwen4_ftp_shard *s = qwen4_ftp_me();
     const uint32_t K = (uint32_t)w->dim[0], M = (uint32_t)w->dim[1];
     if (M != DS4_N_EMBD) return false;
-    if (g_qwen4_ftp_out_whole) return qwen4_gemv(g->blk, m, w, full, T);   /* the one-card product on both cards */
     bool ok;
     uint32_t src_col, src_stride;
-    if (qwen4_ftp_rows_path(T)) {
+    if (g_qwen4_ftp_out_whole) {
+        /* the one-card product on both cards; a prompt chunk whose GEMM kernel runs on a card's rows alone: each card
+         * its rows of the whole matrix, then both halves to both cards (DS4_QWEN4_FTP_OUT_SPLIT=0: whole on both) */
+        static int split = -1;
+        if (split < 0) split = (int)qwen4_env_u32("DS4_QWEN4_FTP_OUT_SPLIT", 1u);
+        const uint64_t rb = qwen4_ftp_unit_bytes(w, false);
+        const uint32_t g0 = s->r0, len = s->nr;
+        const int part = !split || qwen4_ftp_rows_path(T) || !rb ? -1 :
+            ds4_gpu_ftp_dense_part_tensor(g->ftp_wide, s->nr, 0, full, m->map, m->size, w->abs_offset + (uint64_t)s->r0 * rb,
+                                          w->type, T, K, M, 1, &g0, &len);
+        if (part < 0) return qwen4_gemv(g->blk, m, w, full, T);
+        ok = part > 0;
+        src_col = 0;
+        src_stride = s->nr;
+    } else if (qwen4_ftp_rows_path(T)) {
         ok = ds4_gpu_qwen4_dense_mm_rows_tensor(g->ftp_wide, full, m->map, m->size, w->abs_offset, w->type, T, K,
                                                 s->nr, M) != 0;
         src_col = 0;
         src_stride = s->nr;
     } else {
         const uint32_t g0 = s->r0, len = s->nr;
-        ok = ds4_gpu_ftp_dense_wide_tensor(g->ftp_wide, full, m->map, m->size, w->abs_offset, w->type, T, K, M, 1,
-                                           &g0, &len) != 0;
-        src_col = s->r0;
-        src_stride = M;
+        const int part = ds4_gpu_ftp_dense_part_tensor(g->ftp_wide, s->nr, 0, full, m->map, m->size, w->abs_offset, w->type,
+                                                       T, K, M, 1, &g0, &len);
+        if (part >= 0) {
+            ok = part > 0;
+            src_col = 0;
+            src_stride = s->nr;
+        } else {
+            ok = ds4_gpu_ftp_dense_wide_tensor(g->ftp_wide, full, m->map, m->size, w->abs_offset, w->type, T, K, M, 1,
+                                               &g0, &len) != 0;
+            src_col = s->r0;
+            src_stride = M;
+        }
     }
     if (!ok) {
         fprintf(stderr, "ds4: Qwen full TP: %.*s output rows failed (T=%u)\n", (int)w->name.len, w->name.ptr, T);
@@ -552,7 +671,7 @@ static bool qwen4_ftp_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const d
          /* the output norm writes the heads straight to both cards, at their places in the layer's value heads */
          ds4_gpu_ftp_gdn_out_push(QWEN4_FTP_SLOT_HEADS, g->lin_o, g->z, m->map, m->size, l->lin_norm->abs_offset, T,
                                   nv, D, DS4_RMS_EPS, g->ftp_full, g->ftp_x_full, V, K, nk, s->k0) &&
-         ds4_gpu_ftp_wait(QWEN4_FTP_SLOT_HEADS);
+         qwen4_ftp_wait_heads(T);
     return ok && qwen4_ftp_out_rows(g, m, l->lin_out, g->ftp_full, T);
 }
 
@@ -598,12 +717,51 @@ static bool qwen4_ftp_attention_out(ds4_qwen4_gpu_graph *g, const ds4_model *m, 
     const uint32_t src = 0, dst = s->h0 * D, len = s->nh * D;
     return ds4_gpu_ftp_push_rows(QWEN4_FTP_SLOT_HEADS, attn_o, 0, s->nh * D, g->ftp_full, g->ftp_x_full, 0, H * D,
                                  rows, 1, &src, &dst, &len) &&
-           ds4_gpu_ftp_wait(QWEN4_FTP_SLOT_HEADS) &&
+           qwen4_ftp_wait_heads(rows) &&
            qwen4_ftp_out_rows(g, m, l->attn_output, g->ftp_full, rows);
 }
 
 /* The routed and shared experts of a layer on this card and the weighted sum on both (qwen4_graph_moe_impl for one
  * card on CUDA). last_only: only the last row's experts and sum (the predictor's catch-up). */
+/* DS4_QWEN4_FTP_ROUTE_COUNTS=file (a measurement: a read of the router's choices a layer): how often each expert of
+ * each layer was chosen, by the first card's thread, written at exit as "layer count_0 ... count_255" lines plus a
+ * "rows R" line; the input of tools/qwen4/ftp_placement.py */
+static uint64_t *g_qwen4_ftp_route_counts, g_qwen4_ftp_route_rows;
+static const char *g_qwen4_ftp_route_path;
+
+static void qwen4_ftp_route_counts_write(void) {
+    FILE *fp = g_qwen4_ftp_route_path ? fopen(g_qwen4_ftp_route_path, "w") : NULL;
+    if (!fp) return;
+    fprintf(fp, "rows %llu\n", (unsigned long long)g_qwen4_ftp_route_rows);
+    for (uint32_t l = 0; l < DS4_N_LAYER; l++) {
+        fprintf(fp, "%u", l);
+        for (uint32_t e = 0; e < DS4_N_EXPERT; e++)
+            fprintf(fp, " %llu", (unsigned long long)g_qwen4_ftp_route_counts[(size_t)l * DS4_N_EXPERT + e]);
+        fputc('\n', fp);
+    }
+    fclose(fp);
+}
+
+static void qwen4_ftp_route_counts_init(void) {
+    const char *p = getenv("DS4_QWEN4_FTP_ROUTE_COUNTS");
+    if (!p || !p[0] || g_qwen4_ftp_route_counts) return;
+    g_qwen4_ftp_route_path = p;
+    g_qwen4_ftp_route_counts = calloc((size_t)DS4_N_LAYER * DS4_N_EXPERT, sizeof(uint64_t));
+    if (g_qwen4_ftp_route_counts) atexit(qwen4_ftp_route_counts_write);
+}
+
+static void qwen4_ftp_count_routes(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t T) {
+    if (t_qwen4_ftp_card || il >= DS4_N_LAYER) return;
+    const uint32_t n = T * DS4_N_EXPERT_USED;
+    int32_t *ids = xmalloc((size_t)n * sizeof(int32_t));
+    if (ds4_gpu_tensor_read(g->selected, 0, ids, (uint64_t)n * sizeof(int32_t))) {
+        for (uint32_t i = 0; i < n; i++)
+            if (ids[i] >= 0 && (uint32_t)ids[i] < DS4_N_EXPERT) g_qwen4_ftp_route_counts[(size_t)il * DS4_N_EXPERT + ids[i]]++;
+        if (il == 0) g_qwen4_ftp_route_rows += T;
+    }
+    free(ids);
+}
+
 static bool qwen4_ftp_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
                           uint32_t T, bool last_only) {
     const qwen4_ftp_shard *s = qwen4_ftp_me();
@@ -612,6 +770,11 @@ static bool qwen4_ftp_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_
               ds4_gpu_qwen4_router_topk_tensor(g->selected, g->weights, g->router, g->mixed, m->map, m->size,
                                                l->ffn_gate_inp_shexp->abs_offset, l->ffn_gate_inp_shexp->type,
                                                DS4_N_EMBD, g->sh_gate_logit, T, DS4_N_EXPERT, NS);
+    if (ok && g_qwen4_ftp_route_counts) qwen4_ftp_count_routes(g, il, T);
+    /* the router's choices as virtual expert ids (expert placement) */
+    if (ok && g_qwen4_ftp_order)
+        ok = ds4_gpu_ftp_remap(g->selected, g_qwen4_ftp_virt_dev[t_qwen4_ftp_card], (uint32_t)(il * DS4_N_EXPERT),
+                               T * NS) != 0;
     ds4_gpu_tensor **fields[] = { &g->mixed, &g->selected, &g->weights, &g->sh_gate_logit, &g->R, &g->inj };
     ds4_gpu_tensor *saved[6] = {0}, *views[6] = {0};
     bool bound = false;
@@ -651,6 +814,18 @@ static bool qwen4_ftp_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_
         g->verify_rows_exact && T <= g->cap_tokens && l->ffn_gate_exps->type == DS4_TENSOR_Q4_K &&
         l->ffn_up_exps->type == DS4_TENSOR_Q4_K && l->ffn_down_exps->type == DS4_TENSOR_MXFP4;
     const bool sh_here = qwen4_ftp_shared_here(il), sh_both = qwen4_ftp_shared_both(il);
+    /* a decode step's shared expert runs on its card's side stream beside the routed experts (its three GEMVs are a
+     * chain of their own; one card runs them before the routed ones). DS4_QWEN4_FTP_SIDE=0: in line. */
+    static int side_env = -1;
+    if (side_env < 0) side_env = (int)qwen4_env_u32("DS4_QWEN4_FTP_SIDE", 1u);
+    const bool side = side_env && !mm && shared_dense && !exact_grouped && !grouped && qwen4_ftp_rows_path(T);
+    /* the fused hand-over and sum (below) of a card that runs the shared expert on its side stream: it sends its rows
+     * first and then holds for the side stream's post, instead of the main stream waiting for the side stream before
+     * it (DS4_QWEN4_FTP_SIDE_SELF=0: the wait) */
+    static int fused_env = -1, side_self_env = -1;
+    if (fused_env < 0) fused_env = (int)qwen4_env_u32("DS4_QWEN4_FTP_FUSED", 1u);
+    if (side_self_env < 0) side_self_env = (int)qwen4_env_u32("DS4_QWEN4_FTP_SIDE_SELF", 1u);
+    const bool side_self = side && sh_here && fused_env && side_self_env && ds4_gpu_ftp_fused_fits(T, DS4_N_EMBD);
     /* where the shared expert's rows end up: sh_out (dense, or the exact block's slot kernels) or the experts'
      * launch's own slot NS (the row kernels with the shared expert as a slot) */
     const bool sh_slot = !mm && !shared_dense && !exact_grouped;
@@ -660,21 +835,85 @@ static bool qwen4_ftp_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_
         ok = false;
     }
     const uint32_t NO = mm ? NS : NS + (sh_slot ? 1u : 0u);
-    ok = ok && ds4_gpu_ftp_localize(g->ftp_sel, g->selected, T * NS, s->e0, s->e0 + NEl);
+    /* the decode kernels read the router's ids through the card's expert window (ds4_gpu_ftp_set_expert_window);
+     * the kernels that build lists of a card's experts take its own numbers */
+    const bool lists = mm || exact_grouped || grouped;
+    if (lists) ok = ok && ds4_gpu_ftp_localize(g->ftp_sel, g->selected, T * NS, s->e0, s->e0 + NEl);
+    /* A prompt chunk sums by elements: each card sums its half of the model width whole (the rows' elements of that
+     * half are all it needs from the other card) and hands its sums to the other card (DS4_QWEN4_FTP_ESPLIT=0: each
+     * card sums every element). Then the shared expert is split as well, so neither card waits for the other's
+     * (DS4_QWEN4_FTP_SHSPLIT=0: on one card): each card the products of half its FF rows, swapped, then the rows of
+     * its half of the model width, each with the GEMM kernel of the whole shape; and the expert down projection writes
+     * the other card's elements straight to it (DS4_QWEN4_FTP_PEER_DOWN=0: a copy afterwards). */
+    static int esplit_env = -1, shsplit_env = -1, peer_down_env = -1;
+    if (esplit_env < 0) esplit_env = (int)qwen4_env_u32("DS4_QWEN4_FTP_ESPLIT", 1u);
+    if (shsplit_env < 0) shsplit_env = (int)qwen4_env_u32("DS4_QWEN4_FTP_SHSPLIT", 1u);
+    if (peer_down_env < 0) peer_down_env = (int)qwen4_env_u32("DS4_QWEN4_FTP_PEER_DOWN", 1u);
+    const qwen4_ftp_shard *po = &g_qwen4_ftp_shard[t_qwen4_ftp_card ? 0 : 1];
+    const bool esplit = esplit_env && mm && s->nr && po->nr && !((s->r0 | s->nr | po->r0 | po->nr) & 3u) &&
+                        s->r0 + s->nr <= E && po->r0 + po->nr <= E;
+    const uint32_t Fs = (uint32_t)l->ffn_gate_shexp->dim[1];   /* the shared expert's FF rows (sh_* hold F a row) */
+    const bool shsplit = esplit && shsplit_env && !sh_both && qwen4_ftp_shexp_both() && Fs >= 2u && Fs <= F &&
+        (uint32_t)l->ffn_up_shexp->dim[1] == Fs && (uint32_t)l->ffn_down_shexp->dim[0] == Fs &&
+        ds4_gpu_ftp_part_ok(l->ffn_gate_shexp->type, T, E, Fs) && ds4_gpu_ftp_part_ok(l->ffn_up_shexp->type, T, E, Fs) &&
+        ds4_gpu_ftp_part_ok(l->ffn_down_shexp->type, T, Fs, E);
+    const bool peer_down = esplit && peer_down_env && (shsplit || sh_both);
+    bool moe_sent = false;
     if (ok && mm) {
         ok = ds4_gpu_qwen4_moe_build_lists_tensor(g->moe_lists, g->moe_counts, g->ftp_sel, T, NS, NEl, g->cap_tokens) &&
              ds4_gpu_qwen4_moe_mm_mid_tensor(g->mid, g->mixed, g->moe_lists, g->moe_counts, m->map, m->size,
                                              l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
-                                             l->ffn_gate_exps->type, NEl, T, NS, NS, E, F, g->cap_tokens) &&
-             ds4_gpu_qwen4_moe_mm_down_tensor(g->part, g->mid, g->moe_lists, g->moe_counts, m->map, m->size,
-                                              l->ffn_down_exps->abs_offset, l->ffn_down_exps->type, NEl, T, NS, NS, F, E,
-                                              g->cap_tokens);
-        if (ok && sh_here)
+                                             l->ffn_gate_exps->type, NEl, T, NS, NS, E, F, g->cap_tokens);
+        if (ok && peer_down) ok = ds4_gpu_ftp_mm_peer_begin(g->ftp_x_part_in, po->r0, po->r0 + po->nr) != 0;
+        ok = ok && ds4_gpu_qwen4_moe_mm_down_tensor(g->part, g->mid, g->moe_lists, g->moe_counts, m->map, m->size,
+                                                    l->ffn_down_exps->abs_offset, l->ffn_down_exps->type, NEl, T, NS, NS,
+                                                    F, E, g->cap_tokens);
+        if (peer_down) {   /* this card's rows are on the other card (or a copy sends them) */
+            const bool wrote = ds4_gpu_ftp_mm_peer_end() != 0;
+            ok = ok && (wrote ? ds4_gpu_ftp_post(QWEN4_FTP_SLOT_MOE) :
+                        ds4_gpu_ftp_push_moe(QWEN4_FTP_SLOT_MOE, g->part, g->ftp_x_part_in, g->selected, (int32_t)s->e0,
+                                             (int32_t)(s->e0 + NEl), T, NS, NO, E, po->r0, po->nr, NULL, NULL)) != 0;
+            moe_sent = true;
+        }
+        if (ok && shsplit) {
+            const uint32_t fh = Fs / 2u, f0 = t_qwen4_ftp_card ? fh : 0u, fn = t_qwen4_ftp_card ? Fs - fh : fh;
+            const uint64_t rg = qwen4_ftp_unit_bytes(l->ffn_gate_shexp, false), ru = qwen4_ftp_unit_bytes(l->ffn_up_shexp, false),
+                           rd = qwen4_ftp_unit_bytes(l->ffn_down_shexp, false);
+            const uint32_t d0 = s->r0, dn = s->nr;
+            /* ([T][Fs] rows in the sh_* tensors, as one card's products leave them) */
+            ok = ds4_gpu_ftp_dense_part_tensor(g->sh_gate, Fs, f0, g->mixed, m->map, m->size,
+                                               l->ffn_gate_shexp->abs_offset + (uint64_t)f0 * rg, l->ffn_gate_shexp->type,
+                                               T, E, Fs, 1, &f0, &fn) > 0 &&
+                 ds4_gpu_ftp_dense_part_tensor(g->sh_up, Fs, f0, g->mixed, m->map, m->size,
+                                               l->ffn_up_shexp->abs_offset + (uint64_t)f0 * ru, l->ffn_up_shexp->type,
+                                               T, E, Fs, 1, &f0, &fn) > 0 &&
+                 ds4_gpu_ftp_swiglu_push(QWEN4_FTP_SLOT_SHMID, g->sh_gate, g->sh_up, g->sh_mid, g->ftp_x_shmid, T, Fs, f0,
+                                         fn) &&
+                 ds4_gpu_ftp_wait(QWEN4_FTP_SLOT_SHMID) &&
+                 ds4_gpu_ftp_dense_part_tensor(g->sh_out, E, d0, g->sh_mid, m->map, m->size,
+                                               l->ffn_down_shexp->abs_offset + (uint64_t)d0 * rd, l->ffn_down_shexp->type,
+                                               T, Fs, E, 1, &d0, &dn) > 0;
+            if (!ok) fprintf(stderr, "ds4: Qwen full TP: the split shared expert failed (layer %u, T=%u)\n", il, T);
+        } else if (ok && sh_here)
             ok = qwen4_gemv_pair(g->sh_gate, g->sh_up, m, l->ffn_gate_shexp, l->ffn_up_shexp, g->mixed, T) &&
                  ds4_gpu_swiglu_tensor(g->sh_mid, g->sh_gate, g->sh_up, T * F, 0.0f, 1.0f) &&
                  qwen4_gemv(g->sh_out, m, l->ffn_down_shexp, g->sh_mid, T);
     } else if (ok) {
-        if (shared_dense && sh_here)
+        if (shared_dense && sh_here && side) {
+            /* beside the routed experts, on the card's side stream (the same three products), and from there to the
+             * other card */
+            ok = ds4_gpu_ftp_side_begin() &&
+                 qwen4_gemv_pair(g->sh_gate, g->sh_up, m, l->ffn_gate_shexp, l->ffn_up_shexp, g->mixed, T) &&
+                 ds4_gpu_swiglu_tensor(g->sh_mid, g->sh_gate, g->sh_up, T * F, 0.0f, 1.0f) &&
+                 qwen4_gemv(g->sh_out, m, l->ffn_down_shexp, g->sh_mid, T);
+            if (ok && !sh_both) {
+                const uint32_t z = 0, len = E;
+                ok = ds4_gpu_ftp_push_rows(QWEN4_FTP_SLOT_SHARED, g->sh_out, 0, E, NULL, g->ftp_x_sh, 0, E, T, 1, &z, &z,
+                                           &len) != 0;
+            }
+            if (ok && side_self) ok = ds4_gpu_ftp_post_self(QWEN4_FTP_SLOT_SIDE) != 0;   /* (the fused sum holds for it) */
+            if (!ds4_gpu_ftp_side_end()) ok = false;
+        } else if (shared_dense && sh_here)
             ok = qwen4_gemv_pair(g->sh_gate, g->sh_up, m, l->ffn_gate_shexp, l->ffn_up_shexp, g->mixed, T) &&
                  ds4_gpu_swiglu_tensor(g->sh_mid, g->sh_gate, g->sh_up, T * F, 0.0f, 1.0f) &&
                  qwen4_gemv(g->sh_out, m, l->ffn_down_shexp, g->sh_mid, T);
@@ -701,7 +940,7 @@ static bool qwen4_ftp_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_
                                                        g->cap_tokens, m->map, m->size, l->ffn_down_exps->abs_offset,
                                                        l->ffn_down_exps->type, NEl, T, NS, F, E);
         } else if (ok) {
-            ok = ds4_gpu_qwen4_moe_mid_prefetch_tensor(g->mid, g->mixed, g->ftp_sel, m->map, m->size,
+            ok = ds4_gpu_qwen4_moe_mid_prefetch_tensor(g->mid, g->mixed, g->selected, m->map, m->size,
                                           l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
                                           l->ffn_gate_exps->type, NEl, T, NS, E, F,
                                           shared_dense ? 0u : l->ffn_gate_shexp->abs_offset,
@@ -709,21 +948,52 @@ static bool qwen4_ftp_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_
                                           shared_dense ? UINT32_MAX : l->ffn_gate_shexp->type,
                                           shared_dense ? 0u : l->ffn_down_shexp->abs_offset,
                                           shared_dense ? UINT32_MAX : l->ffn_down_shexp->type) != 0 &&
-                 ds4_gpu_qwen4_moe_down_tensor(g->part, g->mid, g->ftp_sel, m->map, m->size,
+                 ds4_gpu_qwen4_moe_down_tensor(g->part, g->mid, g->selected, m->map, m->size,
                                                l->ffn_down_exps->abs_offset, l->ffn_down_exps->type, NEl, T, NS, F, E,
                                                shared_dense ? 0u : l->ffn_down_shexp->abs_offset,
                                                shared_dense ? UINT32_MAX : l->ffn_down_shexp->type) != 0;
         }
     }
     /* this card's expert rows (and the shared expert's from its card) to the other card; both sum in slot order */
-    const bool push_sh = !sh_both && sh_here;
-    ok = ok && ds4_gpu_ftp_push_moe(QWEN4_FTP_SLOT_MOE, g->part, g->ftp_x_part_in, g->ftp_sel, T, NS, NO, E,
-                                    push_sh ? g->sh_out : NULL, push_sh ? g->ftp_x_sh : NULL);
-    if (ok) {
+    const bool push_sh = !sh_both && sh_here && !side && !shsplit;   /* (from the side stream it went on its own) */
+    /* a few rows: the hand-over and the sum as one kernel (DS4_QWEN4_FTP_FUSED=0: two) */
+    if (ok && fused_env && !esplit) {
         ds4_gpu_tensor *sh = NULL;
         if (sh_slot) sh = ds4_gpu_tensor_view(g->part, (uint64_t)NS * E * sizeof(float), (uint64_t)E * sizeof(float));
-        ok = ds4_gpu_ftp_moe_reduce(QWEN4_FTP_SLOT_MOE, g->blk, g->R, g->inj, g->part, g->ftp_part_in, g->ftp_sel,
-                                    g->weights, g->sh_gate_logit, sh_slot ? sh : g->sh_out, T, NS, NO, E,
+        if (side && sh_here && !side_self) ok = ds4_gpu_ftp_side_join() && ok;   /* the shared expert's rows of this card */
+        /* its second wait: the other card's shared expert from its side stream, or this card's own side stream */
+        const uint32_t slot2 = side_self ? (uint32_t)QWEN4_FTP_SLOT_SIDE :
+                               side && !sh_here && !sh_both ? (uint32_t)QWEN4_FTP_SLOT_SHARED : UINT32_MAX;
+        const int r = !ok ? 0 :
+            ds4_gpu_ftp_moe_push_reduce(QWEN4_FTP_SLOT_MOE, slot2, g->blk, g->R, g->inj, g->part, g->ftp_x_part_in,
+                                        g->ftp_part_in, g->selected, (int32_t)s->e0, (int32_t)(s->e0 + NEl), g->weights,
+                                        g->sh_gate_logit, sh_slot ? sh : g->sh_out, push_sh ? g->ftp_x_sh : NULL, T, NS,
+                                        NO, E, DS4_N_HC);
+        ds4_gpu_tensor_free(sh);
+        if (r >= 0) {
+            if (bound) for (uint32_t i = 0; i < 6u; i++) *fields[i] = saved[i];
+            for (uint32_t i = 0; i < 6u; i++) ds4_gpu_tensor_free(views[i]);
+            return ok && r > 0;
+        }
+    }   /* (too many rows for one kernel: the two below; a second join of the side stream is a no-op) */
+    ok = ok && (moe_sent ||
+                ds4_gpu_ftp_push_moe(QWEN4_FTP_SLOT_MOE, g->part, g->ftp_x_part_in, g->selected, (int32_t)s->e0,
+                                     (int32_t)(s->e0 + NEl), T, NS, NO, E, esplit ? po->r0 : 0u, esplit ? po->nr : E,
+                                     push_sh ? g->sh_out : NULL, push_sh ? g->ftp_x_sh : NULL));
+    if (ok && esplit) {
+        ok = ds4_gpu_ftp_moe_reduce_half(QWEN4_FTP_SLOT_MOE, QWEN4_FTP_SLOT_MOE_HALF, g->blk, g->ftp_x_blk, g->R, g->inj,
+                                         g->part, g->ftp_part_in, g->selected, (int32_t)s->e0, (int32_t)(s->e0 + NEl),
+                                         g->weights, g->sh_gate_logit, g->sh_out, T, NS, NO, E, s->r0, s->nr,
+                                         DS4_N_HC) &&
+             ds4_gpu_ftp_moe_combine(QWEN4_FTP_SLOT_MOE_HALF, g->R, g->inj, g->blk, T, E, po->r0, po->nr, DS4_N_HC);
+    } else if (ok) {
+        ds4_gpu_tensor *sh = NULL;
+        if (sh_slot) sh = ds4_gpu_tensor_view(g->part, (uint64_t)NS * E * sizeof(float), (uint64_t)E * sizeof(float));
+        if (side && sh_here) ok = ds4_gpu_ftp_side_join() && ok;   /* the shared expert's rows of this card */
+        /* the other card's shared expert, sent from its side stream: a second wait of the sum */
+        const uint32_t slot2 = side && !sh_here && !sh_both ? (uint32_t)QWEN4_FTP_SLOT_SHARED : UINT32_MAX;
+        ok = ok && ds4_gpu_ftp_moe_reduce(QWEN4_FTP_SLOT_MOE, slot2, g->blk, g->R, g->inj, g->part, g->ftp_part_in, g->selected,
+                                    (int32_t)s->e0, (int32_t)(s->e0 + NEl), g->weights, g->sh_gate_logit, sh_slot ? sh : g->sh_out, T, NS, NO, E,
                                     DS4_N_HC) != 0;   /* it holds for the other card's rows at its start */
         ds4_gpu_tensor_free(sh);
     }
@@ -732,10 +1002,29 @@ static bool qwen4_ftp_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_
     return ok;
 }
 
-/* The output head on this card's vocabulary rows: rows x [this card's columns] of the logits. Decode rows: compact
- * ([rows][nv], ld nv, column 0); a prompt chunk: the whole shape ([rows][V], ld V, column v0). */
+/* where each card's head left its logits (row r of card c at element r * ld[c] + col0[c] of its g->logits) */
+static uint32_t g_qwen4_ftp_head_ld[2], g_qwen4_ftp_head_col0[2];
+
+static uint64_t qwen4_ftp_logit_byte(int card, uint32_t row) {
+    return ((uint64_t)row * g_qwen4_ftp_head_ld[card] + g_qwen4_ftp_head_col0[card]) * sizeof(float);
+}
+
+static bool qwen4_ftp_head_at(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_tensor *w, uint32_t rows,
+                              uint32_t *ld, uint32_t *col0);
+
 static bool qwen4_ftp_head(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_tensor *w, uint32_t rows,
                            uint32_t *ld, uint32_t *col0) {
+    const bool ok = qwen4_ftp_head_at(g, m, w, rows, ld, col0);
+    g_qwen4_ftp_head_ld[t_qwen4_ftp_card] = *ld;
+    g_qwen4_ftp_head_col0[t_qwen4_ftp_card] = *col0;
+    return ok;
+}
+
+/* The output head on this card's vocabulary rows: rows x [this card's columns] of the logits. Decode rows, and a
+ * prompt chunk whose GEMM kernel runs on a card's rows alone: compact ([rows][nv], ld nv, column 0); else the whole
+ * shape ([rows][V], ld V, column v0). */
+static bool qwen4_ftp_head_at(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_tensor *w, uint32_t rows,
+                              uint32_t *ld, uint32_t *col0) {
     const qwen4_ftp_shard *s = qwen4_ftp_me();
     const uint32_t K = (uint32_t)w->dim[0], V = (uint32_t)w->dim[1];
     if (qwen4_ftp_rows_path(rows)) {
@@ -744,9 +1033,16 @@ static bool qwen4_ftp_head(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4
         return ds4_gpu_qwen4_dense_mm_rows_tensor(g->logits, g->mixed, m->map, m->size, w->abs_offset, w->type, rows,
                                                   K, s->nv, V) != 0;
     }
+    const uint32_t g0 = s->v0, len = s->nv;
+    const int part = ds4_gpu_ftp_dense_part_tensor(g->logits, s->nv, 0, g->mixed, m->map, m->size, w->abs_offset, w->type,
+                                                   rows, K, V, 1, &g0, &len);
+    if (part >= 0) {
+        *ld = s->nv;
+        *col0 = 0;
+        return part > 0;
+    }
     *ld = V;
     *col0 = s->v0;
-    const uint32_t g0 = s->v0, len = s->nv;
     return ds4_gpu_ftp_dense_wide_tensor(g->logits, g->mixed, m->map, m->size, w->abs_offset, w->type, rows, K, V, 1,
                                          &g0, &len) != 0;
 }
@@ -804,7 +1100,7 @@ static void qwen4_ftp_free_extra(ds4_qwen4_gpu_graph *g) {
     ds4_gpu_tensor **t[] = { &g->ftp_full, &g->ftp_wide, &g->ftp_part_in, &g->ftp_sel, &g->ftp_ga, &g->ftp_gb,
                              &g->ftp_pairs };
     for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) { ds4_gpu_tensor_free(*t[i]); *t[i] = NULL; }
-    g->ftp_x_full = g->ftp_x_blk = g->ftp_x_part_in = g->ftp_x_sh = g->ftp_x_pairs = NULL;
+    g->ftp_x_full = g->ftp_x_blk = g->ftp_x_part_in = g->ftp_x_sh = g->ftp_x_shmid = g->ftp_x_pairs = NULL;
 }
 
 /* Both cards' graphs built: each names the other's hand-over targets. */
@@ -813,5 +1109,6 @@ static void qwen4_ftp_link(ds4_qwen4_gpu_graph *g0, ds4_qwen4_gpu_graph *g1) {
     g0->ftp_x_blk = g1->blk; g1->ftp_x_blk = g0->blk;
     g0->ftp_x_part_in = g1->ftp_part_in; g1->ftp_x_part_in = g0->ftp_part_in;
     g0->ftp_x_sh = g1->sh_out; g1->ftp_x_sh = g0->sh_out;
+    g0->ftp_x_shmid = g1->sh_mid; g1->ftp_x_shmid = g0->sh_mid;
     g0->ftp_x_pairs = g1->ftp_pairs; g1->ftp_x_pairs = g0->ftp_pairs;
 }

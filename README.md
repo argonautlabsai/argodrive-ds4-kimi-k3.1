@@ -10,14 +10,15 @@ with its own drafter, and at 476 when most of the answer is a copy of the prompt
 Sanfilippo's [ds4](https://github.com/antirez/ds4) and includes the CUDA and Metal ports, the expert caches and the
 weight-preparation tools. It is a source release: model weights, drivers and build tools are separate.
 
-**New on 4 December 2026: Qwen 4 (Qwen4-35B-A3B), released the day before.** It runs on the same Qwen path as
-Qwen3.8-Flash-Next, from llama.cpp's 4-bit file with its values unchanged, in a new `--exact` mode (FP32-accurate
-prompt pass and generation). One RTX PRO 6000 generates 204–209 tok/s and two 229–231, up to 741 with the drafters
-when the answer copies the prompt; llama.cpp on the same file and cards does 191 and 188. A MacBook Pro M5 Max
-generates 105 tok/s (llama.cpp 97.7), 247 with the drafters. **Full tensor parallelism** (added the same evening): each
-card holds only its own heads and experts, 10.8 GiB of weights, so the model also runs on two 24 GB cards, with the same
-output bit for bit; 226 tok/s on two RTX PRO 6000, 319 with MTP. [Results](#results), [how to run it](tools/qwen4/README.md),
-[full tensor parallelism](tools/qwen4/README.md#full-tensor-parallelism).
+**Qwen 4 (Qwen4-35B-A3B), released 3 December, updated 5 December.** It runs on the same Qwen path as
+Qwen3.8-Flash-Next, from llama.cpp's 4-bit file with its values unchanged, in an `--exact` mode (FP32-accurate prompt
+pass and generation), and now reads images (`--vision`, on CUDA and Apple Metal). One RTX PRO 6000 generates 233 tok/s
+and two 261, 365 with the model's MTP drafter in full tensor parallelism and 754 when the answer copies the prompt;
+llama.cpp on the same file and cards does 191 and 188. **Full tensor parallelism**: each card holds only its own heads
+and experts, 10.8 GiB of weights, so the model also runs on two 24 GB cards. A MacBook Pro M5 Max generates 105 tok/s
+(llama.cpp 97.7). The same output bit for bit in every card mode. [Results](#results),
+[how to run it](tools/qwen4/README.md), [what changed](tools/qwen4/README.md#what-changed-on-5-december-2026),
+[images](tools/qwen4/README.md#images), [full tensor parallelism](tools/qwen4/README.md#full-tensor-parallelism).
 
 **New on 3 December 2026: Amazon Ergo (1.1T parameters) on a MacBook Pro and on two RTX PRO 6000.** Our engine runs
 the released 583 GiB 4-bit files as they are, with the experts read from NVMe as the router picks them. On two RTX PRO
@@ -92,11 +93,11 @@ mode and with every drafter.**
 
 | Hardware | Workload | Prefill tok/s | Decode tok/s | Date |
 |---|---|---|---|---|
-| **2× RTX PRO 6000** (192 GB, CUDA) | Code rewrite, 2,000 output, MTP + lookup drafters | – | **740.5** | [4 Dec](tools/qwen4/README.md#results) |
-| 2× RTX PRO 6000 | Same, MTP drafter / no drafter | – | 291.2 / 229.7 | [4 Dec](tools/qwen4/README.md#results) |
-| 2× RTX PRO 6000 | Decode at 2K of context; a 32K prompt | **5,353** | **231.4** | [4 Dec](tools/qwen4/README.md#results) |
-| 1× RTX PRO 6000 (96 GB, CUDA) | Code rewrite, MTP + lookup / MTP / no drafter | – | 532.1 / 288.9 / 204.0 | [4 Dec](tools/qwen4/README.md#results) |
-| 1× RTX PRO 6000 | Decode at 2K of context; a 2K prompt | 2,603 | 208.7 | [4 Dec](tools/qwen4/README.md#results) |
+| **2× RTX PRO 6000** (192 GB, CUDA) | Code rewrite, 2,000 output, MTP + lookup drafters (both cards on every token) | – | **753.9** | [5 Dec](tools/qwen4/README.md#results) |
+| 2× RTX PRO 6000, full tensor parallelism | Same, MTP drafter / no drafter | – | **364.8** / 249.3 | [5 Dec](tools/qwen4/README.md#full-tensor-parallelism) |
+| 2× RTX PRO 6000 | Decode at 2K of context; a 32K prompt | **5,270** | **260.8** | [5 Dec](tools/qwen4/README.md#results) |
+| 1× RTX PRO 6000 (96 GB, CUDA) | Code rewrite, MTP + lookup / MTP / no drafter | – | 524.8 / 297.8 / 228.8 | [5 Dec](tools/qwen4/README.md#results) |
+| 1× RTX PRO 6000 | Decode at 2K of context; a 2K prompt | 2,556 | 232.7 | [5 Dec](tools/qwen4/README.md#results) |
 | **MacBook Pro M5 Max** (128 GB, Metal) | Code rewrite, MTP + lookup / MTP / no drafter | – | **246.8** / 128.3 / 100.5 | [4 Dec](tools/qwen4/README.md#macbook-pro-m5-max-128-gb-metal) |
 | MacBook Pro M5 Max | Decode at 2K of context; a 2K prompt | 1,385 | **105.0** | [4 Dec](tools/qwen4/README.md#macbook-pro-m5-max-128-gb-metal) |
 

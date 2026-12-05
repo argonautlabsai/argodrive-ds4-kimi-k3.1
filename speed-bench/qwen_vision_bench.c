@@ -1,4 +1,4 @@
-/* Qwen3.8 vision latency: image encode and image-prompt TTFT / decode speed.
+/* Qwen vision latency (Qwen3.8-Flash-Next, Qwen4-35B-A3B): image encode and image-prompt TTFT / decode speed.
  *
  * Loads the model and the vision encoder once.  For every --image it first
  * times the encoder alone (the first call separately, then --encode-repeat
@@ -11,7 +11,7 @@
  *
  * qwen_vision_bench -m MODEL --vision MMPROJ --image PATH[@MAX_TOKENS]...
  *                   [--mtp] [--ctx 8192] [-n 128] [--repeat 3] [--encode-repeat 8]
- *                   [--encode-only] [--prompt TEXT]
+ *                   [--encode-only] [--exact] [--prompt TEXT]
  *
  * @MAX_TOKENS sets DS4_QWEN4_IMAGE_MAX_TOKENS for that image; an image
  * already a multiple of 32 pixels within the cap keeps its size, so a
@@ -143,7 +143,7 @@ int main(int argc, char **argv) {
     const char *model = NULL, *vision = NULL, *prompt = "Describe this image in detail.";
     const char *images[16];
     int n_images = 0, ctx = 8192, n_predict = 128, repeat = 3, encode_repeat = 8;
-    bool mtp = false, encode_only = false;
+    bool mtp = false, encode_only = false, exact = false;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "-m") && i + 1 < argc) model = argv[++i];
@@ -152,13 +152,14 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--prompt") && i + 1 < argc) prompt = argv[++i];
         else if (!strcmp(a, "--mtp")) mtp = true;
         else if (!strcmp(a, "--encode-only")) encode_only = true;
+        else if (!strcmp(a, "--exact")) exact = true;
         else if (!strcmp(a, "--ctx") && i + 1 < argc) ctx = atoi(argv[++i]);
         else if (!strcmp(a, "-n") && i + 1 < argc) n_predict = atoi(argv[++i]);
         else if (!strcmp(a, "--repeat") && i + 1 < argc) repeat = atoi(argv[++i]);
         else if (!strcmp(a, "--encode-repeat") && i + 1 < argc) encode_repeat = atoi(argv[++i]);
         else {
             fprintf(stderr, "usage: %s -m MODEL --vision MMPROJ --image PATH[@MAX_TOKENS]... [--mtp] [--ctx N] "
-                    "[-n N] [--repeat N] [--encode-repeat N] [--encode-only] [--prompt TEXT]\n", argv[0]);
+                    "[-n N] [--repeat N] [--encode-repeat N] [--encode-only] [--exact] [--prompt TEXT]\n", argv[0]);
             return 2;
         }
     }
@@ -179,6 +180,7 @@ int main(int argc, char **argv) {
         .mtp_draft_tokens = 1,
         .mtp_margin = 3.0f,
         .glm_mtp = mtp,
+        .exact = exact,
     };
     ds4_engine *e = NULL;
     if (ds4_engine_open(&e, &opt) != 0 || !e) { fprintf(stderr, "engine open failed\n"); return 1; }

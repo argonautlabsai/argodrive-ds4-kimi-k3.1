@@ -153,7 +153,7 @@ __device__ __forceinline__ void bulk_wait_phase(uint64_t *bar, unsigned phase) {
  * cudaFuncSetAttribute(MaxDynamicSharedMemorySize) is 48 KiB less the
  * kernel's static shared memory.  SPLIT_BULK_STATIC_SMEM bounds that of
  * matvec_split_f16_bulk (part[8][ROWS <= 8] floats and an 8-byte barrier,
- * 264 B).  hc_mix_f16_bulk (2056 B static, at most 16 KiB of weights for
+ * 264 B).  hc_mix_bulk (2056 B static, at most 16 KiB of weights for
  * hc <= 4 and rank <= 512) always fits. */
 constexpr unsigned BULK_DYN_SMEM_LIMIT = 48u * 1024u;
 constexpr unsigned SPLIT_BULK_STATIC_SMEM = 512u;
@@ -1546,11 +1546,45 @@ __device__ __forceinline__ void attn_merge_body(float *out, const float *partial
     out[i] = (denom > 0 ? acc / denom : 0) * sigmoid(gate[i]);
 }
 
+/* attn_merge_body with each split's weight computed once a head: thread s (< splits) reads split s's maximum and sum
+ * into shared memory, every thread takes the maximum over them in split order, thread s computes w_s = r1 > 0 ?
+ * expf(r0 - m) : 0 (the same expf input), and every thread then adds the denominator and its value in split order:
+ * the same values in the same order as attn_merge_body, one expf a split instead of one a split and value. Needs
+ * splits <= 64 <= D threads. */
+__device__ __forceinline__ void attn_merge_fast_body(float *out, const float *partial, const float *gate,
+        unsigned H, unsigned D, unsigned splits, unsigned t) {
+    const unsigned h = blockIdx.x, d = threadIdx.x;
+    __shared__ float sm[64], sr1[64], sw[64];
+    const float *p = partial + ((uint64_t)t * H + h) * splits * (D + 2);
+    if (d < splits) { sm[d] = p[d * (D + 2)]; sr1[d] = p[d * (D + 2) + 1]; }
+    __syncthreads();
+    float m = -3e38f;
+    for (unsigned s = 0; s < splits; s++) m = fmaxf(m, sm[s]);
+    if (d < splits) sw[d] = sr1[d] > 0 ? expf(sm[d] - m) : 0;
+    __syncthreads();
+    if (d >= D) return;
+    float denom = 0, acc = 0;
+    for (unsigned s0 = 0; s0 < splits; s0 += 16) {
+        float rd[16];
+        #pragma unroll
+        for (unsigned j = 0; j < 16; j++) if (s0 + j < splits) rd[j] = p[(s0 + j) * (D + 2) + 2 + d];
+        #pragma unroll
+        for (unsigned j = 0; j < 16; j++) if (s0 + j < splits) {
+            const float w = sw[s0 + j];
+            denom += sr1[s0 + j] * w; acc += rd[j] * w;
+        }
+    }
+    const uint64_t i = ((uint64_t)t * H + h) * D + d;
+    out[i] = (denom > 0 ? acc / denom : 0) * sigmoid(gate[i]);
+}
+
 __global__ void attn_merge(float *out, const float *partial, const float *gate,
-        unsigned H, unsigned D, unsigned pos0, unsigned stride, bool sparse) {
+        unsigned H, unsigned D, unsigned pos0, unsigned stride, bool sparse, unsigned fast) {
     pdl_enter_early();
     const unsigned t = blockIdx.y, splits = attn_splits(attn_keys(sparse,stride,pos0+t));
-    if (splits > 1) attn_merge_body(out+(uint64_t)t*H*D,partial+(uint64_t)t*H*64*(D+2),
+    if (splits > 1 && fast && splits <= 64 && D >= 64) attn_merge_fast_body(out+(uint64_t)t*H*D,
+        partial+(uint64_t)t*H*64*(D+2),gate+(uint64_t)t*H*D,H,D,splits,0);
+    else if (splits > 1) attn_merge_body(out+(uint64_t)t*H*D,partial+(uint64_t)t*H*64*(D+2),
         gate+(uint64_t)t*H*D,H,D,splits,0);
 }
 
@@ -2132,6 +2166,72 @@ __global__ void matvec_kq(float *out, const char *w, const float *x, unsigned T,
     }
 }
 
+/* matvec_kq with the block's weight rows bulk-copied to shared memory before the dependency wait (as matvec_q8_bulk
+ * does for Q8_0 rows): the blocks are resident, and their rows stream, while the kernels before them run. Each warp
+ * then runs matvec_kq's loop over the same values in the same order, from shared memory. (4 / W) * stride bytes of
+ * dynamic shared memory; rows are 16-byte multiples at 16-byte aligned addresses. */
+template<unsigned TYPE, unsigned N, unsigned W>
+__global__ void __launch_bounds__(128) matvec_kq_bulk(float *out, const char *w, const float *x, unsigned T, unsigned K,
+                                                      unsigned M, uint64_t stride) {
+    extern __shared__ __align__(16) unsigned char wsm[];
+    __shared__ __align__(8) uint64_t bar;
+    const unsigned rpb = 4 / W, row0 = blockIdx.x * rpb, nr = min(rpb, M - row0);
+    if (!threadIdx.x) {
+        bulk_start(&bar, (unsigned)(nr * stride));
+        bulk_copy(wsm, w + (uint64_t)row0 * stride, (unsigned)(nr * stride), &bar);
+    }
+    pdl_enter();
+    const unsigned warp = threadIdx.x / 32, lane = threadIdx.x & 31, part = warp % W;
+    const unsigned row = row0 + warp / W;
+    const bool live = row < M;
+    const char *wr = (const char *)wsm + (uint64_t)(live ? warp / W : 0) * stride;
+    float a[N];
+    #pragma unroll
+    for (unsigned t = 0; t < N; t++) a[t] = 0;
+    __syncthreads();
+    bulk_wait(&bar);
+    if (live) {
+        #pragma unroll 2
+        for (unsigned b = part; b < K / 256; b += W) {
+            float v[8];
+            unsigned j0;
+            kq_decode8(wr, TYPE, b, lane, v, j0);
+            #pragma unroll
+            for (unsigned t = 0; t < N; t++) {
+                if (t < T) {
+                    const float *xt = x + (uint64_t)t * K + b * 256 + j0;
+                    const float4 x0 = *(const float4 *)xt, x1 = *(const float4 *)(xt + 4);
+                    a[t] += v[0] * x0.x; a[t] += v[1] * x0.y; a[t] += v[2] * x0.z; a[t] += v[3] * x0.w;
+                    a[t] += v[4] * x1.x; a[t] += v[5] * x1.y; a[t] += v[6] * x1.z; a[t] += v[7] * x1.w;
+                }
+            }
+        }
+    }
+    if (W == 1) {
+        #pragma unroll
+        for (unsigned t = 0; t < N; t++) {
+            if (t < T) {
+                const float r = sum(a[t]);
+                if (live && !lane) out[(uint64_t)t * M + row] = r;
+            }
+        }
+        return;
+    }
+    __shared__ float part_sum[4][N];
+    #pragma unroll
+    for (unsigned t = 0; t < N; t++) {
+        const float r = sum(a[t]);
+        if (!lane) part_sum[warp][t] = r;
+    }
+    __syncthreads();
+    if (live && part == 0 && lane < N && lane < T) {
+        float r = 0;
+        #pragma unroll
+        for (unsigned p = 0; p < W; p++) r += part_sum[warp + p][lane];
+        out[(uint64_t)lane * M + row] = r;
+    }
+}
+
 /* DS4_QWEN4_KQ_FAST=0: K-quant GEMVs and shared-expert rows through the per-element loops (A/B) */
 static bool kq_fast(void) {
     static int on = -1;
@@ -2364,6 +2464,40 @@ __device__ __forceinline__ void router_select_keys(int *selected, float *weights
  * dot keeps its per-thread order and block_sum, the maximum is exact in any
  * order, and the softmax sum, division and selection are router()'s.
  * Other gate types and widths keep router(). */
+/* router_pre's softmax, selection and weight normalization of token t's logits l (two a thread, -FLT_MAX past NE),
+ * by a block of 256 threads; p and red are the block's shared arrays. */
+__device__ __forceinline__ void router_finish(int *selected, float *weights, const float (&l)[2], unsigned NE,
+                                              unsigned NS, unsigned t, float *p, float *red) {
+    const unsigned tid = threadIdx.x;
+    float mx = fmaxf(fmaxf(-FLT_MAX, l[0]), l[1]);
+    for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, d));
+    if (!(tid & 31)) red[tid / 32] = mx;
+    __syncthreads();
+    mx = red[0];
+    #pragma unroll
+    for (unsigned w = 1; w < 8; w++) mx = fmaxf(mx, red[w]);
+    __syncthreads();
+    float ps = 0;
+    #pragma unroll
+    for (unsigned j = 0; j < 2; j++) {
+        const unsigned e = tid + 256 * j;
+        if (e < NE) { p[e] = expf(l[j] - mx); ps += p[e]; }
+    }
+    const float total = block_sum(ps, red);
+    #pragma unroll
+    for (unsigned j = 0; j < 2; j++) if (tid + 256 * j < NE) p[tid + 256 * j] /= total;
+    __syncthreads();
+    if (tid < 32) router_select_keys(selected, weights, p, NE, NS, t);
+    __syncthreads();
+    if (tid < NS) {
+        float denom = 0;
+        for (unsigned s = 0; s < NS; s++) denom += weights[(uint64_t)t * NS + s];
+        red[tid] = denom;
+    }
+    __syncthreads();
+    if (tid < NS) weights[(uint64_t)t * NS + tid] /= red[tid];
+}
+
 template<unsigned KPT>
 __global__ void __launch_bounds__(256) router_pre(int *selected, float *weights, const float *logits,
         const float *x, const float *gate, float *shared_gate, unsigned NE, unsigned NS) {
@@ -2384,6 +2518,10 @@ __global__ void __launch_bounds__(256) router_pre(int *selected, float *weights,
     for (unsigned j = 0; j < KPT; j++) sg += g[j] * xv[j];
     sg = block_sum(sg, red);
     if (!tid) shared_gate[t] = sg;
+    if (KPT == 8) {   /* Qwen 4: the same steps as a function the fused router shares */
+        router_finish(selected, weights, l, NE, NS, t, p, red);
+        return;
+    }
     float mx = fmaxf(fmaxf(-FLT_MAX, l[0]), l[1]);
     for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, d));
     if (!(tid & 31)) red[tid / 32] = mx;
@@ -2415,6 +2553,15 @@ __global__ void __launch_bounds__(256) router_pre(int *selected, float *weights,
 
 /* SH is the shared expert's type when known at compile time, or SH_ANY. */
 enum : unsigned { SH_ANY = 255 };
+
+/* Full TP (ds4_qwen4_ftp.cuh): a card holds the routed experts [x, y) as its experts 0 .. y-x-1; the decode kernels
+ * below read the router's ids through this window (an id outside it is no expert of the card, like -1). One card:
+ * [0, INT_MAX), every id as it is. Set per card, in that card's constant memory. */
+__constant__ int2 c_expert_window = {0, 0x7fffffff};
+__device__ __forceinline__ int window_expert(int e) {
+    const int2 w = c_expert_window;
+    return e >= w.x && e < w.y ? e - w.x : -1;
+}
 
 template<unsigned TYPE, bool DOWN, unsigned SH>
 __global__ void moe_mv(float *out, const float *x, const int *selected,
@@ -2458,7 +2605,7 @@ __global__ void moe_mv(float *out, const float *x, const int *selected,
         }
         a = sum(a); b = sum(b);
     } else {
-        const int e = selected[(uint64_t)t * NS + slot];
+        const int e = window_expert(selected[(uint64_t)t * NS + slot]);
         if (e >= 0 && (unsigned)e < NE) {
             const uint64_t off = ((uint64_t)e * M + row) * rb;
             if ((TYPE == 16 || TYPE == 10 || TYPE == 12 || TYPE == 39) && !((uintptr_t)xt&15)) {
@@ -2583,7 +2730,7 @@ __global__ void moe_gate_up_q4k(float *out, const float *x, const int *selected,
     if (slot == NS) {
         moe_q8_row(a, b, sh0 + row * srb, sh1 + row * srb, xt, K, true);
     } else {
-        const int e = selected[(uint64_t)t * NS + slot];
+        const int e = window_expert(selected[(uint64_t)t * NS + slot]);
         if (e >= 0 && (unsigned)e < NE) {
             const uint64_t off = ((uint64_t)e * M + row) * rb;
             const cuda_block_q4_K *g = (const cuda_block_q4_K *)(w0 + off), *u = (const cuda_block_q4_K *)(w1 + off);
@@ -2631,7 +2778,7 @@ __global__ void moe_down_mxfp4(float *out, const float *x, const int *selected,
         float unused = 0;
         for (unsigned r = 0; r < rows; r++) moe_q8_row(acc[r], unused, sh0 + (row0 + r) * srb, NULL, xt, K, false);
     } else {
-        const int e = selected[(uint64_t)t * NS + slot];
+        const int e = window_expert(selected[(uint64_t)t * NS + slot]);
         if (e >= 0 && (unsigned)e < NE) {
             const unsigned *src = (const unsigned *)(w0 + ((uint64_t)e * M + row0) * rb);
             unsigned *stage = moe_stage + warp * (2 * rw + 1);
@@ -2714,7 +2861,7 @@ __global__ void __launch_bounds__(128, 10) moe_down_mxfp4_lat(float *out, const 
             xv[j][0] = *(const float4 *)xs;
             xv[j][1] = *(const float4 *)(xs + 16);
         }
-        const int e = selected[(uint64_t)t * NS + slot];
+        const int e = window_expert(selected[(uint64_t)t * NS + slot]);
         if (e >= 0 && (unsigned)e < NE) {
             const unsigned *src = (const unsigned *)(w0 + ((uint64_t)e * M + row0) * rb);
             unsigned r[6];
@@ -3069,10 +3216,23 @@ __device__ __forceinline__ void mma_tf32(float (&c)[4], const unsigned (&a)[4], 
 #endif
 }
 
+/* Two cards (full TP, ds4_qwen4_ftp.cuh): a prompt chunk's expert down projection also writes the output columns
+ * [c0, c1) to the other card's copy of the tensor (p, same layout); p == NULL: no copy (one card). Set per host thread
+ * around a launch (ds4_gpu_ftp_mm_peer_begin / _end). */
+struct mm_peer { float *p; unsigned c0, c1; };
+static thread_local mm_peer t_mm_peer;
+static thread_local bool t_mm_peer_used;
+static inline mm_peer mm_peer_take(bool down) {
+    mm_peer r = {};
+    if (down && t_mm_peer.p) { r = t_mm_peer; t_mm_peer_used = true; }
+    return r;
+}
+
 template<unsigned TYPE, bool DOWN, unsigned NC>
 __global__ void matrix_reg(float *out, const float *x, const char *w0, const char *w1,
         const int *lists, const int *counts, const unsigned *tiles, unsigned NE,
-        unsigned NS, unsigned NO, unsigned K, unsigned M, unsigned cap, uint64_t rb, const int *slots) {
+        unsigned NS, unsigned NO, unsigned K, unsigned M, unsigned cap, uint64_t rb, const int *slots,
+        const mm_peer pc) {
     pdl_enter();
 #if __CUDA_ARCH__ >= 800
     const unsigned lane = threadIdx.x&31, warp = threadIdx.x/32;
@@ -3160,10 +3320,14 @@ __global__ void matrix_reg(float *out, const float *x, const char *w0, const cha
             const unsigned row = r0+lane/4+(i/2)*8, item = c0+nc*8+(lane%4)*2+(i%2);
             if (row < M && item < count) {
                 const unsigned pair = lists[(uint64_t)e*cap+item];
-                out[((uint64_t)(pair/NS)*NO+pair%NS)*M+row] = DOWN ? total[nc][i] : silu(total[nc][i])*utotal[nc][i];
+                const uint64_t o = ((uint64_t)(pair/NS)*NO+pair%NS)*M+row;
+                const float v = DOWN ? total[nc][i] : silu(total[nc][i])*utotal[nc][i];
+                out[o] = v;
+                if (DOWN && pc.p && row >= pc.c0 && row < pc.c1) pc.p[o] = v;
             }
         }
     }
+    if (DOWN && pc.p) __threadfence_system();   /* the copies reach the other card before the post that follows */
 #endif
 }
 
@@ -4032,7 +4196,7 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
             tcgrid = dim3((unsigned)blocks,1,1);
         }
         if (reg_nc == 4) {
-#define QWEN_REG(TYPE,DOWN) launch(matrix_reg<TYPE,DOWN,4>, tcgrid, 128, 0, out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb,slots)
+#define QWEN_REG(TYPE,DOWN) launch(matrix_reg<TYPE,DOWN,4>, tcgrid, 128, 0, out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb,slots,mm_peer_take(DOWN))
             if (type == 12) { if (down) QWEN_REG(12,true); else QWEN_REG(12,false); }
             else { if (down) QWEN_REG(14,true); else QWEN_REG(14,false); }
 #undef QWEN_REG
@@ -4040,8 +4204,8 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
         }
 #define QWEN_TC(TYPE) case TYPE: \
         if (!lists) launch(matrix_tc<TYPE>, tcgrid, 128, 0, out,x,w0,T,K,M,rb); \
-        else if (down) launch(matrix_reg<TYPE,true,2>, tcgrid, 128, 0, out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb,slots); \
-        else launch(matrix_reg<TYPE,false,2>, tcgrid, 128, 0, out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb,slots); break
+        else if (down) launch(matrix_reg<TYPE,true,2>, tcgrid, 128, 0, out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb,slots,mm_peer_take(true)); \
+        else launch(matrix_reg<TYPE,false,2>, tcgrid, 128, 0, out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb,slots,mm_peer_take(false)); break
         switch (type) {
         QWEN_TC(0); QWEN_TC(1); QWEN_TC(2); QWEN_TC(8); QWEN_TC(10);
         QWEN_TC(12); QWEN_TC(14); QWEN_TC(16); QWEN_TC(30); QWEN_TC(39);
@@ -4364,9 +4528,11 @@ __device__ __forceinline__ float4 half4(uint2 bits) {
  * block's weight row bulk-copied to shared memory before the dependency
  * wait: its blocks are resident while the HC normalization before it runs
  * and leaves DRAM idle.  K * 2 bytes of dynamic shared memory; same groups,
- * order and fused multiply-adds as matvec_split_body. */
-template<unsigned ROWS>
-__global__ void matvec_split_f16_bulk(float *out, const char *w, const float *x,
+ * order and fused multiply-adds as matvec_split_body.  TYPE 30: BF16 rows
+ * (Qwen 4's HC down projections, and the exact BF16 copies of F32 rows),
+ * widened as matvec_split_f32_pre<30> widens them. */
+template<unsigned TYPE, unsigned ROWS>
+__global__ void matvec_split_bulk(float *out, const char *w, const float *x,
         unsigned T, unsigned K, unsigned M, uint64_t stride) {
     extern __shared__ __align__(16) unsigned char wsm[];
     __shared__ __align__(8) uint64_t bar;
@@ -4384,7 +4550,8 @@ __global__ void matvec_split_f16_bulk(float *out, const char *w, const float *x,
     #pragma unroll 10
     for (unsigned g = g0; g < g1; g++) {
         const unsigned i = g * 128 + lane * 4;
-        const float4 v = half4(*(const uint2 *)(wsm + (uint64_t)i * 2));
+        const uint2 bits = *(const uint2 *)(wsm + (uint64_t)i * 2);
+        const float4 v = TYPE == 1 ? half4(bits) : split_pre_value(bits);
         #pragma unroll
         for (unsigned t = 0; t < ROWS; t++) if (t < T) {
             const float4 xv = *(const float4 *)(x + (uint64_t)t * K + i);
@@ -4587,6 +4754,16 @@ static int rows_tc_dispatch(rows_projections projections, const float *x, unsign
     return launched();
 }
 
+/* DS4_QWEN4_SPLIT_BF16_BULK=1: the BF16 split GEMVs (Qwen 4's HC down projections; the exact BF16 copies of F32
+ * router and alpha/beta rows) stage their rows before the wait as the F16 ones do (matvec_split_bulk, the same
+ * arithmetic as matvec_split_f32_pre<30>). Off: measured 1 % slower on plain decode, the HC down projection's
+ * matvec_split_f32_pre already loads four groups a warp before the wait. */
+static bool split_bf16_bulk(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DS4_QWEN4_SPLIT_BF16_BULK"); on = e && e[0] == '1'; }
+    return on != 0;
+}
+
 static int matvec_dispatch(float *out, const char *w, const float *x,
                            unsigned type, unsigned T, unsigned K, unsigned M, bool ref = false) {
     const dim3 grid((M + 3) / 4, T);
@@ -4603,6 +4780,25 @@ static int matvec_dispatch(float *out, const char *w, const float *x,
         unsigned W = Mw >= 4096 ? 1 : Mw >= 1024 ? 2 : 4;
         if (split_env == 1 || split_env == 2 || split_env == 4) W = (unsigned)split_env;
         while (W > 1 && K / 256 < W) W /= 2;
+        /* decode rows of the layer projections stage their rows before the wait (matvec_kq_bulk, the same
+         * arithmetic); the output head keeps the plain kernel. DS4_QWEN4_KQ_BULK=0: matvec_kq throughout. */
+        static int kq_bulk = -1;
+        if (kq_bulk < 0) kq_bulk = env_on("DS4_QWEN4_KQ_BULK");
+        const bool bulk = kq_bulk && !ref && presync_load(T) && Mw < 65536 && bulk_supported() && !(stride & 15) &&
+                          !((uintptr_t)w & 15) && (4 / W) * stride + 512 <= BULK_DYN_SMEM_LIMIT;
+        if (bulk) {
+#define QWEN_KQB_W(TY, NN, WW) launch(matvec_kq_bulk<TY,NN,WW>, (M + 4/(WW) - 1) / (4/(WW)), 128, \
+            (size_t)(4/(WW)) * stride, out,w,x,T,K,M,stride)
+#define QWEN_KQB_N(TY, NN) \
+            if (W == 1) QWEN_KQB_W(TY, NN, 1); else if (W == 2) QWEN_KQB_W(TY, NN, 2); else QWEN_KQB_W(TY, NN, 4)
+#define QWEN_KQB(TY) \
+            if (T == 1) { QWEN_KQB_N(TY, 1); } else if (T == 2) { QWEN_KQB_N(TY, 2); } else { QWEN_KQB_N(TY, 4); }
+            if (type == 12) { QWEN_KQB(12) } else { QWEN_KQB(14) }
+#undef QWEN_KQB
+#undef QWEN_KQB_N
+#undef QWEN_KQB_W
+            return launched();
+        }
 #define QWEN_KQ_W(TY, NN, WW) launch(matvec_kq<TY,NN,WW>, (M + 4/(WW) - 1) / (4/(WW)), 128, 0, out,w,x,T,K,M,stride)
 #define QWEN_KQ_N(TY, NN) \
         if (W == 1) QWEN_KQ_W(TY, NN, 1); else if (W == 2) QWEN_KQ_W(TY, NN, 2); else QWEN_KQ_W(TY, NN, 4)
@@ -4617,11 +4813,11 @@ static int matvec_dispatch(float *out, const char *w, const float *x,
     }
     if (T <= 8 && select_m(M) <= 1536 && K >= 1024 && !(K % 128) && !((uintptr_t)x & 15) &&
         (type == 8 || ((type == 0 || type == 1 || type == 30) && !((uintptr_t)w & 15) && !(stride & 15)))) {
-#define QWEN_SPLIT_K(KERNEL, SMEM) \
-        if (T == 1) { launch(KERNEL<1>, M, 256, SMEM, out, w, x, T, K, M, stride); } \
-        else if (T == 2) { launch(KERNEL<2>, M, 256, SMEM, out, w, x, T, K, M, stride); } \
-        else if (T <= 4) { launch(KERNEL<4>, M, 256, SMEM, out, w, x, T, K, M, stride); } \
-        else { launch(KERNEL<8>, M, 256, SMEM, out, w, x, T, K, M, stride); }
+#define QWEN_SPLIT_K(TY, SMEM) \
+        if (T == 1) { launch(matvec_split_bulk<TY, 1>, M, 256, SMEM, out, w, x, T, K, M, stride); } \
+        else if (T == 2) { launch(matvec_split_bulk<TY, 2>, M, 256, SMEM, out, w, x, T, K, M, stride); } \
+        else if (T <= 4) { launch(matvec_split_bulk<TY, 4>, M, 256, SMEM, out, w, x, T, K, M, stride); } \
+        else { launch(matvec_split_bulk<TY, 8>, M, 256, SMEM, out, w, x, T, K, M, stride); }
 #define QWEN_SPLIT_PRE(TYPE) \
         if (T == 1) { launch(matvec_split_f32_pre<TYPE, 1>, M, 256, 0, out, w, x, T, K, M, stride); } \
         else if (T == 2) { launch(matvec_split_f32_pre<TYPE, 2>, M, 256, 0, out, w, x, T, K, M, stride); } \
@@ -4634,10 +4830,12 @@ static int matvec_dispatch(float *out, const char *w, const float *x,
         const bool pre = !ref && presync_load(T);
         if (type == 0 && pre) { QWEN_SPLIT_PRE(0) }
         else if (type == 0) { QWEN_SPLIT_T(0) }
+        else if (type == 30 && pre && split_bf16_bulk() && bulk_supported() &&
+                 (uint64_t)K * 2u + SPLIT_BULK_STATIC_SMEM <= BULK_DYN_SMEM_LIMIT) { QWEN_SPLIT_K(30, K * 2) }
         else if (type == 30 && pre) { QWEN_SPLIT_PRE(30) }
         else if (type == 30) { QWEN_SPLIT_T(30) }
         else if (type == 1 && pre && bulk_supported() &&
-                 (uint64_t)K * 2u + SPLIT_BULK_STATIC_SMEM <= BULK_DYN_SMEM_LIMIT) { QWEN_SPLIT_K(matvec_split_f16_bulk, K * 2) }
+                 (uint64_t)K * 2u + SPLIT_BULK_STATIC_SMEM <= BULK_DYN_SMEM_LIMIT) { QWEN_SPLIT_K(1, K * 2) }
         else if (type == 1) { QWEN_SPLIT_T(1) }
         else { QWEN_SPLIT_T(8) }
 #undef QWEN_SPLIT_T
@@ -6480,12 +6678,14 @@ __global__ void hc_mix(float *out, const float *xn, const float *lo,
     if (!lane) out[(uint64_t)tok * E + d] = v / hc;
 }
 
-/* F16 gate/mix with the block's hc streams x 4 rows of up weights
+/* F16 (TYPE 1) or BF16 (TYPE 30) gate/mix with the block's hc streams x 4 rows of up weights
  * bulk-copied to shared memory before the dependency wait, while the HC
  * down projection that produces lo still runs.  Needs E % 4 == 0 and rank
- * % 8 == 0, rank <= 512; same arithmetic as hc_mix's vector path. */
-__global__ void hc_mix_f16_bulk(float *out, const float *xn, const float *lo,
-                                const char *up, unsigned E, unsigned hc, unsigned rank, uint64_t rb) {
+ * % 8 == 0, rank <= 512; same arithmetic as hc_mix's vector path (the
+ * weights widened as value4<TYPE> widens them). */
+template<unsigned TYPE>
+__global__ void hc_mix_bulk(float *out, const float *xn, const float *lo,
+                            const char *up, unsigned E, unsigned hc, unsigned rank, uint64_t rb) {
     extern __shared__ __align__(16) unsigned char wsm[];
     __shared__ __align__(8) uint64_t bar;
     const unsigned warp = threadIdx.x / 32, d0 = blockIdx.x * 4, d = d0 + warp, tok = blockIdx.y;
@@ -6505,7 +6705,8 @@ __global__ void hc_mix_f16_bulk(float *out, const float *xn, const float *lo,
     if (stream < hc) {
         const unsigned char *row = wsm + (stream * 4 + warp) * rb;
         for (unsigned r = l*4; r < rank; r += 32) {
-            const float4 w = half4(*(const uint2 *)(row + r * 2)), v = *(const float4 *)(activated+r);
+            const uint2 bits = *(const uint2 *)(row + r * 2);
+            const float4 w = TYPE == 1 ? half4(bits) : split_pre_value(bits), v = *(const float4 *)(activated+r);
             a += w.x*v.x; a += w.y*v.y; a += w.z*v.z; a += w.w*v.w;
         }
     }
@@ -6775,12 +6976,15 @@ __global__ void gdn_prep(float *qkv, float *a, float *b, const float *A, const f
 }
 
 /* One warp owns a state row across the whole chunk. In particular, MTP
- * snapshots contain the state after the requested token, not the final row. */
-template<unsigned ROWS, unsigned D>
+ * snapshots contain the state after the requested token, not the final row.
+ * NORM: q and k come as the conv left them, and each warp normalizes its key
+ * head's q and k of every token as gdn_prep does (the same lanes, sums and
+ * products), in registers, before using them; gdn_prep is then not run. */
+template<unsigned ROWS, unsigned D, bool NORM = false>
 __device__ __forceinline__ void gdn_scan_body(float *out, float *state, const float *qkv,
                          const float *a, const float *b, unsigned T, unsigned Hk,
                          unsigned Hv, float *snap, unsigned st,
-                         float *snap2, unsigned st2) {
+                         float *snap2, unsigned st2, unsigned Dr = D) {
     const unsigned dv = (blockIdx.x * 4 + threadIdx.x / 32)*ROWS, h = blockIdx.y;
     if (dv >= D) return;
     const unsigned npt = D / 32, k0 = (threadIdx.x & 31) * npt, kh = h % Hk;
@@ -6792,7 +6996,23 @@ __device__ __forceinline__ void gdn_scan_body(float *out, float *state, const fl
         #pragma unroll
         for (unsigned i = 0; i < npt; i++) s[r][i] = state[idx+(uint64_t)r*D+i];
     for (unsigned t = 0; t < T; t++) {
-        const float *q = qkv + (uint64_t)t * C + kh * D + k0, *k = q + Hk * D;
+        const float *qp = qkv + (uint64_t)t * C + kh * D + k0, *kp = qp + Hk * D;
+        float q[D / 32], k[D / 32];
+        #pragma unroll
+        for (unsigned i = 0; i < npt; i++) { q[i] = qp[i]; k[i] = kp[i]; }
+        if (NORM) {
+            /* gdn_prep takes D as a kernel argument, so its rsqrtf runs on the card (MUFU.RSQ). D here is a template
+             * constant, which the compiler (ptxas too, through an empty asm) folds into the correctly rounded
+             * constant, one ulp off; Dr, the same D passed as a kernel argument, keeps it a run-time rsqrtf. */
+            const float Dq = (float)Dr;
+            float qs = 0, ks = 0;
+            #pragma unroll
+            for (unsigned i = 0; i < npt; i++) { qs += q[i] * q[i]; ks += k[i] * k[i]; }
+            qs = rsqrtf(sum(qs) + 1e-6f) * rsqrtf(Dq);
+            ks = rsqrtf(sum(ks) + 1e-6f);
+            #pragma unroll
+            for (unsigned i = 0; i < npt; i++) { q[i] *= qs; k[i] *= ks; }
+        }
         const float decay = a[(uint64_t)t * Hv + h], beta = b[(uint64_t)t * Hv + h];
         #pragma unroll
         for (unsigned r = 0; r < ROWS; r++) {
@@ -6816,11 +7036,51 @@ __device__ __forceinline__ void gdn_scan_body(float *out, float *state, const fl
         for (unsigned i = 0; i < npt; i++) state[idx+(uint64_t)r*D+i] = s[r][i];
 }
 
-template<unsigned ROWS, unsigned D>
+template<unsigned ROWS, unsigned D, bool NORM = false>
 __global__ void gdn_scan(float *out, float *state, const float *qkv, const float *a, const float *b,
-        unsigned T, unsigned Hk, unsigned Hv, float *snap, unsigned st, float *snap2, unsigned st2) {
+        unsigned T, unsigned Hk, unsigned Hv, float *snap, unsigned st, float *snap2, unsigned st2, unsigned Dr) {
     pdl_enter_early();
-    gdn_scan_body<ROWS,D>(out,state,qkv,a,b,T,Hk,Hv,snap,st,snap2,st2);
+    gdn_scan_body<ROWS,D,NORM>(out,state,qkv,a,b,T,Hk,Hv,snap,st,snap2,st2,Dr);
+}
+
+/* gdn_scan<1,D,NORM> followed by gdn_out in the same launch: the block that finishes a head's rows last (a counter a
+ * head) runs gdn_out's warp for that head and every token on the outputs the head's blocks wrote, the same
+ * arithmetic (z from this card, already written by the front). */
+__device__ unsigned g_scan_done[64];
+
+template<unsigned D, bool NORM>
+__global__ void gdn_scan_out(float *out, float *state, const float *qkv, const float *a, const float *b,
+        unsigned T, unsigned Hk, unsigned Hv, float *snap, unsigned st, float *snap2, unsigned st2,
+        const float *z, const float *nw, float eps, unsigned Dr) {
+    pdl_enter_early();
+    gdn_scan_body<1,D,NORM>(out,state,qkv,a,b,T,Hk,Hv,snap,st,snap2,st2,Dr);
+    __shared__ bool last;
+    const unsigned h = blockIdx.y;
+    __threadfence();
+    __syncthreads();
+    if (!threadIdx.x) last = atomicAdd(&g_scan_done[h], 1u) == gridDim.x - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (threadIdx.x < 32) {
+        const unsigned npt = D / 32, k0 = threadIdx.x * npt;
+        float wp[4] = {};
+        #pragma unroll
+        for (unsigned i = 0; i < 4; i++) if (i < npt) wp[i] = nw[k0 + i];
+        for (unsigned t = 0; t < T; t++) {
+            const uint64_t idx = ((uint64_t)t * Hv + h) * D + k0;
+            float o[4] = {};
+            #pragma unroll
+            for (unsigned i = 0; i < 4; i++) if (i < npt) o[i] = __ldcg(out + idx + i);
+            float ss = 0;
+            for (unsigned i = 0; i < npt; i++) ss += o[i] * o[i];
+            const float Dq = (float)Dr;   /* a run-time value, as gdn_out's (see gdn_scan_body) */
+            const float r = rsqrtf(sum(ss) / Dq + eps);
+            #pragma unroll
+            for (unsigned i = 0; i < 4; i++) if (i < npt) out[idx + i] = o[i] * r * wp[i] * sigmoid(z[idx + i]);
+        }
+        if (!threadIdx.x) g_scan_done[h] = 0;
+    }
 }
 
 __device__ __forceinline__ void cp_async_4B(void *dst, const void *src) {
@@ -7072,6 +7332,206 @@ __global__ void gdn_proj(const __grid_constant__ gdn_proj_args p, const float *x
     if (lane < 3) p.hist[(uint64_t)lane * p.C + c] = lane == 0 ? win[0] : lane == 1 ? win[1] : win[2];
 }
 
+/* The router of a decode step (T <= 3) in one launch: block e computes expert e's logit of every row exactly as
+ * matvec_split_bulk<30,ROWS> does from the exact BF16 copy of the F32 router rows (the row staged before the
+ * dependency wait), block 0 also the shared expert's gate logit of every row as router_pre<8> does; the block that
+ * finishes last runs router_pre's softmax, selection and weight normalization (router_finish) for each row on the
+ * logits the others wrote. count: a zeroed word of this card, left zeroed. */
+__device__ unsigned g_router_done;
+
+template<unsigned ROWS>
+__global__ void __launch_bounds__(256) router_fused(int *selected, float *weights, float *logits, const float *x,
+        const char *w, const float *gate, float *shared_gate, unsigned T, unsigned K, unsigned NE, unsigned NS) {
+    extern __shared__ __align__(16) unsigned char wsm[];
+    __shared__ __align__(8) uint64_t bar;
+    __shared__ float part[8][ROWS], p[512], red[32];
+    __shared__ bool last;
+    const unsigned lane = threadIdx.x & 31, warp = threadIdx.x / 32, row = blockIdx.x, tid = threadIdx.x;
+    if (!tid) {
+        bulk_start(&bar, K * 2);
+        bulk_copy(wsm, w + (uint64_t)row * K * 2, K * 2, &bar);
+    }
+    float g[8] = {};
+    if (row == 0) {   /* loads of their own before the wait (see ldg_pre) */
+        #pragma unroll
+        for (unsigned j = 0; j < 8; j++) g[j] = ldg_pre(gate + tid + 256 * j);
+    }
+    pdl_enter();
+    const unsigned groups = K / 128, g0 = groups * warp / 8, g1 = groups * (warp + 1) / 8;
+    float acc[ROWS] = {};
+    __syncthreads();
+    bulk_wait(&bar);
+    #pragma unroll 10
+    for (unsigned gi = g0; gi < g1; gi++) {
+        const unsigned i = gi * 128 + lane * 4;
+        const float4 v = split_pre_value(*(const uint2 *)(wsm + (uint64_t)i * 2));
+        #pragma unroll
+        for (unsigned t = 0; t < ROWS; t++) if (t < T) {
+            const float4 xv = *(const float4 *)(x + (uint64_t)t * K + i);
+            acc[t] += v.x * xv.x; acc[t] += v.y * xv.y; acc[t] += v.z * xv.z; acc[t] += v.w * xv.w;
+        }
+    }
+    #pragma unroll
+    for (unsigned t = 0; t < ROWS; t++) if (t < T) {
+        const float v = sum(acc[t]);
+        if (!lane) part[warp][t] = v;
+    }
+    __syncthreads();
+    if (tid < ROWS && tid < T) {
+        float v = 0;
+        #pragma unroll
+        for (unsigned j = 0; j < 8; j++) v += part[j][tid];
+        logits[(uint64_t)tid * NE + row] = v;
+    }
+    if (row == 0) {
+        for (unsigned t = 0; t < T; t++) {
+            float sg = 0;
+            #pragma unroll
+            for (unsigned j = 0; j < 8; j++) sg += g[j] * x[(uint64_t)t * 8 * 256 + tid + 256 * j];
+            sg = block_sum(sg, red);
+            if (!tid) shared_gate[t] = sg;
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    if (!tid) last = atomicAdd(&g_router_done, 1u) == gridDim.x - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    for (unsigned t = 0; t < T; t++) {
+        float l[2];
+        #pragma unroll
+        for (unsigned j = 0; j < 2; j++)
+            l[j] = tid + 256 * j < NE ? __ldcg(logits + (uint64_t)t * NE + tid + 256 * j) : -FLT_MAX;
+        router_finish(selected, weights, l, NE, NS, t, p, red);
+        __syncthreads();
+    }
+    if (!tid) g_router_done = 0;
+}
+
+/* One warp's lane partials of a Q4_K / Q6_K row for N rows of x: matvec_kq<TYPE,N,1>'s loop (one warp a row), the
+ * same values in the same order and fused multiply-adds. */
+template<unsigned TYPE, unsigned N>
+__device__ __forceinline__ void kq_row_acc(float (&a)[N], const char *wr, const float *x, unsigned T, unsigned K) {
+    const unsigned lane = threadIdx.x & 31;
+    #pragma unroll 2
+    for (unsigned b = 0; b < K / 256; b++) {
+        float v[8];
+        unsigned j0;
+        kq_decode8(wr, TYPE, b, lane, v, j0);
+        #pragma unroll
+        for (unsigned t = 0; t < N; t++) {
+            if (t < T) {
+                const float *xt = x + (uint64_t)t * K + b * 256 + j0;
+                const float4 x0 = *(const float4 *)xt, x1 = *(const float4 *)(xt + 4);
+                a[t] += v[0] * x0.x; a[t] += v[1] * x0.y; a[t] += v[2] * x0.z; a[t] += v[3] * x0.w;
+                a[t] += v[4] * x1.x; a[t] += v[5] * x1.y; a[t] += v[6] * x1.z; a[t] += v[7] * x1.w;
+            }
+        }
+    }
+}
+
+/* gdn_proj for llama.cpp's K-quant files (Qwen 4): Q4_K / Q6_K qkv and gate rows (QT, ZT: 12 or 14), alpha/beta rows
+ * in F32 (AB 0) or BF16 (AB 30: stored so, or the exact BF16 copies of F32 rows dense_mm reads). Blocks, in order:
+ * - ab_tiles (0 or 2*Hv) alpha/beta rows, split-K exactly like matvec_split_f32_pre<AB,ROWS> (each of the four warps
+ *   runs two of its eight parts, in order), activated as gdn_prep does;
+ * - the qkv rows, one warp a row exactly like matvec_kq<QT,ROWS,1>; the warp that computed channel c also applies its
+ *   causal conv (K = 4) and SiLU, advances the history and writes the MTP snapshots, as gdn_proj does;
+ * - the gate rows, one warp a row exactly like matvec_kq<ZT,ROWS,1>.
+ * Only for matrices matvec_dispatch runs one warp a row (4096 rows and more). p.b0 as in gdn_proj. */
+template<unsigned ROWS, unsigned QT, unsigned ZT, unsigned AB, bool BULK>
+__global__ void gdn_proj_kq(const __grid_constant__ gdn_proj_args p, const float *x, unsigned T, unsigned K) {
+    extern __shared__ __align__(16) unsigned char wsm[];
+    __shared__ __align__(8) uint64_t bar;
+    const unsigned lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+    unsigned b = blockIdx.x + p.b0;
+    const unsigned qkv_tiles = (p.C + 3) / 4;
+    const uint64_t qs = QT == 12 ? (uint64_t)K / 256 * 144 : (uint64_t)K / 256 * 210;
+    const uint64_t zs = ZT == 12 ? (uint64_t)K / 256 * 144 : (uint64_t)K / 256 * 210;
+    if (BULK && b >= p.ab_tiles && !threadIdx.x) {
+        /* BULK: a qkv or gate block's four rows go to shared memory before the dependency wait (as matvec_kq_bulk) */
+        const unsigned bb = b - p.ab_tiles;
+        const bool gate = bb >= qkv_tiles;
+        const unsigned r0 = (gate ? bb - qkv_tiles : bb) * 4, nr = min(4u, (gate ? p.Mz : p.C) - r0);
+        const uint64_t st = gate ? zs : qs;
+        bulk_start(&bar, (unsigned)(nr * st));
+        bulk_copy(wsm, (gate ? p.wz : p.wqkv) + (uint64_t)r0 * st, (unsigned)(nr * st), &bar);
+    }
+    pdl_enter();
+    if (BULK && b >= p.ab_tiles) {
+        __syncthreads();
+        bulk_wait(&bar);
+    }
+    if (b < p.ab_tiles) {
+        __shared__ float part[8][ROWS];
+        const bool beta = b >= p.Hv;
+        const unsigned row = beta ? b - p.Hv : b, groups = K / 128;
+        const char *wr = (beta ? p.wbeta : p.walpha) + (uint64_t)row * K * (AB == 30 ? 2 : 4);
+        #pragma unroll 1
+        for (unsigned j = warp; j < 8; j += 4) {
+            float acc[ROWS] = {};
+            split_row_acc<AB,ROWS>(acc, wr, x, T, K, groups * j / 8, groups * (j + 1) / 8);
+            #pragma unroll
+            for (unsigned t = 0; t < ROWS; t++) if (t < T) {
+                const float v = sum(acc[t]);
+                if (!lane) part[j][t] = v;
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x < ROWS && threadIdx.x < T) {
+            float v = 0;
+            #pragma unroll
+            for (unsigned j = 0; j < 8; j++) v += part[j][threadIdx.x];
+            const uint64_t o = (uint64_t)threadIdx.x * p.Hv + row;
+            if (beta) p.gb[o] = sigmoid(v);
+            else p.ga[o] = gdn_decay(v, p.A[row], p.bias[row]);
+        }
+        return;
+    }
+    b -= p.ab_tiles;
+    if (b >= qkv_tiles) {
+        const unsigned row = (b - qkv_tiles) * 4 + warp;
+        if (row >= p.Mz) return;
+        float a[ROWS] = {};
+        kq_row_acc<ZT,ROWS>(a, BULK ? (const char *)wsm + warp * zs : p.wz + (uint64_t)row * zs, x, T, K);
+        #pragma unroll
+        for (unsigned t = 0; t < ROWS; t++) if (t < T) {
+            const float r = sum(a[t]);
+            if (!lane) p.z[(uint64_t)t * p.Mz + row] = r;
+        }
+        return;
+    }
+    const unsigned c = b * 4 + warp;
+    if (c >= p.C) return;
+    /* lanes 0..2 fetch the history and lanes 3..6 the taps before the dot */
+    float side = 0;
+    if (lane < 3) side = p.hist[(uint64_t)lane * p.C + c];
+    else if (lane < 7) side = p.conv_w[(uint64_t)c * 4 + lane - 3];
+    float acc[ROWS] = {};
+    kq_row_acc<QT,ROWS>(acc, BULK ? (const char *)wsm + warp * qs : p.wqkv + (uint64_t)c * qs, x, T, K);
+    float win[3], taps[4];
+    #pragma unroll
+    for (unsigned i = 0; i < 3; i++) win[i] = __shfl_sync(0xffffffffu, side, i);
+    #pragma unroll
+    for (unsigned i = 0; i < 4; i++) taps[i] = __shfl_sync(0xffffffffu, side, 3 + i);
+    #pragma unroll
+    for (unsigned t = 0; t < ROWS; t++) if (t < T) {
+        const float raw = sum(acc[t]);
+        float v = __fmul_rn(taps[3], raw);
+        #pragma unroll
+        for (unsigned i = 0; i < 3; i++) v = __fmaf_rn(taps[i], win[i], v);
+        win[0] = win[1]; win[1] = win[2]; win[2] = raw;
+        if (!lane) {
+            p.qkv[(uint64_t)t * p.C + c] = silu(v);
+            if (p.snap && t == p.st)
+                for (unsigned i = 0; i < 3; i++) p.snap[(uint64_t)i * p.C + c] = win[i];
+            if (p.snap2 && t == p.st2)
+                for (unsigned i = 0; i < 3; i++) p.snap2[(uint64_t)i * p.C + c] = win[i];
+        }
+    }
+    if (lane < 3) p.hist[(uint64_t)lane * p.C + c] = lane == 0 ? win[0] : lane == 1 ? win[1] : win[2];
+}
+
 __global__ void ngram_gate(float *gated, float *normed, const float *R, const float *key,
                            const float *val, const float *gk, const float *gq, const float *gc,
                            unsigned E, unsigned hc, float eps) {
@@ -7219,11 +7679,48 @@ extern "C" int ds4_gpu_qwen4_gdn_scan_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor
     }
 #define QWEN_GDN(ROWS, DIM) launch(gdn_scan<ROWS,DIM>, dim3((DIM+4*ROWS-1)/(4*ROWS),Hv), 128, 0, (float *)out->ptr, \
         (float *)state->ptr,(const float *)qkv->ptr,(const float *)a->ptr,(const float *)b->ptr, \
-        T,Hk,Hv,snap ? (float *)snap->ptr : nullptr,st,snap2 ? (float *)snap2->ptr : nullptr,st2)
+        T,Hk,Hv,snap ? (float *)snap->ptr : nullptr,st,snap2 ? (float *)snap2->ptr : nullptr,st2,D)
 #define QWEN_GDN_DIM(DIM) case DIM: if (T > 8) { QWEN_GDN(4,DIM); } else { QWEN_GDN(1,DIM); } break
     switch (D) { QWEN_GDN_DIM(32); QWEN_GDN_DIM(64); QWEN_GDN_DIM(96); QWEN_GDN_DIM(128); }
 #undef QWEN_GDN_DIM
 #undef QWEN_GDN
+    return launched();
+}
+
+/* The decode scan (T <= 8) with either or both of: norm_qk, q and k as the conv left them, each warp normalizing them
+ * as gdn_prep would (gdn_scan<1,D,true>), for a front that leaves gdn_prep out (ds4_gpu_qwen4_gdn_proj_kq_tensor's
+ * 2); z (with the norm weight at norm_off), gdn_out in the same launch (gdn_scan_out; DS4_QWEN4_SCAN_OUT=0: 0 is
+ * returned without a launch and the caller runs the two). */
+extern "C" int ds4_gpu_qwen4_gdn_scan_ex_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *state,
+        const ds4_gpu_tensor *qkv, const ds4_gpu_tensor *a, const ds4_gpu_tensor *b,
+        uint32_t T, uint32_t Hk, uint32_t Hv, uint32_t D,
+        ds4_gpu_tensor *snap, uint32_t st, ds4_gpu_tensor *snap2, uint32_t st2, int norm_qk,
+        const ds4_gpu_tensor *z, const void *map, uint64_t size, uint64_t norm_off, float eps) {
+    using namespace qwen4_cuda;
+    const uint64_t bytes = (uint64_t)Hv * D * D * 4;
+    if (!T || T > 8 || !Hk || !Hv || Hv % Hk || Hv > 64 || D < 32 || D > 128 || D % 32 ||
+        !tensor(out, (uint64_t)T * Hv * D * 4) || !tensor(state, bytes) ||
+        !tensor(qkv, (uint64_t)T * (2 * Hk + Hv) * D * 4) ||
+        !tensor(a, (uint64_t)T * Hv * 4) || !tensor(b, (uint64_t)T * Hv * 4) ||
+        (snap && !tensor(snap, bytes)) || (snap2 && !tensor(snap2, bytes))) return 0;
+    const char *nw = NULL;
+    if (z) {
+        if (!env_on("DS4_QWEN4_SCAN_OUT") || !tensor(z, (uint64_t)T * Hv * D * 4) ||
+            !(nw = weight(map, size, norm_off, (uint64_t)D * 4))) return 0;
+    } else if (!norm_qk) return 0;
+#define QWEN_GDN_ARGS (float *)out->ptr, \
+        (float *)state->ptr,(const float *)qkv->ptr,(const float *)a->ptr,(const float *)b->ptr, \
+        T,Hk,Hv,snap ? (float *)snap->ptr : nullptr,st,snap2 ? (float *)snap2->ptr : nullptr,st2
+#define QWEN_GDN(DIM) \
+    if (z && norm_qk) launch(gdn_scan_out<DIM,true>, dim3((DIM+3)/4,Hv), 128, 0, QWEN_GDN_ARGS, \
+                             (const float *)z->ptr, (const float *)nw, eps, D); \
+    else if (z) launch(gdn_scan_out<DIM,false>, dim3((DIM+3)/4,Hv), 128, 0, QWEN_GDN_ARGS, \
+                       (const float *)z->ptr, (const float *)nw, eps, D); \
+    else launch(gdn_scan<1,DIM,true>, dim3((DIM+3)/4,Hv), 128, 0, QWEN_GDN_ARGS, D)
+    switch (D) { case 32: QWEN_GDN(32); break; case 64: QWEN_GDN(64); break; case 96: QWEN_GDN(96); break;
+                 default: QWEN_GDN(128); break; }
+#undef QWEN_GDN
+#undef QWEN_GDN_ARGS
     return launched();
 }
 
@@ -7338,10 +7835,17 @@ static int qwen4_hc_gate_mix(ds4_gpu_tensor *out,
 #define QWEN_HC(TYPE) launch(hc_mix<TYPE>, dim3((E + 3) / 4, T), 128, 0, (float *)out->ptr, \
         (const float *)xn->ptr,(const float *)lo->ptr,w,E,hc,rank,row_bytes(TYPE,rank))
     const uint64_t rb = row_bytes(type, rank);
-    if (type == 1 && !ref && presync_load(T) && bulk_supported() && !(E % 4) && !(rank % 8) && rank <= 512 &&
-        !((uintptr_t)w & 15)) {
-        launch(hc_mix_f16_bulk, dim3(E / 4, T), 128, hc * 4 * rb, (float *)out->ptr,
-            (const float *)xn->ptr, (const float *)lo->ptr, w, E, hc, rank, rb);
+    /* BF16 (Qwen 4's files) as F16; DS4_QWEN4_HC_MIX_BULK=0: BF16 keeps hc_mix */
+    static int bf16_bulk = -1;
+    if (bf16_bulk < 0) bf16_bulk = env_on("DS4_QWEN4_HC_MIX_BULK");
+    if ((type == 1 || (type == 30 && bf16_bulk)) && !ref && presync_load(T) && bulk_supported() && !(E % 4) &&
+        !(rank % 8) && rank <= 512 && !((uintptr_t)w & 15)) {
+        if (type == 1)
+            launch(hc_mix_bulk<1>, dim3(E / 4, T), 128, hc * 4 * rb, (float *)out->ptr,
+                (const float *)xn->ptr, (const float *)lo->ptr, w, E, hc, rank, rb);
+        else
+            launch(hc_mix_bulk<30>, dim3(E / 4, T), 128, hc * 4 * rb, (float *)out->ptr,
+                (const float *)xn->ptr, (const float *)lo->ptr, w, E, hc, rank, rb);
         return launched();
     }
     if (type == 0) { QWEN_HC(0); }
@@ -7857,6 +8361,10 @@ static int qwen4_router_topk(ds4_gpu_tensor *sel, ds4_gpu_tensor *weights,
     if (pre && K == 2560 && type == 0)
         launch(router_pre<10>, T, 256, 0, (int *)sel->ptr, (float *)weights->ptr, (const float *)logits->ptr,
             (const float *)x->ptr, (const float *)wg, (float *)sg->ptr, NE, NS);
+    /* Qwen 4 (K = 2048): the same kernel at eight gate values a thread (DS4_QWEN4_ROUTER_PRE=0: router()) */
+    else if (pre && K == 2048 && type == 0 && env_on("DS4_QWEN4_ROUTER_PRE"))
+        launch(router_pre<8>, T, 256, 0, (int *)sel->ptr, (float *)weights->ptr, (const float *)logits->ptr,
+            (const float *)x->ptr, (const float *)wg, (float *)sg->ptr, NE, NS);
     else
         launch(router, T, 256, 0, (int *)sel->ptr, (float *)weights->ptr, (const float *)logits->ptr,
             K ? (const float *)x->ptr : nullptr, wg, K ? (float *)sg->ptr : nullptr, NE, NS, K, type);
@@ -7867,6 +8375,31 @@ extern "C" int ds4_gpu_qwen4_router_topk_tensor(ds4_gpu_tensor *sel, ds4_gpu_ten
         const ds4_gpu_tensor *logits, const ds4_gpu_tensor *x, const void *map, uint64_t size,
         uint64_t off, uint32_t type, uint32_t K, ds4_gpu_tensor *sg, uint32_t T, uint32_t NE, uint32_t NS) {
     return qwen4_router_topk(sel, weights, logits, x, map, size, off, type, K, sg, T, NE, NS, true);
+}
+
+/* The router GEMV and ds4_gpu_qwen4_router_topk_tensor in one launch (router_fused) for a decode step of llama.cpp's
+ * Qwen 4 file: F32 router rows holding widened BF16 values (dense_mm reads their exact BF16 copy through the split
+ * GEMV, matvec_split_f32_pre<30> or matvec_split_bulk<30>: the same arithmetic), an F32 shared gate of K = 2048
+ * (router_pre<8>). Every value as the two launches give it. 0 without a launch where it does not apply
+ * (DS4_QWEN4_ROUTER_FUSED=0 too). */
+extern "C" int ds4_gpu_qwen4_router_fused_tensor(ds4_gpu_tensor *sel, ds4_gpu_tensor *weights, ds4_gpu_tensor *logits,
+        const ds4_gpu_tensor *x, const void *map, uint64_t size, uint64_t router_off, uint32_t router_type,
+        uint64_t gate_off, uint32_t gate_type, uint32_t K, ds4_gpu_tensor *sg, uint32_t T, uint32_t NE, uint32_t NS) {
+    using namespace qwen4_cuda;
+    if (!T || T > 3 || select_rows(T) > 3 || K != 2048 || router_type != 0 || gate_type != 0 || !NE || NE > 512 ||
+        !NS || NS > 32 || NS > NE || !env_on("DS4_QWEN4_ROUTER_FUSED") || !env_on("DS4_QWEN4_ROUTER_PRE") ||
+        !bulk_supported() || select_m(NE) > 1536 ||
+        !tensor(sel,(uint64_t)T*NS*4) || !tensor(weights,(uint64_t)T*NS*4) || !tensor(logits,(uint64_t)T*NE*4) ||
+        !tensor(x,(uint64_t)T*K*4) || ((uintptr_t)x->ptr & 15) || !tensor(sg,(uint64_t)T*4)) return 0;
+    const char *wr = weight(map,size,router_off,(uint64_t)K*NE*4), *wg = weight(map,size,gate_off,(uint64_t)K*4);
+    if (!wr || !wg) return 0;
+    const char *w = bf16_copy(wr,(uint64_t)K*NE);   /* the copy dense_mm's split GEMV reads */
+    if (!w || ((uintptr_t)w & 15)) return 0;
+#define QWEN_ROUTER_FUSED(R) launch(router_fused<R>, NE, 256, (size_t)K * 2, (int *)sel->ptr, (float *)weights->ptr, \
+        (float *)logits->ptr, (const float *)x->ptr, w, (const float *)wg, (float *)sg->ptr, T, K, NE, NS)
+    if (T == 1) { QWEN_ROUTER_FUSED(1); } else if (T == 2) { QWEN_ROUTER_FUSED(2); } else { QWEN_ROUTER_FUSED(4); }
+#undef QWEN_ROUTER_FUSED
+    return launched();
 }
 
 /* Tests only: the same top-k through router() for every gate, the reference
@@ -8287,6 +8820,106 @@ extern "C" int ds4_gpu_qwen4_gdn_proj_tensor(
         alpha_off, beta_off, ssm_a_off, dt_off, ab_type, T, Hk, Hv, D, CK, K, snap, st, snap2, st2, 0u);
 }
 
+/* ds4_gpu_qwen4_gdn_proj_part_tensor for llama.cpp's K-quant files (Qwen 4): Q4_K / Q6_K qkv and gate rows
+ * (qkv_type, gate_type), F32 or BF16 alpha/beta rows (ab_type 0 or 30), in one launch of gdn_proj_kq plus gdn_prep.
+ * Every output rounds as the separate launches do (matvec_kq one warp a row, matvec_split_f32_pre, conv,
+ * gdn_prep<true>), at any T <= 3. Applies only where dense_mm would run qkv and gate through matvec_kq one warp a row
+ * and the alpha/beta rows through matvec_split_f32_pre; returns 0 without launching otherwise (DS4_QWEN4_KQ_FRONT=0
+ * too), 1 when the front ran, 2 when it ran without gdn_prep (the caller's scan must be
+ * ds4_gpu_qwen4_gdn_scan_ex_tensor with norm_qk), -1 on a launch error. part as in ds4_gpu_qwen4_gdn_proj_part_tensor (part 2
+ * returns 1). F32 alpha/beta
+ * rows are read from dense_mm's exact BF16 copies where both have one (the same values: an F32 row with a copy holds
+ * widened BF16 values). */
+extern "C" int ds4_gpu_qwen4_gdn_proj_kq_tensor(
+        ds4_gpu_tensor *qkv, ds4_gpu_tensor *z, ds4_gpu_tensor *hist, const ds4_gpu_tensor *mixed,
+        ds4_gpu_tensor *ga, ds4_gpu_tensor *gb, const void *map, uint64_t size,
+        uint64_t qkv_off, uint32_t qkv_type, uint64_t gate_off, uint32_t gate_type, uint64_t conv_off,
+        uint64_t alpha_off, uint64_t beta_off, uint64_t ssm_a_off, uint64_t dt_off, uint32_t ab_type,
+        uint32_t T, uint32_t Hk, uint32_t Hv, uint32_t D, uint32_t CK, uint32_t K,
+        ds4_gpu_tensor *snap, uint32_t st, ds4_gpu_tensor *snap2, uint32_t st2, uint32_t part) {
+    using namespace qwen4_cuda;
+    static int on = -1;
+    if (on < 0) on = env_on("DS4_QWEN4_KQ_FRONT");
+    static int split_env = -1;   /* matvec_dispatch's DS4_QWEN4_KQ_SPLIT: forced warps a row */
+    if (split_env < 0) { const char *e = getenv("DS4_QWEN4_KQ_SPLIT"); split_env = e ? atoi(e) : 0; }
+    if (!on || !kq_fast() || split_env == 2 || split_env == 4 || part > 2 || select_rows(T) > 3) return 0;
+    if ((qkv_type != 12 && qkv_type != 14) || (gate_type != 12 && gate_type != 14) || (ab_type != 0 && ab_type != 30))
+        return 0;
+    const uint64_t C = ((uint64_t)2*Hk+Hv)*D, Mz = (uint64_t)Hv*D, hb = (uint64_t)(CK-1)*C*4;
+    const uint64_t qrb = row_bytes(qkv_type,K), zrb = row_bytes(gate_type,K), ab_rb = row_bytes(ab_type,K);
+    /* one warp a row: the whole matrices' row counts (select_m) of 4096 and more */
+    if (!T || T > 3 || !Hk || !Hv || D < 32 || D > 128 || D%32 || !K || K%256 || CK != 4 || C > UINT_MAX ||
+        select_m((unsigned)C) < 4096 || select_m((unsigned)Mz) < 4096 || !qrb || !zrb || !ab_rb ||
+        qrb != (uint64_t)K/256*(qkv_type == 12 ? 144 : 210) || zrb != (uint64_t)K/256*(gate_type == 12 ? 144 : 210) ||
+        !tensor(mixed,(uint64_t)T*K*4) || ((uintptr_t)mixed->ptr & 15) || (part != 1 && !tensor(z,(uint64_t)T*Mz*4)))
+        return 0;
+    const char *wz = part != 1 ? weight(map,size,gate_off,zrb*Mz) : NULL;
+    if (part != 1 && (!wz || (gate_type == 12 && (((uintptr_t)wz & 15) || (zrb & 15))) ||
+                      (gate_type == 14 && ((uintptr_t)wz & 1)))) return 0;
+    gdn_proj_args p = {};
+    p.wz = wz; p.z = part != 1 ? (float *)z->ptr : nullptr; p.C = (unsigned)C; p.Mz = (unsigned)Mz; p.Hv = Hv;
+    p.st = UINT_MAX; p.st2 = UINT_MAX;
+    const float *x = (const float *)mixed->ptr;
+    unsigned ab = ab_type;   /* the alpha/beta kernel's TYPE */
+    /* the qkv and gate rows staged before the wait (DS4_QWEN4_KQ_BULK=0: read in place) */
+    const bool bulk = env_on("DS4_QWEN4_KQ_BULK") && bulk_supported() && !(qrb & 15) && !(zrb & 15) &&
+        (part == 1 || !((uintptr_t)wz & 15)) && 4 * std::max(qrb, zrb) + 512 <= BULK_DYN_SMEM_LIMIT;
+    const size_t smem = bulk ? (size_t)(4 * std::max(qrb, zrb)) : 0;
+#define QWEN_KQ_PROJ2(R, Q, Z, A) \
+    if (bulk) launch(gdn_proj_kq<R,Q,Z,A,true>,grid,128,smem,p,x,T,K); else launch(gdn_proj_kq<R,Q,Z,A,false>,grid,128,0,p,x,T,K)
+#define QWEN_KQ_PROJ(R, Q, Z) \
+    if (ab == 30) { QWEN_KQ_PROJ2(R, Q, Z, 30); } else { QWEN_KQ_PROJ2(R, Q, Z, 0); }
+#define QWEN_KQ_PROJ_T(Q, Z) \
+    if (T == 1) { QWEN_KQ_PROJ(1, Q, Z); } else if (T == 2) { QWEN_KQ_PROJ(2, Q, Z); } else { QWEN_KQ_PROJ(4, Q, Z); }
+#define QWEN_KQ_PROJ_ALL() \
+    if (qkv_type == 12 && gate_type == 12) { QWEN_KQ_PROJ_T(12, 12) } \
+    else if (qkv_type == 12) { QWEN_KQ_PROJ_T(12, 14) } \
+    else if (gate_type == 12) { QWEN_KQ_PROJ_T(14, 12) } \
+    else { QWEN_KQ_PROJ_T(14, 14) }
+    if (part == 2) {
+        /* the gate rows alone: the blocks after the alpha/beta and qkv blocks of the whole launch */
+        p.b0 = (unsigned)((C+3)/4);
+        const unsigned grid = (unsigned)((Mz+3)/4);
+        QWEN_KQ_PROJ_ALL();
+        return launched() ? 1 : -1;
+    }
+    if (!tensor(qkv,(uint64_t)T*C*4) || !tensor(hist,hb) || !tensor(ga,(uint64_t)T*Hv*4) ||
+        !tensor(gb,(uint64_t)T*Hv*4) || (snap && (st >= T || !tensor(snap,hb))) ||
+        (snap2 && (st2 >= T || !tensor(snap2,hb)))) return 0;
+    const char *wqkv = weight(map,size,qkv_off,qrb*C), *cw = weight(map,size,conv_off,C*CK*4);
+    const char *A = weight(map,size,ssm_a_off,(uint64_t)Hv*4), *bias = weight(map,size,dt_off,(uint64_t)Hv*4);
+    const char *wa = weight(map,size,alpha_off,ab_rb*Hv), *wb = weight(map,size,beta_off,ab_rb*Hv);
+    if (!wqkv || !cw || !A || !bias || !wa || !wb) return 0;
+    if ((qkv_type == 12 && (((uintptr_t)wqkv & 15) || (qrb & 15))) || (qkv_type == 14 && ((uintptr_t)wqkv & 1))) return 0;
+    /* the alpha/beta rows take matvec_split_f32_pre where dense_mm runs them through matvec_dispatch's split GEMV */
+    if (Hv > 1536 || select_m(Hv) > 1536 || K < 1024 || K%128) return 0;
+    if (ab_type == 0) {
+        /* dense_mm's exact BF16 copies (made on first use, here as there): the same values, half the bytes */
+        const char *ca = bf16_copy(wa,(uint64_t)K*Hv), *cb = bf16_copy(wb,(uint64_t)K*Hv);
+        if (ca && cb) { wa = ca; wb = cb; ab = 30; }
+    }
+    if (((uintptr_t)wa & 15) || ((uintptr_t)wb & 15) || (row_bytes(ab,K) & 15)) return 0;
+    p.wqkv = wqkv; p.walpha = wa; p.wbeta = wb;
+    p.qkv = (float *)qkv->ptr; p.ga = (float *)ga->ptr; p.gb = (float *)gb->ptr; p.hist = (float *)hist->ptr;
+    p.snap = snap ? (float *)snap->ptr : nullptr; p.snap2 = snap2 ? (float *)snap2->ptr : nullptr;
+    p.conv_w = (const float *)cw; p.A = (const float *)A; p.bias = (const float *)bias;
+    p.ab_tiles = 2*Hv;
+    p.st = snap ? st : UINT_MAX; p.st2 = snap2 ? st2 : UINT_MAX;
+    const unsigned grid = p.ab_tiles + (unsigned)((C+3)/4 + (part == 1 ? 0 : (Mz+3)/4));
+    QWEN_KQ_PROJ_ALL();
+#undef QWEN_KQ_PROJ_ALL
+#undef QWEN_KQ_PROJ_T
+#undef QWEN_KQ_PROJ
+#undef QWEN_KQ_PROJ2
+    if (!launched()) return -1;
+    /* the q/k normalization in the scan that follows (ds4_gpu_qwen4_gdn_scan_ex_tensor); DS4_QWEN4_SCAN_NORM=0:
+     * gdn_prep here */
+    if (D <= 128 && env_on("DS4_QWEN4_SCAN_NORM")) return 2;
+    launch(gdn_prep<false>,dim3(Hk,T),32,0,(float *)qkv->ptr,
+        (float *)ga->ptr,(float *)gb->ptr,(const float *)A,(const float *)bias,Hk,Hv,D);
+    return launched() ? 1 : -1;
+}
+
 extern "C" int ds4_gpu_qwen4_decode_fusions_enabled(void) { return 1; }
 
 static int qwen4_hc_combine_norm(ds4_gpu_tensor *next, const ds4_gpu_tensor *blk,
@@ -8297,7 +8930,9 @@ static int qwen4_hc_combine_norm(ds4_gpu_tensor *next, const ds4_gpu_tensor *blk
     const uint64_t bytes = (uint64_t)T*E*hc*4;
     if (!qwen4_cuda::tensor(next,bytes) || !qwen4_cuda::tensor(R,bytes) || next->ptr == R->ptr ||
         !inj || !oldinj || inj->ptr == oldinj->ptr) return 0;
-    if (T <= 8 && T && E && hc && hc <= 4 && ni <= 4 && type == 1) {
+    /* F16 inject weights (Qwen3.8's files) and BF16 ones (Qwen 4's): hc_norm(_pre) reads either as the standalone
+     * norm does (value<TYPE>, widened to FP32 exactly), and the combine is hc_combine's fused multiply-add */
+    if (T <= 8 && T && E && hc && hc <= 4 && ni <= 4 && (type == 1 || type == 30)) {
         if (!tensor(xn,bytes) || !tensor(blk,(uint64_t)T*E*4) ||
             !tensor(oldinj,(uint64_t)T*hc*hc*8*4) || !tensor(inj,(uint64_t)T*hc*ni*8*4)) return 0;
         const char *gamma = weight(map,size,go,(uint64_t)E*hc*4);
@@ -8306,14 +8941,18 @@ static int qwen4_hc_combine_norm(ds4_gpu_tensor *next, const ds4_gpu_tensor *blk
         /* Every chunk reads the old residual, then writes its disjoint piece
          * of next. This folds the copy and combine into normalization without
          * a grid barrier or an in-place read/write race. */
-        if (!ref && presync_load(T))
-            launch(hc_norm_pre<1,true>, dim3(hc*8,T), 128, 0, (float *)xn->ptr,(float *)inj->ptr,
-                (const float *)R->ptr,(const float *)gamma,wi,E,hc,ni,eps,
-                (float *)next->ptr,(const float *)blk->ptr,(const float *)oldinj->ptr,hc_norm_late(T));
-        else
-            launch(hc_norm<1,true>, dim3(hc*8,T), 128, 0, (float *)xn->ptr,(float *)inj->ptr,
-                (const float *)R->ptr,(const float *)gamma,wi,E,hc,ni,eps,
-                (float *)next->ptr,(const float *)blk->ptr,(const float *)oldinj->ptr);
+#define QWEN_HC_COMB(TY) \
+        if (!ref && presync_load(T)) \
+            launch(hc_norm_pre<TY,true>, dim3(hc*8,T), 128, 0, (float *)xn->ptr,(float *)inj->ptr, \
+                (const float *)R->ptr,(const float *)gamma,wi,E,hc,ni,eps, \
+                (float *)next->ptr,(const float *)blk->ptr,(const float *)oldinj->ptr,hc_norm_late(T)); \
+        else \
+            launch(hc_norm<TY,true>, dim3(hc*8,T), 128, 0, (float *)xn->ptr,(float *)inj->ptr, \
+                (const float *)R->ptr,(const float *)gamma,wi,E,hc,ni,eps, \
+                (float *)next->ptr,(const float *)blk->ptr,(const float *)oldinj->ptr)
+        if (type == 1) { QWEN_HC_COMB(1); }
+        else { QWEN_HC_COMB(30); }
+#undef QWEN_HC_COMB
         return launched();
     }
     if (!cuda_ok(cudaMemcpyAsync(next->ptr,R->ptr,bytes,cudaMemcpyDeviceToDevice,cuda_decode_stream()),"Qwen HC copy")) return 0;
@@ -8613,7 +9252,10 @@ extern "C" int ds4_gpu_qwen4_attn_decode_tensor(ds4_gpu_tensor *out, const ds4_g
             sp ? sp+(uint64_t)g0*stride : nullptr, cp ? cp+g0 : nullptr, H, Hkv, pos0+g0, stride, sparse, scale);
     }
     if (!launched()) return 0;
-    if (max_splits > 1) launch(attn_merge, dim3(H, T), D, 0, o, part, gp, H, D, pos0, stride, sparse);
+    /* DS4_QWEN4_MERGE_FAST=0: the merge computes every weight in every thread (attn_merge_body) */
+    static int merge_fast = -1;
+    if (merge_fast < 0) merge_fast = env_on("DS4_QWEN4_MERGE_FAST");
+    if (max_splits > 1) launch(attn_merge, dim3(H, T), D, 0, o, part, gp, H, D, pos0, stride, sparse, (unsigned)merge_fast);
     return launched();
 }
 

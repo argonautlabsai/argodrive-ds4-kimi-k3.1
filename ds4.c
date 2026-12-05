@@ -8012,7 +8012,10 @@ static void deepseek4_vision_weights_bind(
     }
 }
 
-/* Qwen3.8 vision: llama.cpp's Qwen3-VL mmproj (clip / qwen3vl_merger).
+/* Qwen3.8 and Qwen 4 vision: llama.cpp's Qwen3-VL mmproj (clip / qwen3vl_merger).
+ * Both models use the same tower (27 layers, 1152 wide, 16 heads, no deepstack);
+ * only the merger's output width differs, and it is the language model's width
+ * (projection_dim: 2560 for Qwen3.8-Flash-Next, 2048 for Qwen4-35B-A3B).
  * Matmul weights may be f32, f16 or q8_0; everything else is f32. */
 static uint64_t qwen4_vision_dense(const ds4_model *m, const char *name, uint64_t in_dim, uint64_t out_dim,
                                    uint32_t *type) {
@@ -8156,7 +8159,7 @@ static int qwen4_vision_encode_image(const ds4_model *vm, const ds4_qwen4_vision
     free(pos);
     if (!ok) {
         free(emb);
-        if (error && error_cap) snprintf(error, error_cap, "Qwen3.8 vision inference failed");
+        if (error && error_cap) snprintf(error, error_cap, "Qwen vision inference failed");
         return 0;
     }
     *out = emb;
@@ -63873,7 +63876,7 @@ typedef struct ds4_qwen4_gpu_graph {
     struct ds4_qwen4_gpu_graph *ftp_peer;
     bool ftp_unstaged;   /* a caller's staging was left to the forward (qwen4_graph_stage_inputs) */
     ds4_gpu_tensor *ftp_full, *ftp_wide, *ftp_part_in, *ftp_sel, *ftp_ga, *ftp_gb, *ftp_pairs;
-    ds4_gpu_tensor *ftp_x_full, *ftp_x_blk, *ftp_x_part_in, *ftp_x_sh, *ftp_x_pairs;
+    ds4_gpu_tensor *ftp_x_full, *ftp_x_blk, *ftp_x_part_in, *ftp_x_sh, *ftp_x_shmid, *ftp_x_pairs;
 } ds4_qwen4_gpu_graph;
 
 enum { QWEN4_SCRATCH_COUNT = 0
@@ -65244,6 +65247,26 @@ static bool qwen4_tpd_moe_items(ds4_qwen4_gpu_graph *g, const ds4_model *m, cons
 #include "ds4_qwen4_ftp.inc"
 #endif
 
+/* The FFN-side residual combine folded into the mixer's norm (ds4_gpu_qwen4_hc_combine_norm_tensor). F16 inject
+ * weights (Qwen3.8's files): a token without the predictor, on every backend. BF16 ones (Qwen 4's), CUDA only: a token
+ * or the 2- and 3-row MTP verify steps, with or without the predictor; the fused norm reads them as the standalone
+ * norm does and computes every value as hc_combine followed by hc_norm at any row count. The residual buffers swap
+ * every layer and come back after the trunk's even layer count. DS4_QWEN4_HC_COMB_BF16=0: BF16 keeps the two
+ * launches; DS4_QWEN4_HC_COMB_ROWS=1: a token only (without the predictor). */
+static bool qwen4_hc_comb_norm_use(const ds4_qwen4_gpu_graph *g, uint32_t T, uint32_t type) {
+    if (DS4_N_HC != 4u || !T || !ds4_gpu_qwen4_decode_fusions_enabled()) return false;
+    if (type == DS4_TENSOR_F16) return T == 1u && !g->mtp_R;
+#ifndef DS4_HAS_QWEN4_METAL
+    static int bf16 = -1, rows = -1;
+    if (bf16 < 0) { const char *e = getenv("DS4_QWEN4_HC_COMB_BF16"); bf16 = !e || e[0] != '0'; }
+    if (rows < 0) { const char *e = getenv("DS4_QWEN4_HC_COMB_ROWS"); rows = e && e[0] == '1' ? 1 : 3; }
+    if (type != DS4_TENSOR_BF16 || !bf16) return false;
+    return (rows == 1 ? T == 1u && !g->mtp_R : T <= 3u) && qwen4_select_rows(T) <= 3u;
+#else
+    return false;
+#endif
+}
+
 /* grouped norm -> low-rank gate -> mixed; inject may be NULL (final mixer) */
 /* comb: the residual combine of the previous block (R += its weights * comb)
  * runs first; NULL: none */
@@ -65331,8 +65354,52 @@ static bool qwen4_graph_linear_ex(ds4_qwen4_gpu_graph *g, const ds4_model *m, co
     const uint32_t conv_dim = DS4_N_LIN_CONV_DIM;
     bool paired = have_proj;
     bool gate_helper = false;   /* only read in the two-card build */
+    bool scan_norm = false;     /* the K-quant front left q/k as the conv left them: the scan normalizes them */
     int front = 0;
     (void)gate_helper;
+#ifndef DS4_HAS_QWEN4_METAL
+    /* llama.cpp's K-quant files (Qwen 4): Q4_K / Q6_K qkv and gate rows with F32 or BF16 alpha/beta rows take the same
+     * one-launch front for a token or the MTP verify rows (ds4_gpu_qwen4_gdn_proj_kq_tensor, which returns 0 where its
+     * kernels would not round as the separate ones do) */
+    const bool kq_shape = !have_proj && T <= 3u && qwen4_graph_fused(g, T) &&
+        (l->lin_qkv->type == DS4_TENSOR_Q4_K || l->lin_qkv->type == DS4_TENSOR_Q6_K) &&
+        (l->lin_gate->type == DS4_TENSOR_Q4_K || l->lin_gate->type == DS4_TENSOR_Q6_K) &&
+        (l->lin_alpha->type == DS4_TENSOR_F32 || l->lin_alpha->type == DS4_TENSOR_BF16) &&
+        l->lin_beta->type == l->lin_alpha->type &&
+        l->lin_qkv->dim[0] == DS4_N_EMBD && l->lin_gate->dim[0] == DS4_N_EMBD &&
+        l->lin_qkv->dim[1] == conv_dim && l->lin_gate->dim[1] == (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM;
+#define QWEN4_KQ_FRONT(qkv_, z_, hist_, x_, ga_, gb_, snap_, snap2_, part_) \
+    ds4_gpu_qwen4_gdn_proj_kq_tensor((qkv_), (z_), (hist_), (x_), (ga_), (gb_), m->map, m->size, \
+        l->lin_qkv->abs_offset, l->lin_qkv->type, l->lin_gate->abs_offset, l->lin_gate->type, l->lin_conv->abs_offset, \
+        l->lin_alpha->abs_offset, l->lin_beta->abs_offset, l->lin_a->abs_offset, l->lin_dt_bias->abs_offset, \
+        l->lin_alpha->type, T, DS4_N_LIN_K_HEAD, DS4_N_LIN_V_HEAD, DS4_N_LIN_HEAD_DIM, DS4_N_LIN_CONV, DS4_N_EMBD, \
+        (snap_), 0u, (snap2_), 1u, (part_))
+#endif
+#ifdef QWEN4_SPLIT_BUILD
+    /* The K-quant front on both cards (DS4_QWEN4_TPD_GDN_KQ=1): the gate rows on the helper, as the Q8 front below */
+    {
+        static int kq_helper = -1;
+        if (kq_helper < 0) kq_helper = (int)qwen4_env_u32("DS4_QWEN4_TPD_GDN_KQ", 0u);
+        static int kq_rows = -1;
+        if (kq_rows < 0) kq_rows = (int)qwen4_env_u32("DS4_QWEN4_TPD_GDN_ROWS", 3u);
+        if (kq_shape && kq_helper && qwen4_tpd_use_upto(g, T, QWEN4_TPD_GDN, (uint32_t)kq_rows)) {
+            ds4_gpu_tensor *o_mixed = g->other_set[QWEN4_SET_mixed], *o_z = g->other_set[QWEN4_SET_z];
+            const uint64_t fs = sizeof(float);
+            bool sent = qwen4_tpd_send_helper(o_mixed, 0, g->mixed, 0, (uint64_t)T * DS4_N_EMBD * fs, NULL, 0, NULL, 0, 0);
+            sent = sent && QWEN4_KQ_FRONT(NULL, o_z, NULL, o_mixed, NULL, NULL, NULL, NULL, 2u) > 0;
+            sent = qwen4_tpd_send_first(sent, g->z, 0, o_z, 0, (uint64_t)T * l->lin_gate->dim[1] * fs, NULL, 0, NULL, 0, 0);
+            if (!sent) return false;
+            front = QWEN4_KQ_FRONT(g->qkv, g->z, g->layer_lin_hist[il], g->mixed, g->ga, g->gb,
+                                   g->snap_after_first ? g->snap_lin_hist[il] : NULL,
+                                   g->snap_after_second ? g->snap2_lin_hist[il] : NULL, 1u);
+            if (front < 0) return false;
+            if (front == 2) { scan_norm = true; front = 1; }
+            /* the front did not apply on the first card: its whole one-card form follows, after the helper's rows */
+            if (!front && !qwen4_tpd_join()) return false;
+            gate_helper = front > 0;
+        }
+    }
+#endif
 #ifdef QWEN4_SPLIT_BUILD
     /* One token on both cards: the gate rows of the fused front (37% of its weight bytes, no state) run on the
      * helper as the same blocks of the same kernel, while the first card runs the alpha/beta and qkv rows with the
@@ -65369,6 +65436,14 @@ static bool qwen4_graph_linear_ex(ds4_qwen4_gpu_graph *g, const ds4_model *m, co
     }
 #endif
 #ifndef DS4_HAS_QWEN4_METAL
+    if (!front && kq_shape) {
+        front = QWEN4_KQ_FRONT(g->qkv, g->z, g->layer_lin_hist[il], g->mixed, g->ga, g->gb,
+                               g->snap_after_first ? g->snap_lin_hist[il] : NULL,
+                               g->snap_after_second ? g->snap2_lin_hist[il] : NULL, 0u);
+        if (front < 0) return false;
+        if (front == 2) { scan_norm = true; front = 1; }
+    }
+#undef QWEN4_KQ_FRONT
     /* CUDA, a token or the MTP verify rows: the alpha/beta projections and
      * the conv join the qkv+gate launch.  On CUDA the Q8 pair below and qwen4_gemv_pair
      * launch the same kernel with or without MTP, and the fused kernel rounds
@@ -65415,16 +65490,42 @@ static bool qwen4_graph_linear_ex(ds4_qwen4_gpu_graph *g, const ds4_model *m, co
                                            l->lin_dt_bias->abs_offset, T, DS4_N_LIN_K_HEAD, DS4_N_LIN_V_HEAD,
                                            DS4_N_LIN_HEAD_DIM);
     }
+    bool out_done = false;   /* gdn_out ran in the scan's launch */
+#ifndef DS4_HAS_QWEN4_METAL
+    /* CUDA, the K-quant front of a decode step: the scan normalizes the q/k the front left as the conv left them, and
+     * runs gdn_out in the same launch where z is this card's (ds4_gpu_qwen4_gdn_scan_ex_tensor) */
+    if (ok && kq_shape && front) {
+#define QWEN4_SCAN_EX(z_) ds4_gpu_qwen4_gdn_scan_ex_tensor(g->lin_o, g->layer_lin_state[il], g->qkv, g->ga, g->gb, T, \
+            DS4_N_LIN_K_HEAD, DS4_N_LIN_V_HEAD, DS4_N_LIN_HEAD_DIM, g->snap_after_first ? g->snap_lin_state[il] : NULL, \
+            0u, g->snap_after_second ? g->snap2_lin_state[il] : NULL, 1u, scan_norm, (z_), m->map, m->size, \
+            l->lin_norm->abs_offset, DS4_RMS_EPS)
+        if (!gate_helper && QWEN4_SCAN_EX(g->z)) {
+            out_done = true;
+            scan_norm = false;
+        } else if (scan_norm) {
+            ok = QWEN4_SCAN_EX(NULL) != 0;   /* the scan must normalize */
+            scan_norm = false;
+            out_done = false;
+            if (ok) goto scanned;
+        }
+#undef QWEN4_SCAN_EX
+        if (out_done) goto scanned;
+    }
+#endif
     if (ok) {
         ok = ds4_gpu_qwen4_gdn_scan_tensor(g->lin_o, g->layer_lin_state[il], g->qkv, g->ga, g->gb, T,
                                            DS4_N_LIN_K_HEAD, DS4_N_LIN_V_HEAD, DS4_N_LIN_HEAD_DIM,
                                            g->snap_after_first ? g->snap_lin_state[il] : NULL, 0u,
                                            g->snap_after_second ? g->snap2_lin_state[il] : NULL, 1u) != 0;
     }
+#ifndef DS4_HAS_QWEN4_METAL
+scanned:
+#endif
+    (void)scan_norm;
 #ifdef QWEN4_SPLIT_BUILD
     if (ok && gate_helper) ok = qwen4_tpd_join_next();   /* z from the helper: the output norm holds for it */
 #endif
-    if (ok) {
+    if (ok && !out_done) {
         ok = ds4_gpu_qwen4_gdn_out_tensor(g->lin_o, g->z, m->map, m->size, l->lin_norm->abs_offset, T,
                                           DS4_N_LIN_V_HEAD, DS4_N_LIN_HEAD_DIM, DS4_RMS_EPS) != 0;
     }
@@ -65735,11 +65836,20 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
     const bool profile = !g->ssd_streaming && T > 8u && getenv("DS4_QWEN4_MOE_PROFILE") != NULL;
     double elapsed[7] = {0}, last = 0;
     if (!qwen4_moe_profile_boundary(profile, &last, &elapsed[0])) return false;
-    bool ok = qwen4_gemv(g->router, m, l->ffn_gate_inp, g->mixed, T) &&
-              ds4_gpu_qwen4_router_topk_tensor(g->selected, g->weights, g->router, g->mixed, m->map, m->size,
-                                               l->ffn_gate_inp_shexp->abs_offset, l->ffn_gate_inp_shexp->type,
-                                               DS4_N_EMBD, g->sh_gate_logit, T, DS4_N_EXPERT, DS4_N_EXPERT_USED) &&
-              qwen4_moe_profile_boundary(profile, &last, &elapsed[0]);
+    bool ok =
+#ifndef DS4_HAS_QWEN4_METAL
+        /* CUDA, a decode step of Qwen 4's file: the router GEMV and its top-k in one launch (the same values) */
+        (!profile && l->ffn_gate_inp->dim[0] == DS4_N_EMBD && l->ffn_gate_inp->dim[1] == DS4_N_EXPERT &&
+         ds4_gpu_qwen4_router_fused_tensor(g->selected, g->weights, g->router, g->mixed, m->map, m->size,
+                                           l->ffn_gate_inp->abs_offset, l->ffn_gate_inp->type,
+                                           l->ffn_gate_inp_shexp->abs_offset, l->ffn_gate_inp_shexp->type,
+                                           DS4_N_EMBD, g->sh_gate_logit, T, DS4_N_EXPERT, DS4_N_EXPERT_USED) != 0) ||
+#endif
+        (qwen4_gemv(g->router, m, l->ffn_gate_inp, g->mixed, T) &&
+         ds4_gpu_qwen4_router_topk_tensor(g->selected, g->weights, g->router, g->mixed, m->map, m->size,
+                                          l->ffn_gate_inp_shexp->abs_offset, l->ffn_gate_inp_shexp->type,
+                                          DS4_N_EMBD, g->sh_gate_logit, T, DS4_N_EXPERT, DS4_N_EXPERT_USED));
+    ok = ok && qwen4_moe_profile_boundary(profile, &last, &elapsed[0]);
     ds4_gpu_tensor **fields[] = {
         &g->mixed, &g->selected, &g->weights, &g->sh_gate_logit, &g->R, &g->inj,
     };
@@ -67537,8 +67647,7 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
         QWEN4_TRACE(il, 2);
         QWEN4_PROF(ds4_qwen4_layer_is_linear(il) ? 2 : 3);
         QWEN4_BT(il, 2);
-        if (T == 1u && !g->mtp_R && DS4_N_HC == 4u && ds4_gpu_qwen4_decode_fusions_enabled() &&
-            l->hc_ffn_inject->type == DS4_TENSOR_F16) {
+        if (qwen4_hc_comb_norm_use(g, T, l->hc_ffn_inject->type)) {
             if (ok) ok = ds4_gpu_qwen4_hc_combine_norm_tensor(g->hc_u, g->blk, g->inj,
                 g->xn, g->inj_alt, g->R, m->map, m->size, l->hc_ffn_norm->abs_offset,
                 l->hc_ffn_inject->abs_offset, l->hc_ffn_inject->type, T, DS4_N_EMBD, DS4_N_HC, DS4_N_HC, DS4_RMS_EPS);
@@ -73792,6 +73901,7 @@ struct ds4_session {
     bool qwen4_copy_hold;         /* the caller samples: a copied draft is only ever kept by the model's first choice, so none is drafted */
     float *qwen4_copy_rows;       /* the logits of a copy block's rows */
     ds4_gpu_tensor *qwen4_verify_device;
+    ds4_gpu_tensor *qwen4_verify_device1;   /* full TP: the second card's vocabulary rows of the verify rows */
     uint32_t qwen4_verify_device_rows, qwen4_frontier_row;
     int qwen4_verify_top[3];
     /* The on-device frontier: its tensor (the verify rows, or a plain
@@ -73905,10 +74015,12 @@ static bool qwen4_session_materialize_logits(ds4_session *s) {
 #ifdef DS4_HAS_QWEN4_GPU
 #ifdef QWEN4_SPLIT_BUILD
     if (s && s->qwen4_frontier_on_device && g_qwen4_ftp && s->qwen4_frontier_src1) {
-        /* full TP: each card's vocabulary rows of the step (row 0, its columns back to back) */
+        /* full TP: each card's vocabulary rows of the frontier row (a card's rows of a row back to back) */
         const qwen4_ftp_shard *a = &g_qwen4_ftp_shard[0], *b = &g_qwen4_ftp_shard[1];
-        if (!ds4_gpu_tensor_read(s->qwen4_frontier_src, 0, s->logits + a->v0, (uint64_t)a->nv * 4) ||
-            !ds4_gpu_tensor_read(s->qwen4_frontier_src1, 0, s->logits + b->v0, (uint64_t)b->nv * 4)) return false;
+        const uint64_t r = s->qwen4_frontier_row;
+        if (!ds4_gpu_tensor_read(s->qwen4_frontier_src, r * a->nv * 4, s->logits + a->v0, (uint64_t)a->nv * 4) ||
+            !ds4_gpu_tensor_read(s->qwen4_frontier_src1, r * b->nv * 4, s->logits + b->v0, (uint64_t)b->nv * 4))
+            return false;
         s->qwen4_frontier_on_device = false;
         return true;
     }
@@ -73936,6 +74048,9 @@ static void qwen4_session_host_logits(ds4_session *s) {
 static void qwen4_session_verify_frontier(ds4_session *s, const float *rows, uint32_t row) {
     s->qwen4_frontier_src1 = NULL;
     if (s->qwen4_verify_device_rows) {
+#ifdef QWEN4_SPLIT_BUILD
+        if (g_qwen4_ftp) s->qwen4_frontier_src1 = s->qwen4_verify_device1;   /* full TP: the second card's half */
+#endif
         s->qwen4_frontier_src = s->qwen4_verify_device;
         s->qwen4_frontier_row = row;
         s->qwen4_frontier_top = s->qwen4_verify_top[row];
@@ -73948,6 +74063,23 @@ static void qwen4_session_verify_frontier(ds4_session *s, const float *rows, uin
 
 static bool qwen4_verify_keep_device(ds4_session *s, const ds4_gpu_tensor *logits,
                                      uint32_t row0, uint32_t rows, const int *top) {
+#ifdef QWEN4_SPLIT_BUILD
+    if (g_qwen4_ftp && s->qwen4_graph.ftp_peer) {   /* full TP: each card keeps its vocabulary rows of the rows */
+        const qwen4_ftp_shard *a = &g_qwen4_ftp_shard[0], *b = &g_qwen4_ftp_shard[1];
+        if (!s->qwen4_verify_device) s->qwen4_verify_device = ds4_gpu_tensor_alloc((uint64_t)3*DS4_N_VOCAB*4);
+        if (!s->qwen4_verify_device1) s->qwen4_verify_device1 = ds4_gpu_tensor_alloc_ptr_on(1, (uint64_t)3*b->nv*4);
+        /* row by row, back to back (a copy runs on its destination's card, after that card's work) */
+        if (!s->qwen4_verify_device || !s->qwen4_verify_device1) return false;
+        for (uint32_t r = 0; r < rows; r++)
+            if (!ds4_gpu_tensor_copy(s->qwen4_verify_device, (uint64_t)r*a->nv*4, logits, qwen4_ftp_logit_byte(0, row0 + r),
+                                     (uint64_t)a->nv*4) ||
+                !ds4_gpu_tensor_copy(s->qwen4_verify_device1, (uint64_t)r*b->nv*4, s->qwen4_graph.ftp_peer->logits,
+                                     qwen4_ftp_logit_byte(1, row0 + r), (uint64_t)b->nv*4)) return false;
+        memcpy(s->qwen4_verify_top,top,rows*sizeof(*top));
+        s->qwen4_verify_device_rows = rows;
+        return true;
+    }
+#endif
     if (!s->qwen4_verify_device) s->qwen4_verify_device = ds4_gpu_tensor_alloc((uint64_t)3*DS4_N_VOCAB*4);
     if (!s->qwen4_verify_device || !ds4_gpu_tensor_copy(s->qwen4_verify_device,0,logits,
             (uint64_t)row0*DS4_N_VOCAB*4,(uint64_t)rows*DS4_N_VOCAB*4)) return false;
@@ -85317,7 +85449,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
         if (!ds4_model_is_glm53() && !g_ds4_flash_vision_exp && !ds4_model_is_qwen4() &&
             DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41) {
             fprintf(stderr,
-                    "ds4: --vision requires GLM-5.3, Qwen3.8-Flash-Next or the pinned "
+                    "ds4: --vision requires GLM-5.3, Qwen3.8-Flash-Next, Qwen4-35B-A3B or the pinned "
                     "DeepSeek V4 Flash Vision-Exp or V4.1 Flash model\n");
             ds4_engine_close(e);
             *out = NULL;
@@ -85346,7 +85478,17 @@ static int ds4_engine_open_internal(ds4_engine **out,
             e->vision_kind = DS4_VISION_GLM53;
         } else if (ds4_model_is_qwen4()) {
             qwen4_vision_weights_bind(&e->qwen4_vision_weights, &e->vision_model);
-            config_expect_u32("vision projection_dim", e->qwen4_vision_weights.n_out, DS4_N_EMBD);
+            /* the image rows replace token embeddings, so the merger must
+             * project to the model's width (an mmproj of the other Qwen
+             * model has the same tower and fails only here) */
+            if (e->qwen4_vision_weights.n_out != DS4_N_EMBD) {
+                fprintf(stderr, "ds4: --vision %s projects to %u-wide rows, but %s is %u wide: "
+                        "use the mmproj made for this model\n", opt->vision_path,
+                        e->qwen4_vision_weights.n_out, DS4_MODEL_SHAPE_NAME, DS4_N_EMBD);
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
             e->vision_kind = DS4_VISION_QWEN4;
         } else {
             deepseek4_vision_weights_bind(
@@ -85971,7 +86113,12 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 if (cut > 0 && ds4_model_is_qwen4()) {
                     g_qwen4_split_cut = cut;   /* the session graphs build a set of transients per card */
                     if (g_qwen4_ftp) {   /* full TP (placed in engine_install_per_device_caches) */
-                        if (!ds4_gpu_ftp_init()) { ds4_engine_close(e); *out = NULL; return 1; }
+                        if (!ds4_gpu_ftp_init() || !qwen4_ftp_placement_upload()) { ds4_engine_close(e); *out = NULL; return 1; }
+                        for (int c = 0; c < 2; c++)
+                            if (!ds4_gpu_ftp_set_expert_window(c, (int32_t)g_qwen4_ftp_shard[c].e0,
+                                                               (int32_t)(g_qwen4_ftp_shard[c].e0 + g_qwen4_ftp_shard[c].ne))) {
+                                ds4_engine_close(e); *out = NULL; return 1;
+                            }
                         fprintf(stderr, "ds4: Qwen full TP (DS4_QWEN4_FULL_TP): GPU%d and GPU%d each hold and compute their "
                                 "share of every layer (heads, whole experts, output rows); a host thread a card\n",
                                 gpu_cfg->device_indices[0], gpu_cfg->device_indices[1]);
@@ -87295,7 +87442,7 @@ static int ds4_engine_vision_encode_image(
         if (error && error_cap)
             snprintf(error, error_cap, "%s vision inference failed",
                      e->vision_kind == DS4_VISION_DEEPSEEK4 ? "DeepSeek V4" :
-                     e->vision_kind == DS4_VISION_QWEN4 ? "Qwen3.8" : "GLM-5.3");
+                     e->vision_kind == DS4_VISION_QWEN4 ? "Qwen" : "GLM-5.3");
         return 0;
     }
     out->data = embedding;
@@ -88469,6 +88616,7 @@ void ds4_session_free(ds4_session *s) {
                 free(s->qwen4_copy);
             }
             ds4_gpu_tensor_free(s->qwen4_verify_device);
+            ds4_gpu_tensor_free(s->qwen4_verify_device1);
             ds4_gpu_tensor_free(s->qwen4_plain_device);
             ds4_gpu_tensor_free(s->qwen4_plain_device1);
             if (s->qwen4_slot >= 0 && s->engine) {
@@ -89338,7 +89486,14 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
     const int d2 = deep ? s->glm_mtp_draft2 : -1;
     const int toks[3] = { first_token, d, d2 };
     const uint32_t T = deep ? 3u : 2u;
-    const bool gpu_verify = temperature <= 0 && !e->dspark_exact_sampling && qwen4_gpu_verify_enabled();
+    bool gpu_verify = temperature <= 0 && !e->dspark_exact_sampling && qwen4_gpu_verify_enabled();
+#ifdef QWEN4_SPLIT_BUILD
+    /* full TP: both cards combine their best of each row (ds4_gpu_ftp_argmax_rows) and keep their vocabulary rows */
+    static int ftp_dv = -1;
+    if (ftp_dv < 0) ftp_dv = qwen4_env_u32("DS4_QWEN4_FTP_DEVICE_VERIFY", 1u) != 0u;
+    if (g_qwen4_ftp && g->ftp_peer && temperature <= 0 && !e->dspark_exact_sampling && !e->tp.active && ftp_dv)
+        gpu_verify = true;
+#endif
     if (!gpu_verify && !qwen4_session_materialize_logits(s)) return -1;
     s->qwen4_verify_device_rows = 0;
     /* Three verifier rows plus the logits before the block, for exact rewinds. */
@@ -101115,7 +101270,7 @@ static int ds4_session_qwen4_copy_cycle(ds4_session *s, int first_token, int max
 #else
     bool device_top = !host_rows;
 #ifdef QWEN4_SPLIT_BUILD
-    if (qwen4_two_cards() && !g_qwen4_tp2) device_top = false;
+    if (qwen4_two_cards() && !g_qwen4_tp2 && !g_qwen4_ftp) device_top = false;   /* full TP: combined on the cards */
 #endif
 #endif
     float *rows = NULL;
@@ -101147,6 +101302,14 @@ static int ds4_session_qwen4_copy_cycle(ds4_session *s, int first_token, int max
     uint32_t acc = 0;
     while (ok && acc < nd && top[acc] == drafts[acc]) acc++;
     /* the logits after the last kept row: the model's own next choice, and what a caller samples or reads */
+#ifdef QWEN4_SPLIT_BUILD
+    if (ok && device_top && g_qwen4_ftp && g->ftp_peer) {   /* full TP: each card's vocabulary rows of the row */
+        const qwen4_ftp_shard *a = &g_qwen4_ftp_shard[0], *b = &g_qwen4_ftp_shard[1];
+        ok = ds4_gpu_tensor_read(g->logits, qwen4_ftp_logit_byte(0, acc), s->logits + a->v0, (uint64_t)a->nv * 4) != 0 &&
+             ds4_gpu_tensor_read(g->ftp_peer->logits, qwen4_ftp_logit_byte(1, acc), s->logits + b->v0,
+                                 (uint64_t)b->nv * 4) != 0;
+    } else
+#endif
     if (ok && device_top) {
         ok = ds4_gpu_tensor_read(g->logits, (uint64_t)acc * V * sizeof(float), s->logits, (uint64_t)V * sizeof(float)) != 0;
     } else if (ok) {
@@ -102473,6 +102636,17 @@ void ds4_session_rewind(ds4_session *s, int pos) {
                 logit_row = 3;
         }
         if (logit_row >= 0 && s->qwen4_verify_device_rows) {
+#ifdef QWEN4_SPLIT_BUILD
+            if (g_qwen4_ftp && s->qwen4_verify_device1) {   /* full TP: both cards' halves of the row */
+                const qwen4_ftp_shard *a = &g_qwen4_ftp_shard[0], *b = &g_qwen4_ftp_shard[1];
+                float *dst = s->qwen4_verify_logits + (uint64_t)logit_row * DS4_N_VOCAB;
+                if ((uint32_t)logit_row >= s->qwen4_verify_device_rows ||
+                    !ds4_gpu_tensor_read(s->qwen4_verify_device, (uint64_t)logit_row*a->nv*4, dst + a->v0,
+                                         (uint64_t)a->nv*4) ||
+                    !ds4_gpu_tensor_read(s->qwen4_verify_device1, (uint64_t)logit_row*b->nv*4, dst + b->v0,
+                                         (uint64_t)b->nv*4)) logit_row = -1;
+            } else
+#endif
             if ((uint32_t)logit_row >= s->qwen4_verify_device_rows ||
                 !ds4_gpu_tensor_read(s->qwen4_verify_device,(uint64_t)logit_row*DS4_N_VOCAB*4,
                     s->qwen4_verify_logits+(uint64_t)logit_row*DS4_N_VOCAB,(uint64_t)DS4_N_VOCAB*4)) logit_row = -1;

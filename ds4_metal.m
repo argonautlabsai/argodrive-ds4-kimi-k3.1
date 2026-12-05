@@ -56099,7 +56099,7 @@ typedef struct { uint32_t rows, width, grid_w, n_head, head_dim, mode; float eps
 static int qwen4_vis_rows(int kernel, const qwen4_vis_args *a, qwen4_bind *b, int n_bind, uint32_t rows, uint32_t y) {
     const int ok = qwen4_dispatch(kernel, a, sizeof(*a), b, n_bind, MTLSizeMake(rows, y, 1),
                                   MTLSizeMake(kernel == QWEN4_K_VIS_ATTENTION ? 32 : 256, 1, 1), 0);
-    if (!ok) fprintf(stderr, "ds4: Qwen3.8 vision kernel %s failed\n", qwen4_kernel_names[kernel]);
+    if (!ok) fprintf(stderr, "ds4: Qwen vision kernel %s failed\n", qwen4_kernel_names[kernel]);
     return ok;
 }
 
@@ -56107,7 +56107,7 @@ static int qwen4_vis_elems(int kernel, const qwen4_vis_args *a, qwen4_bind *b, i
     const uint64_t n = (uint64_t)a->rows * a->width;
     const int ok = qwen4_dispatch(kernel, a, sizeof(*a), b, n_bind, MTLSizeMake((NSUInteger)((n + 255) / 256), 1, 1),
                                   MTLSizeMake(256, 1, 1), 0);
-    if (!ok) fprintf(stderr, "ds4: Qwen3.8 vision kernel %s failed\n", qwen4_kernel_names[kernel]);
+    if (!ok) fprintf(stderr, "ds4: Qwen vision kernel %s failed\n", qwen4_kernel_names[kernel]);
     return ok;
 }
 
@@ -56128,7 +56128,7 @@ int ds4_gpu_qwen4_vision_encode(float *out, const float *patches, const float *p
         (n_patches % grid_w) != 0 || ((n_patches / grid_w) % M) != 0 ||
         (D != 64u && D != 72u) || H * D != E || FF == 0 || O == 0 || (in_patch % 32) != 0 || (E % 32) != 0 ||
         n_patches > 65535u || ds4_gpu_commands_active()) {
-        fprintf(stderr, "ds4: invalid Qwen3.8 vision encoder input\n");
+        fprintf(stderr, "ds4: invalid Qwen vision encoder input\n");
         return 0;
     }
     if (!g_initialized && !ds4_gpu_init()) return 0;
