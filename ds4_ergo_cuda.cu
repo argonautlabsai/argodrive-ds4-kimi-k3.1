@@ -37,6 +37,14 @@
  *       sx likewise; sum = fma(d * (sc & 15), sq, sum); sum = fma(-(dmin * (sc >> 4)), sx, sum) (both products
  *       exact). The 32 lane sums are added by the same tree as above. ds4_ergo_q2.h's q2_row() is this on the CPU.
  *
+ *   matvec_q8, the optional 8-bit spine (--spine q8; ds4_ergo_q8.h; n_in a multiple of 1024): Q8_0, codes
+ *     [n_out][n_in] int8 and a float16 scale d for each 32 inputs of a row. Lane l owns the blocks b = 32 c + l,
+ *     c ascending. In a block it keeps four sums a[0..3] from +0: a[i mod 4] = fma(q[32 b + i], x[32 b + i],
+ *     a[i mod 4]), i = 0..31 ascending (the code as a float32 is exact: the byte is made 2^23 + code + 128 and
+ *     2^23 + 128 taken off, both exact). The block's sum is (a[0] + a[1]) + (a[2] + a[3]); the lane's sum, from +0,
+ *     is sum = fma(block sum, d, sum). The 32 lane sums are added by the same tree as above. ds4_ergo_q8.h's
+ *     q8_row() is this on the CPU. Up to EG_MAX_TOK vectors to a launch, the matrix read once for all of them.
+ *
  * A row's sum does not depend on what else a launch computes. The bfloat16 kernel takes up to EG_MAX_TOK tokens'
  * vectors at once (the prompt pass); the MXFP4 kernel takes up to EG_MAX_TOK products to a launch and gives a warp
  * four rows, for which it reads the vector once; with several cards a card may be given only some of a matrix's
@@ -387,6 +395,64 @@ __global__ void matvec_q2_tok(const uint8_t *wm, mxfp4_io io, uint32_t n_in, uin
         }
 }
 
+/* ---- the optional 8-bit spine (ds4_ergo_q8.h), in the order described at the top ----
+ * A warp computes Q8_ROWS rows; for every block of 32 inputs it reads the rows' codes and scales once and then, vector
+ * after vector, the vector's 32 values, adding each (row, vector)'s sums in the documented order. Q8_WARPS warps to a
+ * thread block, so that a matrix of a few thousand rows still spreads over every multiprocessor. */
+#define Q8_ROWS 4
+#define Q8_WARPS 4
+
+/* code k (0..3) of a word whose bytes were given + 128 (^ 0x80): 0x4B0000bb is 2^23 + bb, exactly; less 2^23 + 128 */
+static __device__ __forceinline__ float q8_code(uint32_t biased, uint32_t sel) {
+    return __uint_as_float(__byte_perm(biased, 0x4B000000u, sel)) - 8388736.0f;
+}
+
+template <int T>
+__global__ void matvec_q8(const uint4 *q, const uint16_t *sc, const float *x, float *y, uint32_t n_in, uint32_t n_out,
+                          uint32_t flags, uint32_t x_stride, uint32_t y_stride) {
+    const uint32_t lane = threadIdx.x & 31u, row0 = (blockIdx.x * Q8_WARPS + (threadIdx.x >> 5)) * Q8_ROWS;
+    if (row0 >= n_out) return;
+    const uint32_t chunks = n_in >> 10;
+    const size_t row_q = n_in >> 4, row_s = n_in >> 5;          /* a row's codes in 16-byte units; its scales */
+    const uint4 *qr = q + (size_t)row0 * row_q + 2u * lane;     /* block b = 32 c + lane: its 32 codes, two uint4 */
+    const uint16_t *sr = sc + (size_t)row0 * row_s + lane;
+    float sum[T][Q8_ROWS];
+    for (int t = 0; t < T; t++)
+        for (int r = 0; r < Q8_ROWS; r++) sum[t][r] = 0.0f;
+    for (uint32_t c = 0; c < chunks; c++) {
+        uint4 v[Q8_ROWS][2];
+        float d[Q8_ROWS];
+        for (int r = 0; r < Q8_ROWS; r++) {
+            v[r][0] = qr[(size_t)r * row_q + (size_t)c * 64];
+            v[r][1] = qr[(size_t)r * row_q + (size_t)c * 64 + 1];
+            d[r] = __half2float(__ushort_as_half(sr[(size_t)r * row_s + (size_t)c * 32]));
+        }
+        for (int t = 0; t < T; t++) {
+            const float4 *xp = (const float4 *)(x + (size_t)t * x_stride + ((size_t)c * 32 + lane) * 32);
+            float4 xv[8];
+            for (int j = 0; j < 8; j++) xv[j] = xp[j];
+            for (int r = 0; r < Q8_ROWS; r++) {
+                const uint32_t word[8] = {v[r][0].x, v[r][0].y, v[r][0].z, v[r][0].w, v[r][1].x, v[r][1].y, v[r][1].z, v[r][1].w};
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                for (int j = 0; j < 8; j++) {                   /* elements 4 j .. 4 j + 3: the word's bytes 0..3 */
+                    const uint32_t u = word[j] ^ 0x80808080u;
+                    const float4 xx = xv[j];
+                    a0 = fmaf(q8_code(u, 0x7650u), xx.x, a0);
+                    a1 = fmaf(q8_code(u, 0x7651u), xx.y, a1);
+                    a2 = fmaf(q8_code(u, 0x7652u), xx.z, a2);
+                    a3 = fmaf(q8_code(u, 0x7653u), xx.w, a3);
+                }
+                sum[t][r] = fmaf((a0 + a1) + (a2 + a3), d[r], sum[t][r]);
+            }
+        }
+    }
+    for (int t = 0; t < T; t++)
+        for (int r = 0; r < Q8_ROWS; r++) {
+            const float s = warp_sum(sum[t][r]);
+            if (lane == 0) y[(size_t)t * y_stride + row0 + r] = finish(s, flags);
+        }
+}
+
 __global__ void transpose_u16(uint16_t *dst, const uint16_t *src, uint32_t n_in, uint32_t n_out, uint32_t row0, uint32_t rows) {
     const size_t at = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (at >= (size_t)n_in * rows) return;
@@ -709,6 +775,24 @@ extern "C" void eg_mxfp4(eg_dev *d, int n, const void *const *nib, const void *c
     const dim3 grid((n_out + rows_per_block - 1) / rows_per_block, (unsigned)n), block(ROWS_PER_BLOCK * 32);
     ON(d);
     matvec_mxfp4<<<grid, block, 0, d->work>>>(jobs, n_in, n_out, flags);
+    CK(d, cudaGetLastError());
+}
+
+extern "C" void eg_q8(eg_dev *d, const void *q, const void *scale, const float *x, float *y, uint32_t n_out, uint32_t n_in,
+                      uint32_t flags, int n_tok, uint32_t x_stride, uint32_t y_stride) {
+    if ((n_in & 1023u) || (n_out % Q8_ROWS) || !n_out || n_tok < 1 || n_tok > EG_MAX_TOK || (x_stride & 3u) || ((uintptr_t)q & 15u) ||
+        ((uintptr_t)scale & 1u) || ((uintptr_t)x & 15u))
+        fail("eg_q8: %u inputs, %u outputs, %d tokens, stride %u or an address not aligned", n_in, n_out, n_tok, x_stride);
+    const unsigned rows_per_block = Q8_WARPS * Q8_ROWS;
+    const dim3 grid((n_out + rows_per_block - 1) / rows_per_block), block(Q8_WARPS * 32);
+    const uint4 *qp = (const uint4 *)q;
+    const uint16_t *sp = (const uint16_t *)scale;
+    ON(d);
+#define Q8LAUNCH(T) case T: matvec_q8<T><<<grid, block, 0, d->work>>>(qp, sp, x, y, n_in, n_out, flags, x_stride, y_stride); break
+    switch (n_tok) {
+        Q8LAUNCH(1); Q8LAUNCH(2); Q8LAUNCH(3); Q8LAUNCH(4); Q8LAUNCH(5); Q8LAUNCH(6); Q8LAUNCH(7); Q8LAUNCH(8); Q8LAUNCH(9);
+    }
+#undef Q8LAUNCH
     CK(d, cudaGetLastError());
 }
 

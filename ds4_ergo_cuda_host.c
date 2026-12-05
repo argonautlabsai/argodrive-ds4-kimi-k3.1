@@ -88,6 +88,12 @@
  *                far); what an earlier request already computed is kept. --ctx N: positions held (default 4096)
  * --layers N     testing only: the first N layers and then the output head (the shards of the other layers need
  *                not be there); compare with ergo-ref --layers N
+ * --spine q8     NOT EXACT, a labelled option, off by default (--spine bf16): the big matrices of the spine (attention,
+ *                shared experts, layer 0's MLP, output head) in 8 bits (Q8_0, ds4_ergo_q8.h) from the file
+ *                tools/ergo/ergo_spine8.c writes (MODEL_DIR/ergo-spine-q8.bin, or --spine-file F); the card memory
+ *                this frees goes to the pool of experts. --spine-keep LIST: these at released precision as well;
+ *                --spine-use LIST: only these in 8 bits (groups qkv wo attn sup sdown shared up0 down0 mlp0 head all,
+ *                each with an optional :L or :A-B). Without it every result is the released model's, to the bit.
  *
  * Environment: DS4_ERGO_ARGS further arguments (for a program that starts the engine with its own, as
  * tools/ergo/ergo_chat.py --engine does); DS4_ERGO_READERS=N[:N...] reader threads of the first drive and of each
@@ -113,6 +119,7 @@
 #include "ds4_ergo_cuda.h"
 #include "ds4_ergo_dspark.h"
 #include "ds4_ergo_q2.h"
+#include "ds4_ergo_q8.h"
 
 #define GIB 1073741824.0
 
@@ -162,6 +169,16 @@ static int g_n_layers = N_LAYER;            /* --layers */
 
 /* the matrices every token needs, by kind: a layer's (the first five), layer 0's MLP and the output head */
 enum { D_WQKV, D_WO, D_SUP, D_SDOWN, D_GATE, D_UP0, D_DOWN0, D_HEAD, D_KINDS };
+_Static_assert((int)D_WQKV == (int)SP_WQKV && (int)D_SUP == (int)SP_SUP && (int)D_GATE == (int)SP_GATE && (int)D_HEAD == (int)SP_HEAD && (int)D_KINDS == (int)SP_KINDS,
+               "the spine file's kinds are the engine's");
+
+/* --spine q8 (a labelled NON-EXACT option, off by default; ds4_ergo_q8.h): the matrices of the spine file that are
+ * used in 8 bits, by kind and layer (NULL: released bfloat16). Without the switch every entry is NULL and nothing
+ * below takes another path than the released model's. */
+static const sp_entry *g_sp[D_KINDS][N_LAYER];
+static int g_spine;                         /* --spine q8 */
+static int g_sp_fd = -1, g_sp_fd_cached = -1;
+static uint64_t g_sp_size;
 
 /* a card: the weights of its layers, its scratch, its expert slabs and the threads that fill and empty them */
 typedef struct {
@@ -170,6 +187,7 @@ typedef struct {
     uint8_t *dense;                         /* one piece of card memory for the weights every token needs */
     size_t dense_bytes, dense_used;
     uint8_t *w[D_KINDS][N_LAYER];           /* a layer's matrix of a kind, [n_out][n_in] (D_UP0, D_DOWN0, D_HEAD: under layer 0) */
+    uint8_t *ws[D_KINDS][N_LAYER];          /* --spine q8: the matrix's float16 scales (w then holds its 8-bit codes); NULL: bfloat16 */
     uint32_t w_row0[D_KINDS][N_LAYER];      /* the first row of it that the card holds (0 unless --tp-dense own) */
     float *S;                               /* the scratch slots */
     float *P;                               /* the prompt's vectors */
@@ -1133,6 +1151,16 @@ static void cards_wait_mark(cards cs, int kind) {
     g_t_kind[kind] += now_s() - t0;
 }
 
+/* rows r0 .. r1 - 1 of card c's matrix of a kind times n_tok vectors: the bfloat16 kernel, or with --spine q8 for a
+ * matrix of the spine file the 8-bit one (its codes in w, its scales in ws) */
+static void wprod(card *c, int kind, int il, uint32_t r0, uint32_t r1, uint32_t n_in, const float *x, float *y, uint32_t flags,
+                  int n_tok, uint32_t x_stride, uint32_t y_stride) {
+    const size_t rr = (size_t)(r0 - c->w_row0[kind][il]);
+    if (c->ws[kind][il])
+        eg_q8(c->g, c->w[kind][il] + rr * n_in, c->ws[kind][il] + rr * (n_in / SP_BLOCK) * 2, x, y, r1 - r0, n_in, flags, n_tok, x_stride, y_stride);
+    else eg_bf16(c->g, c->w[kind][il] + rr * n_in * 2, x, y, r1 - r0, n_in, flags, n_tok, x_stride, y_stride);
+}
+
 /* W v[x] into v[y] for n_tok tokens, W the layer's matrix of a kind, bfloat16 [n_out][n_in]; v is each card's
  * scratch slots or (prompt) its vectors of the prompt. Every card computes its rows. */
 static void product(cards cs, int kind, int il, int prompt, size_t x, size_t y, uint32_t n_out, uint32_t n_in, uint32_t flags,
@@ -1141,7 +1169,7 @@ static void product(cards cs, int kind, int il, int prompt, size_t x, size_t y, 
         card *c = &g_card[cs.first + i];
         const uint32_t r0 = row_from(cs, i, n_out), r1 = row_from(cs, i + 1, n_out);
         float *v = prompt ? c->P : c->S;
-        eg_bf16(c->g, c->w[kind][il] + (size_t)(r0 - c->w_row0[kind][il]) * n_in * 2, v + x, v + y + r0, r1 - r0, n_in, flags, n_tok, x_stride, y_stride);
+        wprod(c, kind, il, r0, r1, n_in, v + x, v + y + r0, flags, n_tok, x_stride, y_stride);
     }
 }
 
@@ -2178,8 +2206,7 @@ static void block_heads(const model *m, const float *H, int n, int *best) {
         const uint32_t r0 = row_from(cs, i, VOCAB), r1 = row_from(cs, i + 1, VOCAB);
         eg_put(c->g, c->B + BX(0), g_bh + BX(0), (size_t)n * HID * sizeof(float));
         for (int t = 0; t < n; t += EG_MAX_TOK)
-            eg_bf16(c->g, c->w[D_HEAD][0] + (size_t)(r0 - c->w_row0[D_HEAD][0]) * HID * 2, c->B + BX(t), c->B + BL(t) + r0, r1 - r0, HID, 0,
-                    n - t < EG_MAX_TOK ? n - t : EG_MAX_TOK, HID, VOCAB);
+            wprod(c, D_HEAD, 0, r0, r1, HID, c->B + BX(t), c->B + BL(t) + r0, 0, n - t < EG_MAX_TOK ? n - t : EG_MAX_TOK, HID, VOCAB);
         for (int t = 0; t < n; t++) eg_get(c->g, g_bh + BL(t) + r0, c->B + BL(t) + r0, (size_t)(r1 - r0) * sizeof(float));
     }
     cards_wait(cs, W_HEAD);
@@ -2199,7 +2226,7 @@ static int draft_head(dspark *d, void *arg) {
         card *c = &g_card[i];
         if (c->g != d->g || !c->w[D_HEAD][0] || (g_tp && g_tp_own)) continue;
         eg_put(d->g, d->S + DSS_X, d->host + DSS_Y, (size_t)DS_BLOCK * HID * sizeof(float));
-        eg_bf16(d->g, c->w[D_HEAD][0], d->S + DSS_X, d->S + DSS_BASE, VOCAB, HID, EG_ROUND, DS_BLOCK, HID, VOCAB);
+        wprod(c, D_HEAD, 0, 0, VOCAB, HID, d->S + DSS_X, d->S + DSS_BASE, EG_ROUND, DS_BLOCK, HID, VOCAB);
         eg_wait(d->g);
         return 1;
     }
@@ -2207,7 +2234,7 @@ static int draft_head(dspark *d, void *arg) {
         card *c = &g_card[cs.first + i];
         const uint32_t r0 = row_from(cs, i, VOCAB), r1 = row_from(cs, i + 1, VOCAB);
         eg_put(c->g, c->B + BX(0), d->host + DSS_Y, (size_t)DS_BLOCK * HID * sizeof(float));
-        eg_bf16(c->g, c->w[D_HEAD][0] + (size_t)(r0 - c->w_row0[D_HEAD][0]) * HID * 2, c->B + BX(0), c->B + BL(0) + r0, r1 - r0, HID, EG_ROUND, DS_BLOCK, HID, VOCAB);
+        wprod(c, D_HEAD, 0, r0, r1, HID, c->B + BX(0), c->B + BL(0) + r0, EG_ROUND, DS_BLOCK, HID, VOCAB);
         for (int t = 0; t < DS_BLOCK; t++) eg_get(c->g, d->host + DSS_BASE + (size_t)t * VOCAB + r0, c->B + BL(t) + r0, (size_t)(r1 - r0) * sizeof(float));
     }
     for (int i = 0; i < cs.n; i++) eg_wait(g_card[cs.first + i].g);
@@ -2323,8 +2350,50 @@ static size_t held_bytes(const card *c, uint32_t n_out, uint32_t n_in) {
     return ((size_t)(r1 - r0) * n_in * 2 + BLOCK - 1) & ~(size_t)(BLOCK - 1);
 }
 
+/* the same for the matrix of a kind and layer: with --spine q8 a matrix of the spine file takes its codes and scales */
+static size_t held(const card *c, int kind, int il, uint32_t n_out, uint32_t n_in) {
+    if (!g_sp[kind][il]) return held_bytes(c, n_out, n_in);
+    uint32_t r0, r1;
+    rows_held(c, n_out, &r0, &r1);
+    return (size_t)sp_align((uint64_t)(r1 - r0) * n_in) + (size_t)sp_align((uint64_t)(r1 - r0) * (n_in / SP_BLOCK) * 2);
+}
+
+/* bytes [off, off + bytes) of the spine file to card memory, by uncached reads */
+static void load_spine_bytes(card *c, void *dst, uint64_t off, size_t bytes) {
+    const uint64_t end = off + bytes, e1 = (end + BLOCK - 1) & ~(uint64_t)(BLOCK - 1);
+    for (uint64_t o = off & ~(uint64_t)(BLOCK - 1); o < end; o += LOAD_BYTES) {
+        const size_t len = o + LOAD_BYTES > e1 ? (size_t)(e1 - o) : (size_t)LOAD_BYTES;
+        size_t done = 0;
+        int fd = g_sp_fd;
+        while (done < len && o + done < g_sp_size) {
+            const ssize_t n = pread(fd, g_load_buf + done, len - done, (off_t)(o + done));
+            if (n > 0) { done += (size_t)n; continue; }
+            if (fd == g_sp_fd_cached) die("reading the spine file: %s", strerror(errno));
+            fd = g_sp_fd_cached;            /* an uncached read failed: the rest through the file cache */
+        }
+        const uint64_t from = o > off ? o : off, to = o + len < end ? o + len : end;
+        if (o + done < to) die("the spine file ends early");
+        eg_up_put(c->g, (uint8_t *)dst + (from - off), g_load_buf + (from - o), (size_t)(to - from));
+        eg_up_wait(c->g);
+    }
+}
+
+/* --spine q8: the card's rows of a matrix of the spine file, codes then scales */
+static void load_q8(card *c, int kind, int il, uint32_t n_out, uint32_t n_in) {
+    const sp_entry *e = g_sp[kind][il];
+    uint32_t r0, r1;
+    rows_held(c, n_out, &r0, &r1);
+    const size_t rows = r1 - r0, sb = n_in / SP_BLOCK * 2;
+    c->w[kind][il] = dense_take(c, rows * n_in);
+    c->ws[kind][il] = dense_take(c, rows * sb);
+    c->w_row0[kind][il] = r0;
+    load_spine_bytes(c, c->w[kind][il], e->offset + (uint64_t)r0 * n_in, rows * n_in);
+    load_spine_bytes(c, c->ws[kind][il], e->offset + sp_codes_bytes(n_out, n_in) + (uint64_t)r0 * sb, rows * sb);
+}
+
 /* a matrix stored [n_out][n_in] to the card */
 static void load_dense(card *c, int kind, int il, const void *mapped, uint32_t n_out, uint32_t n_in) {
+    if (g_sp[kind][il]) { load_q8(c, kind, il, n_out, n_in); return; }
     uint32_t r0, r1;
     rows_held(c, n_out, &r0, &r1);
     const size_t bytes = (size_t)(r1 - r0) * n_in * 2;
@@ -2333,8 +2402,10 @@ static void load_dense(card *c, int kind, int il, const void *mapped, uint32_t n
     load_bytes(c, c->w[kind][il], (const uint8_t *)mapped + (size_t)r0 * n_in * 2, bytes);
 }
 
-/* a matrix stored [n_in][n_out], turned on the card into [n_out][n_in]; tmp is card memory for it as stored */
+/* a matrix stored [n_in][n_out], turned on the card into [n_out][n_in]; tmp is card memory for it as stored (with
+ * --spine q8 the spine file holds it turned already) */
 static void load_turned(card *c, void *tmp, int kind, int il, const void *mapped, uint32_t n_in, uint32_t n_out) {
+    if (g_sp[kind][il]) { load_q8(c, kind, il, n_out, n_in); return; }
     uint32_t r0, r1;
     rows_held(c, n_out, &r0, &r1);
     c->w[kind][il] = dense_take(c, (size_t)(r1 - r0) * n_in * 2);
@@ -2350,11 +2421,11 @@ static void card_load(card *c, const model *m) {
     const int has_head = g_tp || c == g_head_card;
     size_t need = 0;
     for (int il = c->layer0; il < c->layer1; il++) {
-        need += held_bytes(c, QKV_OUT, HID) + held_bytes(c, HID, HID);
-        if (m->layers[il].dense) need += held_bytes(c, DENSE_FF, HID) + held_bytes(c, HID, DENSE_FF);
-        else need += held_bytes(c, SHARED_FF, HID) + held_bytes(c, HID, SHARED_FF) + held_bytes(c, N_EXPERT, HID);
+        need += held(c, D_WQKV, il, QKV_OUT, HID) + held(c, D_WO, il, HID, HID);
+        if (m->layers[il].dense) need += held(c, D_UP0, 0, DENSE_FF, HID) + held(c, D_DOWN0, 0, HID, DENSE_FF);
+        else need += held(c, D_SUP, il, SHARED_FF, HID) + held(c, D_SDOWN, il, HID, SHARED_FF) + held_bytes(c, N_EXPERT, HID);
     }
-    if (has_head) need += held_bytes(c, VOCAB, HID);
+    if (has_head) need += held(c, D_HEAD, 0, VOCAB, HID);
     c->dense_bytes = need;
     c->dense = eg_alloc(c->g, need);
     void *tmp = eg_alloc(c->g, square);
@@ -2409,11 +2480,75 @@ static void card_pool(card *c, double experts_gib) {
     c->slab_wait = calloc((size_t)c->n_slabs, sizeof(int));
     c->slab_wait_tick = calloc((size_t)c->n_slabs, sizeof(uint64_t));
     if (!c->slab_tick || !c->slab_units || !c->slab_wait || !c->slab_wait_tick) die("out of memory");
-    fprintf(stderr, "ds4-ergo: card %d (%s): layers %d-%d%s%s, %.1f GiB of weights copied to it in %.1f s; room for %d experts (%.1f GiB)\n",
+    fprintf(stderr, "ds4-ergo: card %d (%s): layers %d-%d%s%s, %.1f GiB of weights copied to it in %.1f s%s; room for %d experts (%.1f GiB)\n",
             c->id, eg_name(c->g), c->layer0, c->layer1 - 1, has_head ? " and the output head" : "",
             !g_tp ? "" : g_tp_own ? ", its share of every product's rows" : ", all rows of every product", (double)c->dense_bytes / GIB, c->load_s,
-            c->n_slabs, (double)c->n_slabs * g_unit / GIB);
+            g_spine ? " (the spine in 8 bits)" : "", c->n_slabs, (double)c->n_slabs * g_unit / GIB);
     if (g_q2) fprintf(stderr, "ds4-ergo: card %d: the 2-bit variant: a slab is %.2f MiB; an expert of up to that takes one, a larger one two\n", c->id, (double)g_unit / 1048576.0);
+}
+
+/* --spine q8: opens the spine file (ds4_ergo_q8.h) and checks that it was made from this model's weights (every
+ * matrix's name, shape and the hash of its source bytes); then the matrices to use in 8 bits are those of the file,
+ * only those of `use_text` if it is given, less those of `keep_text` (the lists' syntax: sp_parse_list). */
+static void spine_open(const model *m, const char *path, const char *use_text, const char *keep_text) {
+    static uint8_t use[SP_KINDS][SP_LAYERS], keep[SP_KINDS][SP_LAYERS];
+    char err[200];
+    if (use_text && sp_parse_list(use_text, use, err, sizeof(err))) die("--spine-use: %s", err);
+    if (keep_text && sp_parse_list(keep_text, keep, err, sizeof(err))) die("--spine-keep: %s", err);
+    g_sp_fd_cached = open(path, O_RDONLY);
+    if (g_sp_fd_cached < 0) die("--spine q8: cannot open %s (%s); make it with ergo-spine8 MODEL_DIR [--out FILE]", path, strerror(errno));
+    struct stat st;
+    uint8_t head[SP_TABLE];
+    uint32_t hv[4];
+    if (fstat(g_sp_fd_cached, &st) != 0 || pread(g_sp_fd_cached, head, SP_TABLE, 0) != SP_TABLE) die("--spine q8: cannot read %s", path);
+    memcpy(hv, head + 8, sizeof(hv));
+    memcpy(&g_sp_size, head + 24, 8);
+    if (memcmp(head, "ERGOSPN1", 8) || hv[0] != 1 || hv[2] != SP_BLOCK || hv[3] != SP_ENTRY || g_sp_size != (uint64_t)st.st_size || !hv[1] || hv[1] > 4096)
+        die("--spine q8: %s is not a whole spine file of version 1 (ergo-spine8 writes it)", path);
+    const int n = (int)hv[1];
+    sp_entry *ent = xmalloc((size_t)n * sizeof(sp_entry));
+    if (pread(g_sp_fd_cached, ent, (size_t)n * sizeof(sp_entry), SP_TABLE) != (ssize_t)((size_t)n * sizeof(sp_entry))) die("--spine q8: cannot read %s", path);
+    int used = 0, by_kind[SP_KINDS] = {0};
+    double q_bytes = 0, bf_bytes = 0;
+    for (int i = 0; i < n; i++) {
+        const sp_entry *e = &ent[i];
+        const int k = e->kind, il = e->layer;
+        if (k >= SP_KINDS || k == SP_GATE || il >= N_LAYER || e->type != 1) die("--spine q8: %s: entry %d is of no kind this engine knows", path, i);
+        char want[160];
+        const void *src = NULL;
+        uint32_t n_out = 0, n_in = 0, turned = 0;
+        const layer_w *L = &m->layers[il];
+        if ((k == SP_UP0 || k == SP_DOWN0 || k == SP_HEAD) && il != 0) die("--spine q8: %s: entry %d has a layer", path, i);
+        if (il >= g_n_layers && k != SP_HEAD) continue;     /* --layers: not loaded */
+        switch (k) {
+        case SP_WQKV: snprintf(want, sizeof(want), "layers.%d.attention.wqkv.weight", il); src = L->wqkv; n_out = QKV_OUT; n_in = HID; break;
+        case SP_WO: snprintf(want, sizeof(want), "layers.%d.attention.wo.weight", il); src = L->wo; n_out = HID; n_in = HID; break;
+        case SP_SUP: snprintf(want, sizeof(want), "layers.%d.feed_forward.shared_up_proj", il); src = L->shared_up; n_out = SHARED_FF; n_in = HID; turned = 1; break;
+        case SP_SDOWN: snprintf(want, sizeof(want), "layers.%d.feed_forward.shared_down_proj", il); src = L->shared_down; n_out = HID; n_in = SHARED_FF; turned = 1; break;
+        case SP_UP0: snprintf(want, sizeof(want), "layers.0.feed_forward.up.weight"); src = m->layers[0].up; n_out = DENSE_FF; n_in = HID; break;
+        case SP_DOWN0: snprintf(want, sizeof(want), "layers.0.feed_forward.down.weight"); src = m->layers[0].down; n_out = HID; n_in = DENSE_FF; break;
+        default: snprintf(want, sizeof(want), "output.weight"); src = m->head; n_out = VOCAB; n_in = HID; break;
+        }
+        if (!src || strncmp(e->name, want, sizeof(e->name)) || e->n_out != n_out || e->n_in != n_in || e->transposed != turned)
+            die("--spine q8: %s: entry %d (%.80s) is not %s of %u x %u", path, i, e->name, want, n_out, n_in);
+        if ((e->offset & (SP_ALIGN - 1)) || e->offset + sp_codes_bytes(n_out, n_in) + sp_scale_bytes(n_out, n_in) > g_sp_size)
+            die("--spine q8: %s: %s lies outside the file", path, want);
+        if (sp_hash(src, (uint64_t)n_out * n_in * 2) != e->src_hash)
+            die("--spine q8: %s was not made from this model's %s (its bytes differ): make it again with ergo-spine8", path, want);
+        if (g_sp[k][il]) die("--spine q8: %s holds %s twice", path, want);
+        if ((use_text && !use[k][il]) || keep[k][il]) continue;
+        g_sp[k][il] = e;
+        used++;
+        by_kind[k]++;
+        q_bytes += (double)(sp_codes_bytes(n_out, n_in) + sp_scale_bytes(n_out, n_in));
+        bf_bytes += (double)n_out * n_in * 2;
+    }
+    g_sp_fd = open(path, O_RDONLY | O_DIRECT);
+    if (g_sp_fd < 0) g_sp_fd = g_sp_fd_cached;
+    fprintf(stderr, "ds4-ergo: --spine q8, NOT the released weights' results: %d of the %d matrices of %s in 8 bits (", used, n, path);
+    for (int k = 0, first = 1; k < SP_KINDS; k++)
+        if (by_kind[k]) { fprintf(stderr, "%s%s %d", first ? "" : ", ", SP_KIND_NAME[k], by_kind[k]); first = 0; }
+    fprintf(stderr, "), %.2f GiB in place of %.2f GiB\n", q_bytes / GIB, bf_bytes / GIB);
 }
 
 /* a running hash of streams: two runs that print the same value computed the same numbers to the bit */
@@ -2455,6 +2590,7 @@ static int parse_list(const char *text, double *out, int cap) {
 int main(int argc, char **argv) {
     const char *dir = NULL, *ids_text = NULL, *check = NULL, *routes = NULL, *dump = NULL, *mirror[MAX_DRIVES - 1] = {NULL};
     const char *gpu_text = NULL, *split_text = NULL, *experts_text = NULL, *drafter = NULL, *draft_from = NULL, *draft_as = "oracle", *follow_from = NULL, *pool_save_to = NULL, *pool_load_from = NULL;
+    const char *spine_file = NULL, *spine_use = NULL, *spine_keep = NULL;
     double host_gib = 0;
     int share_cards = 0;
     int n_mirror = 0;
@@ -2495,6 +2631,15 @@ int main(int argc, char **argv) {
             if (!strcmp(v, "host")) g_attn_card = 0;
             else if (strcmp(v, "card")) die("--attn is host or card");
         }
+        else if (!strcmp(argv[i], "--spine") && i + 1 < argc) {
+            const char *v = argv[++i];
+            if (!strcmp(v, "q8")) g_spine = 1;
+            else if (!strcmp(v, "bf16")) g_spine = 0;
+            else die("--spine is bf16 (as released, the default) or q8");
+        }
+        else if (!strcmp(argv[i], "--spine-file") && i + 1 < argc) spine_file = argv[++i];
+        else if (!strcmp(argv[i], "--spine-use") && i + 1 < argc) spine_use = argv[++i];
+        else if (!strcmp(argv[i], "--spine-keep") && i + 1 < argc) spine_keep = argv[++i];
         else if (!strcmp(argv[i], "--tp")) g_tp = 1;
         else if (!strcmp(argv[i], "--tp-experts") && i + 1 < argc) {
             const char *v = argv[++i];
@@ -2523,6 +2668,7 @@ int main(int argc, char **argv) {
     }
     if (!dir || (!ids_text && !serve)) die("usage: ds4-ergo-cuda MODEL_DIR --ids 1,2,3 [--gen N] [--gpu N | --gpu A,B [--split L | --tp [--tp-dense own]]] [--experts-gib G[,G]] [--host-gib G] [--draft [--draft-max N] [--draft-n conf]] [--repeat N] [--mirror DIR] [--check PREFIX] [--routes FILE] [--stream] | --serve [--ctx N]");
     if (n_gen < 1 || n_repeat < 1) die("--gen and --repeat are at least 1");
+    if ((spine_file || spine_use || spine_keep) && !g_spine) die("--spine-file, --spine-use and --spine-keep go with --spine q8");
     if (host_gib < 0 || host_gib > 26) die("--host-gib is 0 to 26: this machine must not have more than 32 GiB of its memory page-locked");
     if (g_cache_gib != 0 && (g_cache_gib < 1 || g_cache_gib > 48)) die("--read-cache is 1 to 48 (GiB of the file cache for the experts read last)");
     if (follow_from) {
@@ -2608,6 +2754,11 @@ int main(int argc, char **argv) {
     load_model(&m);
     g_model = &m;
     experts_setup(&m, dir);
+    if (g_spine) {
+        char path[1400];
+        snprintf(path, sizeof(path), "%s/ergo-spine-q8.bin", dir);
+        spine_open(&m, spine_file ? spine_file : path, spine_use, spine_keep);
+    }
     g_fd_on[0] = xmalloc((size_t)g_n_shards * sizeof(int));
     g_fd_cached = xmalloc((size_t)g_n_shards * sizeof(int));
     for (int i = 0; i < g_n_shards; i++) {
@@ -2742,6 +2893,12 @@ int main(int argc, char **argv) {
         g_window_tokens = longest < g_prompt_window ? longest : g_prompt_window;
     }
     for (int i = 0; i < g_n_cards; i++) card_pool(&g_card[i], experts_gib[i]);
+    if (g_spine) {
+        double w = 0, pool = 0;
+        int slabs = 0;
+        for (int i = 0; i < g_n_cards; i++) { w += (double)g_card[i].dense_bytes; pool += (double)g_card[i].n_slabs * (double)g_unit; slabs += g_card[i].n_slabs; }
+        fprintf(stderr, "ds4-ergo: --spine q8: %.1f GiB of weights on the cards, the pool of experts %d slabs = %.1f GiB in all\n", w / GIB, slabs, pool / GIB);
+    }
     if (g_tp_both) {                        /* the same slabs on every card: as many as the card with fewest */
         int least = g_card[0].n_slabs;
         for (int i = 1; i < g_n_cards; i++) if (g_card[i].n_slabs < least) least = g_card[i].n_slabs;

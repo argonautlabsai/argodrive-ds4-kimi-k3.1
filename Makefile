@@ -1588,6 +1588,9 @@ ergo-ref: tools/ergo/ergo_ref.c ds4_ergo.h
 # -ffp-contract=off: no fused multiply-adds, so every compiler writes the same bytes (clang on arm64 fuses by default).
 ergo-quantize: tools/ergo/ergo_quantize.c ds4_ergo.h ds4_ergo_q2.h gguf-tools/quants.c gguf-tools/quants.h
 	$(CC) -O3 -ffp-contract=off -Wall -Wextra -I. -o $@ tools/ergo/ergo_quantize.c gguf-tools/quants.c -lm -pthread
+# The optional 8-bit spine of the CUDA engine (--spine q8, NOT exact; ds4_ergo_q8.h): its file from the released bytes.
+ergo-spine8: tools/ergo/ergo_spine8.c ds4_ergo.h ds4_ergo_q8.h
+	$(CC) -O3 -ffp-contract=off -Wall -Wextra -I. -o $@ tools/ergo/ergo_spine8.c -lm -pthread
 
 ifeq ($(UNAME_S),Darwin)
 ds4-ergo: ds4_ergo_metal.m ds4_ergo.h ds4_ergo_q2.h ds4_ergo_q2_metal.h
@@ -1604,7 +1607,7 @@ ERGO_CFLAGS ?= -O3 $(NATIVE_CPU_FLAG) -ffp-contract=off -Wall -Wextra -pthread
 ERGO_CUDA_LIBS ?= -lm -Xcompiler -pthread -L$(CUDA_HOME)/lib64 -lcudart
 ds4_ergo_cuda.o: ds4_ergo_cuda.cu ds4_ergo_cuda.h
 	$(NVCC) $(ERGO_NVCCFLAGS) -I. -c -o $@ ds4_ergo_cuda.cu
-ds4_ergo_cuda_host.o: ds4_ergo_cuda_host.c ds4_ergo_cuda.h ds4_ergo_dspark.h ds4_ergo.h
+ds4_ergo_cuda_host.o: ds4_ergo_cuda_host.c ds4_ergo_cuda.h ds4_ergo_dspark.h ds4_ergo.h ds4_ergo_q2.h ds4_ergo_q8.h
 	$(CC) $(ERGO_CFLAGS) -I. -c -o $@ ds4_ergo_cuda_host.c
 ds4-ergo-cuda: ds4_ergo_cuda_host.o ds4_ergo_cuda.o
 	$(NVCC) $(ERGO_NVCCFLAGS) -o $@ ds4_ergo_cuda_host.o ds4_ergo_cuda.o $(ERGO_CUDA_LIBS)
@@ -1622,7 +1625,7 @@ ergo-read-test: tools/ergo/ergo_read_test.c
 	$(CC) -O2 -Wall -Wextra -pthread -o $@ tools/ergo/ergo_read_test.c
 # The same two programs without a card: the kernels on the CPU, each sum in the order ds4_ergo_cuda.cu documents
 # (ds4_ergo_cuda_mock.c). Slow; for testing the engine's logic, and a run prints the hash it prints on a card.
-ds4_ergo_cuda_mock.o: ds4_ergo_cuda_mock.c ds4_ergo_cuda.h ds4_ergo.h
+ds4_ergo_cuda_mock.o: ds4_ergo_cuda_mock.c ds4_ergo_cuda.h ds4_ergo.h ds4_ergo_q2.h ds4_ergo_q8.h
 	$(CC) $(ERGO_CFLAGS) -I. -c -o $@ ds4_ergo_cuda_mock.c
 ds4-ergo-cuda-mock: ds4_ergo_cuda_host.o ds4_ergo_cuda_mock.o
 	$(CC) -pthread -o $@ ds4_ergo_cuda_host.o ds4_ergo_cuda_mock.o -lm
@@ -1636,12 +1639,20 @@ ergo-q2-test: tools/ergo/ergo_q2_test.o ds4_ergo_cuda.o gguf-tools/quants.o
 	$(NVCC) $(ERGO_NVCCFLAGS) -o $@ tools/ergo/ergo_q2_test.o ds4_ergo_cuda.o gguf-tools/quants.o $(ERGO_CUDA_LIBS)
 ergo-q2-test-mock: tools/ergo/ergo_q2_test.o ds4_ergo_cuda_mock.o gguf-tools/quants.o
 	$(CC) -pthread -o $@ tools/ergo/ergo_q2_test.o ds4_ergo_cuda_mock.o gguf-tools/quants.o -lm
+# the optional 8-bit spine's kernel against its order on the CPU, to the bit
+tools/ergo/ergo_q8_test.o: tools/ergo/ergo_q8_test.c ds4_ergo_cuda.h ds4_ergo.h ds4_ergo_q8.h
+	$(CC) $(ERGO_CFLAGS) -I. -c -o $@ tools/ergo/ergo_q8_test.c
+ergo-q8-test: tools/ergo/ergo_q8_test.o ds4_ergo_cuda.o
+	$(NVCC) $(ERGO_NVCCFLAGS) -o $@ tools/ergo/ergo_q8_test.o ds4_ergo_cuda.o $(ERGO_CUDA_LIBS)
+ergo-q8-test-mock: tools/ergo/ergo_q8_test.o ds4_ergo_cuda_mock.o
+	$(CC) -pthread -o $@ tools/ergo/ergo_q8_test.o ds4_ergo_cuda_mock.o -lm
 endif
 
 clean:
 	rm -f ergo-ref ds4-ergo ds4-ergo-cuda ergo-cuda-test ergo-dspark-test ds4_ergo_cuda.o ds4_ergo_cuda_host.o tools/ergo/ergo_cuda_test.o tools/ergo/ergo_dspark_test.o
 	rm -f ds4-ergo-cuda-mock ergo-dspark-test-mock ds4_ergo_cuda_mock.o ergo-read-test ergo-quantize ergo-q2-test ergo-q2-test-mock tools/ergo/ergo_q2_test.o gguf-tools/quants.o
 	rm -f ergo-q2-metal-test
+	rm -f ergo-spine8 ergo-q8-test ergo-q8-test-mock tools/ergo/ergo_q8_test.o
 	rm -f tests/test_mmvq_cuda tests/test_mmvq_rocm
 	rm -f tests/test_qwen4_ngrams
 	rm -f tests/test_qwen4_memory tests/test_qwen4_mtp_policy tests/test_qwen4_ssd_experts

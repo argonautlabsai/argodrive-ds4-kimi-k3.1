@@ -14,6 +14,7 @@
 #include "ds4_ergo.h"
 #include "ds4_ergo_cuda.h"
 #include "ds4_ergo_q2.h"
+#include "ds4_ergo_q8.h"
 
 enum { MOCK_CARDS = 2 };
 struct eg_dev { int id; size_t total, used; char name[64]; };
@@ -188,6 +189,23 @@ void eg_q2_tok(eg_dev *d, int type, const void *w, int n_tok, const float *const
         q2_job j = {type, w, x[i], y[i], n_in, flags, egt_row_bytes(type, n_in)};
         parallel_for(n_out, 32, q2_rows, &j);
     }
+}
+
+/* the optional 8-bit spine's product: ds4_ergo_q8.h's q8_row() is the kernel's order */
+typedef struct { const int8_t *q; const uint16_t *s; const float *x; float *y; uint32_t n_in, flags, x_stride, y_stride; int n_tok; } q8_job;
+static void q8_rows(void *p, size_t b, size_t e) {
+    const q8_job *j = p;
+    for (size_t row = b; row < e; row++)
+        for (int t = 0; t < j->n_tok; t++)
+            j->y[(size_t)t * j->y_stride + row] = finish(q8_row(j->q + row * j->n_in, j->s + row * (j->n_in / 32), j->x + (size_t)t * j->x_stride, j->n_in), j->flags);
+}
+
+void eg_q8(eg_dev *d, const void *q, const void *scale, const float *x, float *y, uint32_t n_out, uint32_t n_in, uint32_t flags,
+           int n_tok, uint32_t x_stride, uint32_t y_stride) {
+    (void)d;
+    if ((n_in & 1023u) || (n_out & 3u) || n_tok < 1 || n_tok > EG_MAX_TOK) die("eg_q8: %u inputs, %u outputs, %d tokens", n_in, n_out, n_tok);
+    q8_job j = {q, scale, x, y, n_in, flags, x_stride, y_stride, n_tok};
+    parallel_for(n_out, n_out >= 2048 ? 32 : 8, q8_rows, &j);
 }
 
 void eg_transpose_u16(eg_dev *d, void *dst, const void *src, uint32_t n_in, uint32_t n_out, uint32_t row0, uint32_t rows) {
