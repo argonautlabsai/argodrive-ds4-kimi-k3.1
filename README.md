@@ -30,6 +30,7 @@ same output in every run. Separate programs for now (Metal and CUDA): [results](
 start, 13.0 repeated, on the same two cards, and **3.1 / 3.3 tok/s on the M5 Max with three drives** (the release:
 2.4) ([Hugging Face](https://huggingface.co/argonautlabsai/Ergo-2bit-Argodrive),
 [how it is made and measured](tools/ergo/README.md#the-2-bit-variant), [on Apple Metal](tools/ergo/README.md#on-apple-metal)).
+To try it: `./download_model.sh ergo-2bit` fetches it and prints the command to run it ([quick start](tools/ergo/README.md#quick-start)).
 
 ## Results
 

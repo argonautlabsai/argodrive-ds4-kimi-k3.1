@@ -6,6 +6,31 @@ run its 4-bit build straight from the released files, on a CPU, on Apple Metal a
 is not yet a model family of the `ds4` program: the programs below are their own, and take token ids; a chat command
 and an OpenAI-style endpoint sit on top of them.
 
+## Quick start
+
+```
+git clone https://github.com/argonautlabsai/argodrive-ds4-kimi-k3.1 && cd argodrive-ds4-kimi-k3.1
+./download_model.sh ergo-2bit      # the 2-bit variant, 391 GiB, into ./gguf/Ergo-2bit-Argodrive
+./download_model.sh ergo           # or the release as Amazon published it, 583 GiB, into ./gguf/Ergo-mxfp4
+
+# Apple silicon with 128 GB:
+make ds4-ergo
+python3 tools/ergo/ergo_chat.py gguf/Ergo-2bit-Argodrive "What is the capital of France?"
+
+# NVIDIA cards (Linux), two cards:
+make ds4-ergo-cuda
+DS4_ERGO_ARGS="--tp --tp-dense own" python3 tools/ergo/ergo_chat.py gguf/Ergo-2bit-Argodrive --engine ./ds4-ergo-cuda
+```
+
+The download needs the Hugging Face command (`python3 -m pip install -U huggingface_hub hf_xet`) and a fast NVMe
+drive with room for the model and 17 GiB more (the first run writes `ergo-transposed.bin`, 16 GiB). Set
+`DS4_GGUF_DIR=/path/on/that/drive` to download elsewhere. The script checks the space first, fetches a fixed revision
+(the files listed in `tools/ergo/ergo-2bit-files.tsv` and `ergo-mxfp4-files.tsv`), keeps the files already complete
+if it is run again, checks every file's size, and prints the commands to run it with the directory filled in.
+`python3 tools/ergo/ergo_download_check.py verify tools/ergo/ergo-2bit-files.tsv DIR --sha256` also checks the SHA-256
+of the large files. Without a message, `ergo_chat.py` is a conversation. More drives, the drafter, the endpoint and
+the speeds: below.
+
 | File | What it is |
 |---|---|
 | `ds4_ergo.h` | The reader for the released files and the model's arithmetic, in stages. Shared by all the programs. |
@@ -46,7 +71,7 @@ branch `h = sigmoid(w) * branch + sqrt(1 + sigmoid(w)) * exp(-softplus(w) / 2) *
 
 Needed: a Mac with Apple silicon and 128 GB of memory (the engine keeps 39 GiB of the model and a pool of experts
 locked in memory), the Xcode command line tools, Python 3, and the 4-bit build of the model from Hugging Face
-(`Amazon-FMR/Ergo`, 583 GiB) on a fast drive. Nothing is converted.
+(`Amazon-FMR/Ergo`, 583 GiB; `./download_model.sh ergo` fetches it) on a fast drive. Nothing is converted.
 
 ```
 make ergo-ref ds4-ergo
@@ -435,7 +460,8 @@ writes every prompt position's distribution and its KL against a reference run.
 
 ### Running it
 
-The CUDA engine recognises the directory by `experts/index.json`; everything else is as for the released model:
+`./download_model.sh ergo-2bit` fetches it ([Quick start](#quick-start)). The CUDA engine recognises the directory by
+`experts/index.json`; everything else is as for the released model:
 
 ```
 ./ds4-ergo-cuda /models/Ergo-2bit --ids "$IDS" --gen 64 --tp --tp-dense own

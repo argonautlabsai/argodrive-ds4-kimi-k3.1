@@ -40,6 +40,10 @@ GLM53_VISION_FILE="GLM-5.3-Flash-Vision-Encoder.gguf"
 QWEN38_Q4_FILE="Qwen3.8-Flash-Next-Q4.gguf"
 QWEN38_Q2_FILE="Qwen3.8-Flash-Next-Q2.gguf"
 QWEN38_VISION_FILE="mmproj-Qwen3.8-Flash-Next-Q8_0.gguf"
+ERGO_2BIT_REPO="argonautlabsai/Ergo-2bit-Argodrive"
+ERGO_2BIT_REVISION="909ee705f11def5d8134eebf2c118ad1c6c3107a"
+ERGO_REPO="Amazon-FMR/Ergo"
+ERGO_REVISION="6c3135eb42c8ef2ae46eb693e1a503f57432ff26"
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 OUT_DIR=${DS4_GGUF_DIR:-"$ROOT/gguf"}
@@ -84,6 +88,8 @@ Usage:
   ./download_model.sh qwen38-q2 [--token TOKEN]
   ./download_model.sh qwen38-q4k [--token TOKEN]
   ./download_model.sh qwen38-vision [--token TOKEN]
+  ./download_model.sh ergo-2bit [--token TOKEN]
+  ./download_model.sh ergo [--token TOKEN]
 
 Targets:
 
@@ -224,12 +230,25 @@ Targets:
        Qwen3.8-Flash-Next vision encoder, about 0.6 GB on disk. Load it
        with --vision; this target does not update ./ds4flash.gguf.
 
+  ergo-2bit
+       Amazon Ergo, our 2-bit variant (argonautlabsai/Ergo-2bit-Argodrive):
+       82 files, 390.9 GiB, into <download directory>/Ergo-2bit-Argodrive.
+       Not GGUF: it runs with ds4-ergo (Apple silicon, 128 GB) or
+       ds4-ergo-cuda (NVIDIA cards), and the first run writes a 16 GiB file
+       beside it. Keep it on a fast NVMe drive. Prints the commands to run it.
+
+  ergo
+       Amazon Ergo as released (Amazon-FMR/Ergo, MXFP4): the 65 shards and
+       the tokenizer, 73 files, 583.1 GiB, into <download directory>/Ergo-mxfp4.
+       Same engines and notes as ergo-2bit.
+
 Options:
   --token TOKEN  Hugging Face token. Otherwise HF_TOKEN or the local HF token
                  cache is used if present.
 
 Environment:
-  DS4_GGUF_DIR   Directory used for downloaded GGUF files.
+  DS4_GGUF_DIR   Directory used for downloaded GGUF files (and the Ergo
+                 directories).
                  Default: ./gguf
 
 After main-model downloads the script updates:
@@ -259,6 +278,7 @@ fi
 MODEL=$1
 shift
 MODEL_FILES=
+ERGO_NAME=
 LINK_MODEL=1
 FORCE_HF_DOWNLOAD=0
 FLATTEN_DOWNLOADS=0
@@ -391,6 +411,20 @@ case "$MODEL" in
         REPO=$QWEN38_MMPROJ_REPO
         MODEL_FILE=$QWEN38_VISION_FILE
         FORCE_HF_DOWNLOAD=1
+        LINK_MODEL=0
+        ;;
+    ergo-2bit)
+        REPO=$ERGO_2BIT_REPO
+        ERGO_REV=$ERGO_2BIT_REVISION
+        ERGO_NAME=Ergo-2bit-Argodrive
+        ERGO_LIST=ergo-2bit-files.tsv
+        LINK_MODEL=0
+        ;;
+    ergo)
+        REPO=$ERGO_REPO
+        ERGO_REV=$ERGO_REVISION
+        ERGO_NAME=Ergo-mxfp4
+        ERGO_LIST=ergo-mxfp4-files.tsv
         LINK_MODEL=0
         ;;
     -h|--help|help)
@@ -609,6 +643,43 @@ download_one_hf() {
     verify_download "$file" "$out"
 }
 
+# Ergo is a directory of safetensors shards (and, for the 2-bit variant, expert files), not one GGUF: the files of
+# tools/ergo/$ERGO_LIST at a fixed revision, into $OUT_DIR/$ERGO_NAME, then every file's size checked.
+download_ergo() {
+    dir="$OUT_DIR/$ERGO_NAME"
+    check="$ROOT/tools/ergo/ergo_download_check.py"
+    list="$ROOT/tools/ergo/$ERGO_LIST"
+
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "Ergo needs Python 3 (for this download and for its chat command)." >&2
+        exit 1
+    fi
+    python3 "$check" space "$list" "$dir"
+
+    HF_CMD=$(find_hf_command || true)
+    if [ -z "$HF_CMD" ]; then
+        echo "Ergo downloads require the official Hugging Face CLI." >&2
+        echo "Install it with:" >&2
+        echo "  python3 -m pip install -U huggingface_hub hf_xet" >&2
+        exit 1
+    fi
+
+    mkdir -p "$dir"
+    echo "Downloading $ERGO_NAME"
+    echo "from https://huggingface.co/$REPO (revision $ERGO_REV)"
+    echo "into $dir"
+    echo "If the download stops, run the same command again: the files already complete are kept."
+
+    set -- $(python3 "$check" files "$list")
+    if [ -n "$TOKEN" ]; then
+        "$HF_CMD" download "$REPO" "$@" --repo-type model --revision "$ERGO_REV" --local-dir "$dir" --token "$TOKEN"
+    else
+        "$HF_CMD" download "$REPO" "$@" --repo-type model --revision "$ERGO_REV" --local-dir "$dir"
+    fi
+
+    python3 "$check" verify "$list" "$dir"
+}
+
 download_one() {
     file=$1
     local_file=$(local_download_name "$file")
@@ -775,7 +846,9 @@ PY
         --output "$mx_out" --expected-bytes "$mx_bytes" --sha256 "$mx_sha" "$@"
 }
 
-if [ "$MODEL" = "ds41f-mxfp4" ]; then
+if [ -n "${ERGO_NAME:-}" ]; then
+    download_ergo
+elif [ "$MODEL" = "ds41f-mxfp4" ]; then
     download_ds41_mxfp4
 elif [ "$MODEL" = "ds41f-q4" ]; then
     download_ds41_q4
@@ -818,4 +891,21 @@ if [ "$MODEL" = qwen38-vision ]; then
     echo
     echo "Qwen3.8 vision encoder downloaded. Pass it with --vision, for example:"
     printf '  ./ds4 --vision "%s/%s"\n' "$OUT_DIR" "$QWEN38_VISION_FILE"
+fi
+if [ -n "${ERGO_NAME:-}" ]; then
+    M="$OUT_DIR/$ERGO_NAME"
+    echo
+    echo "Run it from this directory:"
+    if [ "$(uname -s)" = Darwin ]; then
+        echo "  make ds4-ergo"
+        printf '  python3 tools/ergo/ergo_chat.py "%s" "What is the capital of France?"\n' "$M"
+        printf '  python3 tools/ergo/ergo_chat.py "%s"     # a conversation\n' "$M"
+        echo "Needs Apple silicon with 128 GB of memory."
+    else
+        echo "  make ds4-ergo-cuda"
+        printf '  DS4_ERGO_ARGS="--tp --tp-dense own" python3 tools/ergo/ergo_chat.py "%s" --engine ./ds4-ergo-cuda     # two cards\n' "$M"
+        printf '  python3 tools/ergo/ergo_chat.py "%s" --engine ./ds4-ergo-cuda     # one card\n' "$M"
+    fi
+    echo "The first run writes ergo-transposed.bin (16 GiB) beside the model, once."
+    echo "An OpenAI-style endpoint, more drives, the drafter and speeds: tools/ergo/README.md"
 fi
