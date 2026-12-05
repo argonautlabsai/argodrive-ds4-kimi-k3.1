@@ -23,6 +23,11 @@ experts and everything that is not a routed expert are exactly the released byte
 bytes per token than the release, and its outputs are measurably different from the release's (numbers below).
 All credit for the model goes to Amazon; the license is Amazon's (below and in `LICENSE.md`).
 
+> **Before you download 391 GiB:** this runs only on the Argodrive DS4 engine (CUDA on NVIDIA cards, Metal on Apple
+> silicon with 128 GB). The expert layout is not GGUF, so llama.cpp, vLLM and transformers cannot load it.
+> Hugging Face's parameter count (23B) covers only the safetensors files, i.e. the non-expert tensors; with the expert
+> files in `experts/` this is the full 1.1-trillion-parameter Ergo.
+
 | | Amazon-FMR/Ergo (MXFP4) | this variant |
 |---|---|---|
 | Size | 583 GiB | 390.9 GiB |
@@ -75,9 +80,9 @@ type per tensor cannot express. It runs with the Argodrive engine for Ergo, with
 drives as the router asks for them: on NVIDIA cards `ds4-ergo-cuda MODEL_DIR --ids ... --tp --tp-dense own`, and on a
 Mac with Apple silicon and 128 GB `ds4-ergo MODEL_DIR --ids ... [--mirror DIR]` (or `tools/ergo/ergo_chat.py MODEL_DIR
 "question"`).
-Source, the layout's specification and how this build was made:
-[github.com/argonautlabsai/argodrive-ds4-kimi-k3.1](https://github.com/argonautlabsai/argodrive-ds4-kimi-k3.1)
-(`tools/ergo/README.md`, "The 2-bit variant").
+Source, the layout's specification and how this build was made: the
+[Ergo README, "The 2-bit variant"](https://github.com/argonautlabsai/argodrive-ds4-kimi-k3.1/blob/main/tools/ergo/README.md#the-2-bit-variant)
+in the Argodrive DS4 repository (which also runs Kimi K3.1, DeepSeek V4.1 and Qwen).
 
 Measured on two NVIDIA RTX PRO 6000 Blackwell Max-Q cards (96 GB each) with the experts read from one storage array (about 22-26 GiB/s) as
 the router asks for them, a 65-token chat prompt and 47 tokens generated from a cold start, the release and this
