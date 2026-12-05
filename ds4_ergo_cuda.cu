@@ -126,6 +126,46 @@ __global__ void matvec_bf16(const uint4 *w, const float *x, float *y, uint32_t n
     }
 }
 
+/* Testing only (DS4_ERGO_BF16_REVERSE=1, eg_bf16_rev): the same products in another order of additions, the chunks
+ * c descending instead of ascending; everything else as matvec_bf16. Exact arithmetic in another order: what that
+ * alone does to the model's results is the yardstick for any change of the spine's arithmetic. */
+template <int T>
+__global__ void matvec_bf16_rev(const uint4 *w, const float *x, float *y, uint32_t n_in, uint32_t n_out, uint32_t flags,
+                                uint32_t x_stride, uint32_t y_stride) {
+    const uint32_t lane = threadIdx.x & 31u, row = blockIdx.x * ROWS_PER_BLOCK + (threadIdx.x >> 5);
+    if (row >= n_out) return;
+    const uint32_t chunks = n_in >> 8;
+    const uint4 *wr = w + (size_t)row * (n_in >> 3) + lane;
+    float a[T][8];
+    for (int t = 0; t < T; t++)
+        for (int j = 0; j < 8; j++) a[t][j] = 0.0f;
+    for (uint32_t cc = 0; cc < chunks; cc++) {
+        const uint32_t c = chunks - 1u - cc;
+        const uint4 u = wr[(size_t)c * 32];
+        const float w0 = __uint_as_float(u.x << 16), w1 = __uint_as_float(u.x & 0xffff0000u);
+        const float w2 = __uint_as_float(u.y << 16), w3 = __uint_as_float(u.y & 0xffff0000u);
+        const float w4 = __uint_as_float(u.z << 16), w5 = __uint_as_float(u.z & 0xffff0000u);
+        const float w6 = __uint_as_float(u.w << 16), w7 = __uint_as_float(u.w & 0xffff0000u);
+        for (int t = 0; t < T; t++) {
+            const float4 *xp = (const float4 *)(x + (size_t)t * x_stride + (size_t)c * 256 + lane * 8);
+            const float4 x0 = xp[0], x1 = xp[1];
+            a[t][0] = fmaf(w0, x0.x, a[t][0]);
+            a[t][1] = fmaf(w1, x0.y, a[t][1]);
+            a[t][2] = fmaf(w2, x0.z, a[t][2]);
+            a[t][3] = fmaf(w3, x0.w, a[t][3]);
+            a[t][4] = fmaf(w4, x1.x, a[t][4]);
+            a[t][5] = fmaf(w5, x1.y, a[t][5]);
+            a[t][6] = fmaf(w6, x1.z, a[t][6]);
+            a[t][7] = fmaf(w7, x1.w, a[t][7]);
+        }
+    }
+    for (int t = 0; t < T; t++) {
+        float s = ((a[t][0] + a[t][4]) + (a[t][1] + a[t][5])) + ((a[t][2] + a[t][6]) + (a[t][3] + a[t][7]));
+        s = warp_sum(s);
+        if (lane == 0) y[(size_t)t * y_stride + row] = finish(s, flags);
+    }
+}
+
 /* twice the E2M1 value of a 4-bit code (its upper bits are ignored): ds4_ergo.h's MXFP4_TWICE */
 static __device__ __forceinline__ float mxfp4_twice(uint32_t code) {
     const int mag = (int)((0x0c08060403020100ull >> ((code & 7u) * 8u)) & 0xffu);
@@ -756,6 +796,21 @@ extern "C" void eg_bf16(eg_dev *d, const void *w, const float *x, float *y, uint
     case 8: matvec_bf16<8><<<grid, block, 0, d->work>>>(wp, x, y, n_in, n_out, flags, x_stride, y_stride); break;
     default: matvec_bf16<9><<<grid, block, 0, d->work>>>(wp, x, y, n_in, n_out, flags, x_stride, y_stride); break;
     }
+    CK(d, cudaGetLastError());
+}
+
+extern "C" void eg_bf16_rev(eg_dev *d, const void *w, const float *x, float *y, uint32_t n_out, uint32_t n_in, uint32_t flags,
+                            int n_tok, uint32_t x_stride, uint32_t y_stride) {
+    if ((n_in & 255u) || n_tok < 1 || n_tok > EG_MAX_TOK || (x_stride & 3u) || ((uintptr_t)w & 15u) || ((uintptr_t)x & 15u))
+        fail("eg_bf16_rev: %u inputs, %d tokens, stride %u or an address not on 16 bytes", n_in, n_tok, x_stride);
+    const dim3 grid((n_out + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), block(ROWS_PER_BLOCK * 32);
+    const uint4 *wp = (const uint4 *)w;
+    ON(d);
+#define REVLAUNCH(T) case T: matvec_bf16_rev<T><<<grid, block, 0, d->work>>>(wp, x, y, n_in, n_out, flags, x_stride, y_stride); break
+    switch (n_tok) {
+        REVLAUNCH(1); REVLAUNCH(2); REVLAUNCH(3); REVLAUNCH(4); REVLAUNCH(5); REVLAUNCH(6); REVLAUNCH(7); REVLAUNCH(8); REVLAUNCH(9);
+    }
+#undef REVLAUNCH
     CK(d, cudaGetLastError());
 }
 

@@ -319,6 +319,114 @@ best row reads 3.8 GiB from the drives for each emitted token, at about 31 GiB/s
 submitting all 8 drafts is slower when reads dominate (3.9 / 4.5 tok/s in `--tp --tp-dense own`): a block reads the
 experts of positions that are then thrown away. With the confidence cut it is not.
 
+### An 8-bit spine (optional, NOT exact)
+
+`--spine q8` holds the big matrices of the spine (everything that is not a routed expert) in 8 bits instead of the
+released bfloat16, and gives the card memory that frees to the pool of experts. It is a labelled option that changes
+the model's results, as the 2-bit variant does; it is off by default, and without it every run prints the released
+model's stream hashes (checked below).
+
+| In 8 bits (Q8_0) | bfloat16 | 8 bits | Weight error |
+|---|---|---|---|
+| attention: query/key/value projection (`qkv`), 64 layers | 10.00 GiB | 5.31 GiB | 0.0055 |
+| attention: output projection (`wo`), 64 layers | 8.00 GiB | 4.25 GiB | 0.0054 |
+| shared experts: up (`sup`) and down (`sdown`), 63 layers | 15.75 GiB | 8.36 GiB | 0.0057 / 0.0059 |
+| layer 0's dense MLP (`up0`, `down0`) | 1.00 GiB | 0.53 GiB | 0.0055 |
+| output head (`head`) | 4.00 GiB | 2.12 GiB | 0.0054 |
+| **all** | **38.75 GiB** | **20.59 GiB** | |
+| kept as released: routers, norms, the embedding (a lookup on the host) | | | |
+
+The weight error is sqrt(sum (w - w')^2 / sum w^2) over the group. Q8_0 is GGML's: a float16 scale for each 32
+inputs of a row and 8-bit codes, the codes and the scales in planes of their own (`ds4_ergo_q8.h` says it in full).
+The activations round where they always do: operands rounded to bfloat16, sums in float32.
+
+```
+make ergo-spine8 ds4-ergo-cuda
+./ergo-spine8 $M [--out FILE] [--keep LIST]     # 20.6 GiB, MODEL_DIR/ergo-spine-q8.bin by default; 26 s on the RAID
+./ds4-ergo-cuda $M --tp --tp-dense own --spine q8 [--spine-file FILE] [--spine-keep LIST] --ids "$IDS" --gen 64
+```
+
+The converter reads the released bytes (uncached) and writes the file beside the model or to `--out`; the shared
+experts are turned first, so that a row is an output. `--keep LIST` leaves matrices out of the file, and the engine
+uses those at released precision; `--spine-keep LIST` does the same at run time, `--spine-use LIST` uses only the
+listed ones. A list: `qkv wo attn sup sdown shared up0 down0 mlp0 head all`, each with an optional `:L` or `:A-B`,
+comma-separated. The engine checks that every matrix of the file was made from the model it is given (its name,
+shape and a hash of its source bytes). The 2-bit variant's spine is the released bytes, so the release's file
+serves it too.
+
+**Memory.** With `--tp --tp-dense own` a card holds 10.4 GiB of weights instead of 19.5, and the pool of experts
+grows by what that frees, without being told: 2,491 released experts a card instead of 2,218 (82.7 GiB instead of
+73.6), 165.4 GiB over two cards instead of 147; for the 2-bit variant 4,518 slabs a card instead of 4,022 (with the
+drafter on it, 4,191 instead of 3,695).
+
+**Speed** (5 December, measured as the gate of this work). The chat of the figures above (65-token prompt, 47
+generated), each run a fresh process and its second pass (`--repeat 2`), the spine off and on with the same build,
+interleaved, two rounds (the second in reverse order); the RAID read 20.3 GiB/s before and 20.4 after
+(`ergo_read_test`, 12 readers of 4 MiB). "2-bit" is the variant with the most used 20 % kept (the published one's
+3,226 experts, as an index over the released shards and the 2-bit layer files on the same array).
+
+| | Prompt, cold | Generation, cold | GiB read a generated token | Second pass | GiB a token |
+|---|---|---|---|---|---|
+| 2-bit, `--tp --tp-dense own --draft --draft-n conf --host-gib 24` | 8.5 s | 10.81 tok/s | 1.41 | 12.55 tok/s | 1.04 |
+| the same with `--spine q8` | 7.6 s | **12.13 tok/s (+12 %)** | 1.24 | **14.60 tok/s (+16 %)** | 0.83 |
+| 2-bit, `--tp --tp-dense own` | 7.0 s | 7.87 tok/s | 1.54 | 9.03 tok/s | 1.22 |
+| the same with `--spine q8` | 7.0 s | **9.36 tok/s (+19 %)** | 1.22 | **10.96 tok/s (+21 %)** | 0.91 |
+| release, `--tp --tp-dense own` | 9.8 s | 5.22 tok/s | 3.30 | 5.92 tok/s | 2.77 |
+| the same with `--spine q8` | 9.8 s | **5.82 tok/s (+12 %)** | 2.94 | **6.70 tok/s (+13 %)** | 2.41 |
+
+The two rounds agree within 1 %, except the drafter's runs without the spine (11.05 and 10.57 cold, 12.81 and 12.28
+in the second pass; the figures are their means). Most of the gain is
+the larger pool (fewer reads); the rest is the products: the cards' time for the 47 tokens fell from 0.97 s to
+0.82 s. One 8-bit product of 8192 x 32768 takes 0.18 ms against 0.35 ms in bfloat16 (one vector); with 9 vectors at
+once the two are level (0.66 / 0.63 ms), so a prompt is not slower.
+
+**Quality, group by group.** Each group alone in 8 bits (`--spine-use`), the quick held-out set (the second chat
+sequence and the plain prose, 5,070 positions) against the release, as the 2-bit work measured (`DS4_ERGO_LOGITS`,
+`ergo_kl_table.py`); with the spine off the same run gives KL 0.00000 and the reference's stream hashes.
+
+| In 8 bits | Saves | Mean KL | Same top token | KL, positions the model writes | Same top token there | Prose perplexity (4.904) |
+|---|---|---|---|---|---|---|
+| all | 18.16 GiB | 0.0852 | 93.29 % | 0.0583 | 94.14 % | 4.935 |
+| qkv | 4.69 GiB | 0.0821 | 93.33 % | 0.0589 | 94.16 % | 4.919 |
+| wo | 3.75 GiB | 0.0809 | 93.27 % | 0.0545 | 94.16 % | 4.918 |
+| sup | 3.70 GiB | 0.0862 | 93.12 % | 0.0582 | 93.87 % | 4.925 |
+| sdown | 3.70 GiB | 0.0847 | 93.33 % | 0.0630 | 94.22 % | 4.923 |
+| mlp0 (layer 0 only) | 0.47 GiB | 0.0818 | 93.43 % | 0.0580 | 94.30 % | 4.904 |
+| attention of layers 0-3 | 0.52 GiB | 0.0843 | 93.55 % | 0.0605 | 94.44 % | 4.930 |
+| shared experts of layers 1-4 | 0.47 GiB | 0.0819 | 93.65 % | 0.0557 | 94.55 % | 4.938 |
+| attention of layers 60-63 | 0.52 GiB | 0.0003 | 99.72 % | 0.0001 | 99.79 % | 4.904 |
+| shared experts of layers 60-63 | 0.47 GiB | 0.0002 | 99.74 % | 0.0001 | 99.82 % | 4.905 |
+| head | 1.88 GiB | 0.0001 | 99.68 % | 0.0001 | 99.67 % | 4.910 |
+| for scale: one cold expert in 2 bits | | 0.0318 | 96.86 % | 0.0180 | 97.56 % | 4.903 |
+| for scale: layer 1's experts in 2 bits | | 0.0939 | 92.98 % | 0.0714 | 93.79 % | 4.925 |
+
+The cost is not the size of what is changed but where: anything in 8 bits early in the model (even layer 0's MLP, a
+quarter of a percent of the spine) costs what the whole spine costs, the KL of a changed choice of experts in every
+layer after it ("How the quality is measured" above); the head and the last layers' matrices, with few or no routers
+after them, cost next to nothing. Layers 56-63 (attention and shared experts) and the head together, 3.9 GiB saved:
+KL 0.0011 on the first 2,545 positions of the quick set, where all of the spine gives 0.113 and one cold 2-bit
+expert 0.036 (a run cut short by a pause of the cards).
+
+**Checks** (5 December):
+- With the switch off, the release's and the 2-bit variant's stream hashes are the published ones (chat1:
+  aa4ccb7e8cd11c70 and 4a832349075c9dc8, plain and with the drafter); the quick held-out set gives KL 0.00000 and
+  the reference's hashes (50ce680fe3cd225e, 4cd72cd6a60fc3cd).
+- In spine mode one card, two cards with the layers split, `--tp`, `--tp --tp-dense own`, and the drafter (with and
+  without a host tier, real drafts and drafts all made wrong) give the same tokens and the same hash
+  (d72d275940ca55c8 on chat1, the release with all of the spine); on the 2-bit variant the drafter's run equals the
+  plain one (ed127de7f3fb5bd7).
+- `make ergo-q8-test`: every result of `eg_q8` (1 to 9 vectors, all rows and a card's half of them, three flag
+  settings, random matrices with zero and subnormal-scale blocks and two released matrices) has the bits of
+  `q8_row()`, the documented order on the CPU (8.5 million results).
+- The engine without a card (`ds4-ergo-cuda-mock`, every kernel on the CPU in its documented order) and the card,
+  the first two layers and the head with the spine: the same tokens and the same hash (581568d2cdd96fd6).
+
+Not measured yet (the cards were taken for other work on 5 December): where between layer 16 and 56 the cost of
+"the last layers and the head" rises, the whole held-out set and upstream's hosted benchmark for the release and the
+2-bit variant with all of the spine and with a mixed one, one card's speed, and `DS4_ERGO_BF16_REVERSE` (testing
+only: the bfloat16 products of the spine with their additions in another order, no 8 bits at all), the yardstick
+for whether 0.085 is more than any change of the arithmetic's order would cost.
+
 ## Checks
 
 - Tokenizer: `ergo_tok.py` against the `tokenizers` library on 1,018 texts (code, mixed scripts, control tokens,

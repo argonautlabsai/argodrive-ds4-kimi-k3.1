@@ -1153,11 +1153,17 @@ static void cards_wait_mark(cards cs, int kind) {
 
 /* rows r0 .. r1 - 1 of card c's matrix of a kind times n_tok vectors: the bfloat16 kernel, or with --spine q8 for a
  * matrix of the spine file the 8-bit one (its codes in w, its scales in ws) */
+/* DS4_ERGO_BF16_REVERSE (testing only): "1" or a list as for --spine-use: those bfloat16 matrices of the spine are
+ * multiplied with their chunks added in descending order (eg_bf16_rev), exact products in another order of
+ * additions: the yardstick for what any change of the spine's arithmetic does to the results. Never the routers. */
+static uint8_t g_rev[SP_KINDS][SP_LAYERS];
+
 static void wprod(card *c, int kind, int il, uint32_t r0, uint32_t r1, uint32_t n_in, const float *x, float *y, uint32_t flags,
                   int n_tok, uint32_t x_stride, uint32_t y_stride) {
     const size_t rr = (size_t)(r0 - c->w_row0[kind][il]);
     if (c->ws[kind][il])
         eg_q8(c->g, c->w[kind][il] + rr * n_in, c->ws[kind][il] + rr * (n_in / SP_BLOCK) * 2, x, y, r1 - r0, n_in, flags, n_tok, x_stride, y_stride);
+    else if (g_rev[kind][il]) eg_bf16_rev(c->g, c->w[kind][il] + rr * n_in * 2, x, y, r1 - r0, n_in, flags, n_tok, x_stride, y_stride);
     else eg_bf16(c->g, c->w[kind][il] + rr * n_in * 2, x, y, r1 - r0, n_in, flags, n_tok, x_stride, y_stride);
 }
 
@@ -2669,6 +2675,12 @@ int main(int argc, char **argv) {
     if (!dir || (!ids_text && !serve)) die("usage: ds4-ergo-cuda MODEL_DIR --ids 1,2,3 [--gen N] [--gpu N | --gpu A,B [--split L | --tp [--tp-dense own]]] [--experts-gib G[,G]] [--host-gib G] [--draft [--draft-max N] [--draft-n conf]] [--repeat N] [--mirror DIR] [--check PREFIX] [--routes FILE] [--stream] | --serve [--ctx N]");
     if (n_gen < 1 || n_repeat < 1) die("--gen and --repeat are at least 1");
     if ((spine_file || spine_use || spine_keep) && !g_spine) die("--spine-file, --spine-use and --spine-keep go with --spine q8");
+    if (getenv("DS4_ERGO_BF16_REVERSE")) {
+        char err[200];
+        const char *v = getenv("DS4_ERGO_BF16_REVERSE");
+        if (sp_parse_list(!strcmp(v, "1") ? "all" : v, g_rev, err, sizeof(err))) die("DS4_ERGO_BF16_REVERSE: %s", err);
+        fprintf(stderr, "ds4-ergo: DS4_ERGO_BF16_REVERSE=%s, testing only: those bfloat16 products of the spine add in another order; not the released results\n", v);
+    }
     if (host_gib < 0 || host_gib > 26) die("--host-gib is 0 to 26: this machine must not have more than 32 GiB of its memory page-locked");
     if (g_cache_gib != 0 && (g_cache_gib < 1 || g_cache_gib > 48)) die("--read-cache is 1 to 48 (GiB of the file cache for the experts read last)");
     if (follow_from) {

@@ -65,6 +65,9 @@ void eg_q2(eg_dev *d, int type, int n, const void *const *w, const float *const 
            uint32_t n_in, uint32_t flags);
 void eg_q2_tok(eg_dev *d, int type, const void *w, int n_tok, const float *const *x, float *const *y, uint32_t n_out,
                uint32_t n_in, uint32_t flags);
+/* Testing only: eg_bf16 with the chunks of 256 inputs added in descending order (DS4_ERGO_BF16_REVERSE=1) */
+void eg_bf16_rev(eg_dev *d, const void *w, const float *x, float *y, uint32_t n_out, uint32_t n_in, uint32_t flags,
+                 int n_tok, uint32_t x_stride, uint32_t y_stride);
 /* The optional 8-bit spine (--spine q8, ds4_ergo_q8.h): y[t] = W x[t] for n_tok vectors (1 to EG_MAX_TOK), W in Q8_0
  * with its planes apart: q [n_out][n_in] int8 codes, scale [n_out][n_in / 32] float16. n_in a multiple of 1024, n_out
  * of 4; q and x on 16 bytes; x[t] = x + t * x_stride, y[t] = y + t * y_stride as for eg_bf16. */

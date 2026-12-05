@@ -191,6 +191,37 @@ void eg_q2_tok(eg_dev *d, int type, const void *w, int n_tok, const float *const
     }
 }
 
+/* testing only: eg_bf16 with the chunks in descending order */
+typedef struct { const uint16_t *w; const float *x; float *y; uint32_t n_in, flags, x_stride, y_stride; int n_tok; } bf16r_job;
+static void bf16_rev_rows(void *p, size_t b, size_t e) {
+    const bf16r_job *j = p;
+    for (size_t row = b; row < e; row++) {
+        const uint16_t *w = j->w + row * j->n_in;
+        for (int t = 0; t < j->n_tok; t++) {
+            const float *x = j->x + (size_t)t * j->x_stride;
+            float v[32];
+            for (size_t l = 0; l < 32; l++) {
+                float a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                for (size_t cc = 0; cc < j->n_in / 256; cc++)
+                    for (size_t k = 0; k < 8; k++) {
+                        const size_t at = 256 * (j->n_in / 256 - 1 - cc) + 8 * l + k;
+                        a[k] = fmaf(bf16_to_f32(w[at]), x[at], a[k]);
+                    }
+                v[l] = ((a[0] + a[4]) + (a[1] + a[5])) + ((a[2] + a[6]) + (a[3] + a[7]));
+            }
+            j->y[(size_t)t * j->y_stride + row] = finish(lane_tree(v), j->flags);
+        }
+    }
+}
+
+void eg_bf16_rev(eg_dev *d, const void *w, const float *x, float *y, uint32_t n_out, uint32_t n_in, uint32_t flags,
+                 int n_tok, uint32_t x_stride, uint32_t y_stride) {
+    (void)d;
+    if ((n_in & 255u) || n_tok < 1 || n_tok > EG_MAX_TOK) die("eg_bf16_rev: %u inputs, %d tokens", n_in, n_tok);
+    bf16r_job j = {w, x, y, n_in, flags, x_stride, y_stride, n_tok};
+    parallel_for(n_out, n_out >= 2048 ? 32 : 8, bf16_rev_rows, &j);
+}
+
 /* the optional 8-bit spine's product: ds4_ergo_q8.h's q8_row() is the kernel's order */
 typedef struct { const int8_t *q; const uint16_t *s; const float *x; float *y; uint32_t n_in, flags, x_stride, y_stride; int n_tok; } q8_job;
 static void q8_rows(void *p, size_t b, size_t e) {
