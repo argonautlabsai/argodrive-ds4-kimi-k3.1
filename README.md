@@ -25,10 +25,10 @@ the released 583 GiB 4-bit files as they are, with the experts read from NVMe as
 with 128 GB it generates 2.4 tok/s with three NVMe drives (1.4 from the internal drive alone). Each engine gives the
 same output in every run. Separate programs for now (Metal and CUDA): [results](#results),
 [how to run it](tools/ergo/README.md#running), [on NVIDIA cards](tools/ergo/README.md#on-nvidia-cards-cuda).
-**4 December: a 2-bit variant** for the CUDA engine, 391 GiB, the most used 20 % of experts kept as released:
-11.3 tok/s from a cold start, 13.0 repeated, on the same two cards
-([Hugging Face](https://huggingface.co/argonautlabsai/Ergo-2bit-Argodrive),
-[how it is made and measured](tools/ergo/README.md#the-2-bit-variant)).
+**4 December: a 2-bit variant**, 391 GiB, the most used 20 % of experts kept as released: 11.3 tok/s from a cold
+start, 13.0 repeated, on the same two cards, and **3.1 / 3.3 tok/s on the M5 Max with three drives** (the release:
+2.4) ([Hugging Face](https://huggingface.co/argonautlabsai/Ergo-2bit-Argodrive),
+[how it is made and measured](tools/ergo/README.md#the-2-bit-variant), [on Apple Metal](tools/ergo/README.md#on-apple-metal)).
 
 ## Results
 
@@ -43,6 +43,7 @@ in every run.**
 | 1× RTX PRO 6000 (96 GB, CUDA) | Chat as above, cold / repeated; long prompt, 2,947 tokens | 6.7 / 7.0; 51.5 | 2.9 / 3.1 | [3 Dec](tools/ergo/README.md#measured-two-rtx-pro-6000-blackwell-max-q-the-model-on-a-raid-0-of-three-pcie-5-nvme-drives) |
 | **MacBook Pro M5 Max** (128 GB, Metal), internal SSD and two Thunderbolt NVMe drives | Chat, 65-token prompt, 47 output, from a cold start; 60 GiB of experts in memory | 4.1 | **2.40–2.41** | [3 Dec](tools/ergo/README.md#measured-macbook-pro-m5-max-128-gb) |
 | MacBook Pro M5 Max, the same three drives | Same; 56 GiB of experts in memory (the default) | 4.1 | 2.32–2.33 | [3 Dec](tools/ergo/README.md#measured-macbook-pro-m5-max-128-gb) |
+| MacBook Pro M5 Max, three drives, **the 2-bit variant** (391 GiB, [Hugging Face](https://huggingface.co/argonautlabsai/Ergo-2bit-Argodrive)) | Same chat, cold / repeated; 60 GiB of experts | 4.9 / 6.1 | **3.14 / 3.27** | [4 Dec](tools/ergo/README.md#on-apple-metal) |
 | MacBook Pro M5 Max, internal SSD and one Thunderbolt NVMe drive | Same; 56 GiB | 3.3 | 1.90–1.91 | [3 Dec](tools/ergo/README.md#measured-macbook-pro-m5-max-128-gb) |
 | MacBook Pro M5 Max, internal SSD only | Same; 56 GiB | 2.5 | 1.40 | [3 Dec](tools/ergo/README.md#measured-macbook-pro-m5-max-128-gb) |
 | MacBook Pro M5 Max | A token whose experts are already in memory | – | 5.4 | [3 Dec](tools/ergo/README.md#measured-macbook-pro-m5-max-128-gb) |

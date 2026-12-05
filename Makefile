@@ -1590,8 +1590,11 @@ ergo-quantize: tools/ergo/ergo_quantize.c ds4_ergo.h ds4_ergo_q2.h gguf-tools/qu
 	$(CC) -O3 -ffp-contract=off -Wall -Wextra -I. -o $@ tools/ergo/ergo_quantize.c gguf-tools/quants.c -lm -pthread
 
 ifeq ($(UNAME_S),Darwin)
-ds4-ergo: ds4_ergo_metal.m ds4_ergo.h
+ds4-ergo: ds4_ergo_metal.m ds4_ergo.h ds4_ergo_q2.h ds4_ergo_q2_metal.h
 	$(CC) -O2 -fobjc-arc -Wall -Wextra -I. -o $@ ds4_ergo_metal.m -framework Foundation -framework Metal -lm
+# the 2-bit variant's Metal kernels against their order on the CPU, to the bit (inputs as ergo_q2_test.c's)
+ergo-q2-metal-test: tools/ergo/ergo_q2_metal_test.m ds4_ergo_q2_metal.h ds4_ergo_q2.h ds4_ergo.h gguf-tools/quants.c gguf-tools/quants.h
+	$(CC) -O2 -fobjc-arc -ffp-contract=off -Wall -Wextra -I. -o $@ tools/ergo/ergo_q2_metal_test.m gguf-tools/quants.c -framework Foundation -framework Metal -lm -pthread
 else
 # The CUDA engine: the kernels and the runtime calls (nvcc) and the engine itself (plain C, as ds4_ergo.h is).
 # --fmad=false and -ffp-contract=off: nothing is fused but what the kernels write as fmaf(), so that the order of
@@ -1638,6 +1641,7 @@ endif
 clean:
 	rm -f ergo-ref ds4-ergo ds4-ergo-cuda ergo-cuda-test ergo-dspark-test ds4_ergo_cuda.o ds4_ergo_cuda_host.o tools/ergo/ergo_cuda_test.o tools/ergo/ergo_dspark_test.o
 	rm -f ds4-ergo-cuda-mock ergo-dspark-test-mock ds4_ergo_cuda_mock.o ergo-read-test ergo-quantize ergo-q2-test ergo-q2-test-mock tools/ergo/ergo_q2_test.o gguf-tools/quants.o
+	rm -f ergo-q2-metal-test
 	rm -f tests/test_mmvq_cuda tests/test_mmvq_rocm
 	rm -f tests/test_qwen4_ngrams
 	rm -f tests/test_qwen4_memory tests/test_qwen4_mtp_policy tests/test_qwen4_ssd_experts

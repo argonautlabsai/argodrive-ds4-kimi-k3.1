@@ -446,6 +446,85 @@ MXFP4 expert an aligned pair, so the same memory holds 1.8 times as many 2-bit e
 free is taken first; a pair goes where the experts it puts out are worth least by the engine's rule (the larger
 of the two). `--tp-experts both` is not for this variant.
 
+### On Apple Metal
+
+The Metal engine recognises the directory the same way, with the same options:
+
+```
+make ds4-ergo
+M=~/Models/Ergo-2bit-Argodrive
+python3 tools/ergo/ergo_chat.py $M "What is the capital of France?"
+./ds4-ergo $M --ids "$IDS" --gen 64 --mirror /Volumes/NVME2/Ergo-2bit-Argodrive
+```
+
+- The first run writes `ergo-transposed.bin` next to the model, as for the release. The dense tensors are the
+  released bytes, so the release's copy of that file does as well (a link to it).
+- The pool of experts in memory is cut into slabs as on a card: 18.75 MiB, a 2-bit expert one, an MXFP4 expert an
+  aligned pair, placed and put out by the CUDA engine's rule. `--experts-gib` counts the same bytes as for the
+  release: 60 GiB hold 3,276 slabs against 1,807 released experts.
+- `--mirror DIR`: a further copy of the expert files, in `DIR/experts/` under their names in the index (for an
+  index made by `ergo_2bit_pack.py index`, also the released shards it names). A copy may lack some of the files:
+  their pieces are read from the first drive.
+- The products: `ds4_ergo_q2_metal.h`, IQ2_XXS and Q2_K in the order `ds4_ergo_q2.h` documents (a simdgroup a row,
+  lane l the groups 32 c + l, explicit fma, the lane sums as the documented tree). `make ergo-q2-metal-test` gives
+  them `ergo_q2_test.c`'s inputs and compares every result, one vector and 1 to 8 at once, with and without the
+  rounding flags, to `q2_row()` on the CPU: all equal to the bit on the M5 Max, also for a real expert of the
+  published files (`--expert FILE OFFSET`); with the lane sums added by `simd_sum` instead, 66 % of the results
+  differ, so the test sees the order. A layer's 8 experts take 0.91 ms of the GPU, against 1.49 ms in MXFP4.
+- The released model is read and computed as before: the same reads, slabs and kernels, and the same stream hash
+  (the test chat on three drives: deb4bae2cbec8a59, as before the change).
+- The placement of experts in slabs was replayed on the CPU (the engine's own functions) over recorded routes: every
+  invariant held after each of 21,924 lists, and with the released model's sizes it reads exactly what the engine
+  read on the test chat (6.83 GiB a generated token with 60 GiB).
+
+Checked on the test chat (the 65-token prompt, 48 tokens), M5 Max:
+
+- The published folder of the variant with 20 % kept, and an index over the released shards and the 2-bit layer
+  files made with `ergo_2bit_pack.py index --keep 0.2` (the same 3,226 experts kept): the same tokens and the same
+  stream hash (7a7e013d5e9cd992).
+- Against the CUDA engine. Its kernels on the CPU in their documented order (`ds4-ergo-cuda-mock`, built on the Mac)
+  followed the card's 48 tokens of each model and wrote every position's streams; the Metal engine computed the
+  same 112 positions. The mean difference of the stream relative to its size, after layer 0 / 15 / 39 / 63:
+
+  | | after layer 0 | 15 | 39 | 63 | the same first-choice tokens as the card |
+  |---|---|---|---|---|---|
+  | the release (4-bit) | 0.00020 | 0.013 | 0.040 | 0.202 | 48 of 48 |
+  | the most used 20 % as released | 0.00018 | 0.015 | 0.039 | 0.180 | 10, then a near tie |
+  | every expert in 2 bits | 0.00019 | 0.016 | 0.043 | 0.164 | 7, then a near tie |
+
+  The 2-bit products are as close to the CUDA engine's as the 4-bit ones: the difference grows through the layers
+  in the same way for all three (it is the bfloat16 rounding of two orders of addition, as in "Checks" above).
+  Where the Metal engine's reply took another token than the card's, the CUDA order preferred the card's token by
+  0.11 (20 % kept) and 0.55 (all 2-bit) in the logits, the Metal engine its own by 0.022 and 0.004: near ties. Both replies read as the card's do ("I'll respond to the user's request to write a Python
+  function that checks whether a number is prime and to explain it briefly. I'll produce code that is correct and
+  efficient."). The mock on the Mac is the card's kernels, not its bits: it computes exp and log of the host's
+  steps with the Mac's C library, so it prints other hashes than the card (also on the release, where all 48
+  tokens agree), and on the all-2-bit model it takes another token than the card at 4 of the 48 positions; at 3
+  of those the Metal engine sides with the card.
+
+Speed on the M5 Max (128 GB), 4 December 2026: the test chat (65-token prompt, 47 tokens generated), a fresh process
+(cold) and then the same request again; 60 GiB for experts; generation and prompt in tokens a second, and what a
+generated token reads from the drives. The internal SSD is the first drive, a WD_BLACK SN8100 in a Thunderbolt 5
+enclosure each further one.
+
+| drives | the release (4-bit) | the most used 20 % as released (published) | every expert in 2 bits |
+|---|---|---|---|
+| 1 | 1.43 / 1.52 (prompt 2.4 / 2.8) | 2.13 / 2.27 (prompt 3.3 / 4.1) | 3.10 / 3.32 (prompt 3.9 / 5.1) |
+| 2 | 1.99 / 2.09 (prompt 3.4 / 4.0) | 2.85 / 3.00 (prompt 4.4 / 5.5) | 3.91 / 4.14 (prompt 5.1 / 6.7) |
+| 3 | 2.40 / 2.51 (prompt 4.1 / 4.7) | **3.14 / 3.27** (prompt 4.9 / 6.1) | **4.05 / 4.24** (prompt 5.5 / 6.9) |
+| GiB read a generated token | 6.83 / 6.36 | 4.26 / 3.91 | 2.52 / 2.24 |
+
+- The published variant generates 1.3 times as fast as the release on three drives, every expert in 2 bits 1.7 times.
+  On two RTX PRO 6000 the variants gain more (11.3 against 5.8 cold): the cards hold 147 GiB of experts, the Mac's
+  pool 60 GiB, so on the Mac a token still reads 4.3 GiB of the variant against 1.5 on the cards.
+- The release's row was measured with the build of this change and with the build before it in the same session:
+  2.40 / 2.50 both times, the same as the 3 December figure (2.40-2.41).
+- With 56 GiB for experts (the default) the variant gives 2.00 / 2.14, 2.62 / 2.77 and 3.02 / 3.11 on one, two and
+  three drives.
+- The second drive was also being read by an upload during these runs, and the third held only the odd layers of the
+  2-bit files (it served 18 % of the variant's bytes against 26 % of the release's): the two- and three-drive figures
+  of the variants are, if anything, low.
+
 ### Calibration
 
 `ergo_calib.py` built 80,820 tokens of calibration prompts in Ergo's chat format (reasoning on and off; code review,
@@ -684,4 +763,5 @@ came out byte for byte the same as the first build's, and `ergo_2bit_pack.py pac
 
 ### What is not done
 
-- The Metal engine does not read this layout yet; its kernels for IQ2_XXS and Q2_K exist in the DeepSeek path.
+- The variant on Metal reads its experts as the release does; the read-ahead and pool rules were not tuned for the
+  smaller experts.
