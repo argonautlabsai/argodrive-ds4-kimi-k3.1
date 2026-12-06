@@ -477,11 +477,36 @@ bits' +0.6 % and +0.4 % lie inside that range.
 - The engine without a card (`ds4-ergo-cuda-mock`, every kernel on the CPU in its documented order) and the card,
   the first two layers and the head with the spine: the same tokens and the same hash (581568d2cdd96fd6).
 
-Not measured yet (the cards were taken for other work on 5 December): where between layer 16 and 56 the cost of
-"the last layers and the head" rises, the whole held-out set and upstream's hosted benchmark for the release and the
-2-bit variant with all of the spine and with a mixed one, one card's speed, and `DS4_ERGO_BF16_REVERSE` (testing
-only: the bfloat16 products of the spine with their additions in another order, no 8 bits at all), the yardstick
-for whether 0.085 is more than any change of the arithmetic's order would cost.
+**The finalists' speed** (6 December). The same chat, the same method (fresh process, second pass; the spine off,
+all of it and mixed, interleaved, two rounds, the second in reverse order; the RAID read 21.5 GiB/s before and 19.2
+after). Generation in tokens a second, cold / second pass, and what a cold generated token read:
+
+| Setting | Model | Spine off | All of the spine | Mixed (`--spine-keep attn:0-31,shared:0-31,mlp0`) |
+|---|---|---|---|---|
+| two cards, `--tp --tp-dense own` | release | 5.23 / 5.95 (3.30 GiB) | **5.84 / 6.72** (+12 / +13 %; 2.94 GiB) | 5.61 / 6.41 (+7 / +8 %; 3.06 GiB) |
+| | 2-bit | 7.93 / 9.09 (1.54 GiB) | **9.44 / 11.03** (+19 / +21 %; 1.22 GiB) | 8.70 / 10.06 (+10 / +11 %; 1.36 GiB) |
+| the same, `--draft --draft-n conf --host-gib 24` | release | 5.83 / 6.98 (3.26 GiB) | **6.39 / 7.40** (+10 / +6 %; 2.93 GiB) | 6.31 / 7.11 (+8 / +2 %; 2.87 GiB) |
+| | 2-bit | 11.24 / 12.94 (1.41 GiB) | **12.19 / 15.36** (+8 / +19 %; 1.23 GiB) | 10.69 / 13.90 (-5 / +7 %; 1.47 GiB) |
+| one card, `--gpu 0` | release | 2.88 / 3.03 (7.22 GiB) | **3.31 / 3.54** (+15 / +17 %; 6.21 GiB) | 3.06 / 3.24 (+6 / +7 %; 6.77 GiB) |
+| | 2-bit | 3.69 / 3.88 (4.90 GiB) | **4.51 / 4.80** (+22 / +24 %; 3.82 GiB) | 4.09 / 4.31 (+11 / +11 %; 4.30 GiB) |
+
+Experts' memory: two cards 2,218 / 2,491 / 2,366 released experts a card (4,022 / 4,518 / 4,291 slabs); one card
+1,630 / 2,177 / 1,927 (54.1 / 72.3 / 64.0 GiB; 2,956 / 3,948 / 3,494 slabs). Every pair of rounds agreed within 2 %.
+The spine changes the reply: with all of it the 48 tokens part from the released spine's after 33 (release) and 32
+(2-bit), with the mixed one after 11 (release) and not at all (2-bit), so the runs do not read quite the same
+experts. The drafter's runs also differ in passes: the 2-bit variant with the mixed spine needed 13 passes of the
+model for the 47 tokens instead of 12 (34 of 42 drafts kept against 35 of 35), which is why that one cold run is
+slower. The cold gain with the drafter was +12 % in the session of the gate (10.81 -> 12.13) and +8 % here
+(11.24 -> 12.19).
+
+Not measured: upstream's hosted benchmark with the spine (postponed; `run/hosted.sh` of the measurement, the
+same settings as the table "Against the hosted model").
+
+**What it is for.** The 2-bit variant is already a change of the model's results; all of the spine in 8 bits moves
+them no further from the release than another order of additions does, and makes it 8-24 % faster in every mode.
+For the release, all of the spine costs what a change of the arithmetic's rounding costs this model (the same KL as
+another engine would show) for +6 to +17 %; the mixed spine costs about a quarter of the floor of any change of one
+expert (KL 0.010 against 0.041) for about half of that gain.
 
 ## Checks
 
