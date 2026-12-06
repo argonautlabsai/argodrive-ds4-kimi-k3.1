@@ -54,7 +54,8 @@
  *                --tp-experts both: every expert on every card
  * --experts-gib  card memory for expert slabs, one figure for every card or one for each (G0,G1); by default what
  *                is free on the card after its weights, less 1.25 GiB
- * --host-gib G   page-locked host memory for experts that fell out of the cards' memory (default 0: none; 26 at most)
+ * --host-gib G   page-locked host memory for experts that fell out of the cards' memory (default 0: none; 26 at most, or
+ *                what DS4_ERGO_HOST_MAX_GIB allows)
  * --draft        draft and check in blocks; --drafter FILE: the drafter's model.safetensors (default
  *                MODEL_DIR/../Ergo-dspark/model.safetensors); --draft-max N: at most N drafts a block (default 8);
  *                --draft-n conf: as many as the confidence head and this run's measured pass times make worth while
@@ -234,9 +235,14 @@ static float *g_ph;                         /* the host's vectors of the prompt 
 static size_t g_locked;                     /* page-locked host memory asked for, bytes */
 static double g_t_gpu, g_t_read;
 
-/* The owner's rule for this machine: never more than 32 GiB of page-locked host memory. */
+/* The owner's rule for this machine: never more than 32 GiB of page-locked host memory. The host tier is at most
+ * g_host_max_gib (26), the engine's page-locked memory in all at most that and 4 GiB. DS4_ERGO_HOST_MAX_GIB=G changes
+ * the cap, for a machine (or a test) where more may be locked; the default keeps the rule. */
+static double g_host_max_gib = 26.0;
 static void *locked_alloc(size_t bytes) {
-    if ((double)(g_locked + bytes) > 30.0 * GIB) die("%.1f GiB of page-locked host memory asked for; 30 is this engine's limit", (double)(g_locked + bytes) / GIB);
+    if ((double)(g_locked + bytes) > (g_host_max_gib + 4.0) * GIB)
+        die("%.1f GiB of page-locked host memory asked for; %.0f is this engine's limit (the host tier's cap %.0f, DS4_ERGO_HOST_MAX_GIB, and 4)",
+            (double)(g_locked + bytes) / GIB, g_host_max_gib + 4.0, g_host_max_gib);
     g_locked += bytes;
     return eg_host_alloc(bytes);
 }
@@ -2681,7 +2687,13 @@ int main(int argc, char **argv) {
         if (sp_parse_list(!strcmp(v, "1") ? "all" : v, g_rev, err, sizeof(err))) die("DS4_ERGO_BF16_REVERSE: %s", err);
         fprintf(stderr, "ds4-ergo: DS4_ERGO_BF16_REVERSE=%s, testing only: those bfloat16 products of the spine add in another order; not the released results\n", v);
     }
-    if (host_gib < 0 || host_gib > 26) die("--host-gib is 0 to 26: this machine must not have more than 32 GiB of its memory page-locked");
+    if (getenv("DS4_ERGO_HOST_MAX_GIB")) {
+        g_host_max_gib = atof(getenv("DS4_ERGO_HOST_MAX_GIB"));
+        if (!(g_host_max_gib >= 0 && g_host_max_gib <= 1024)) die("DS4_ERGO_HOST_MAX_GIB is 0 to 1024 (GiB)");
+    }
+    if (host_gib < 0 || host_gib > g_host_max_gib)
+        die("--host-gib is 0 to %.0f: the engine page-locks at most that and 4 GiB more (by default 26: this machine must not have more than 32 GiB of "
+            "its memory page-locked; DS4_ERGO_HOST_MAX_GIB changes the cap)", g_host_max_gib);
     if (g_cache_gib != 0 && (g_cache_gib < 1 || g_cache_gib > 48)) die("--read-cache is 1 to 48 (GiB of the file cache for the experts read last)");
     if (follow_from) {
         if (g_draft || draft_from || serve) die("--follow is for a plain run: not with --draft, --draft-from or --serve");

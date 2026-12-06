@@ -1646,13 +1646,18 @@ ergo-q8-test: tools/ergo/ergo_q8_test.o ds4_ergo_cuda.o
 	$(NVCC) $(ERGO_NVCCFLAGS) -o $@ tools/ergo/ergo_q8_test.o ds4_ergo_cuda.o $(ERGO_CUDA_LIBS)
 ergo-q8-test-mock: tools/ergo/ergo_q8_test.o ds4_ergo_cuda_mock.o
 	$(CC) -pthread -o $@ tools/ergo/ergo_q8_test.o ds4_ergo_cuda_mock.o -lm
+# the link between page-locked host memory and the cards, with the engine's own copy calls
+tools/ergo/ergo_copy_test.o: tools/ergo/ergo_copy_test.c ds4_ergo_cuda.h ds4_ergo.h
+	$(CC) $(ERGO_CFLAGS) -I. -c -o $@ tools/ergo/ergo_copy_test.c
+ergo-copy-test: tools/ergo/ergo_copy_test.o ds4_ergo_cuda.o
+	$(NVCC) $(ERGO_NVCCFLAGS) -o $@ tools/ergo/ergo_copy_test.o ds4_ergo_cuda.o $(ERGO_CUDA_LIBS)
 endif
 
 clean:
 	rm -f ergo-ref ds4-ergo ds4-ergo-cuda ergo-cuda-test ergo-dspark-test ds4_ergo_cuda.o ds4_ergo_cuda_host.o tools/ergo/ergo_cuda_test.o tools/ergo/ergo_dspark_test.o
 	rm -f ds4-ergo-cuda-mock ergo-dspark-test-mock ds4_ergo_cuda_mock.o ergo-read-test ergo-quantize ergo-q2-test ergo-q2-test-mock tools/ergo/ergo_q2_test.o gguf-tools/quants.o
 	rm -f ergo-q2-metal-test
-	rm -f ergo-spine8 ergo-q8-test ergo-q8-test-mock tools/ergo/ergo_q8_test.o
+	rm -f ergo-spine8 ergo-q8-test ergo-q8-test-mock tools/ergo/ergo_q8_test.o ergo-copy-test tools/ergo/ergo_copy_test.o
 	rm -f tests/test_mmvq_cuda tests/test_mmvq_rocm
 	rm -f tests/test_qwen4_ngrams
 	rm -f tests/test_qwen4_memory tests/test_qwen4_mtp_policy tests/test_qwen4_ssd_experts

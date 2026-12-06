@@ -287,6 +287,14 @@ as one card does. Memory: one card needs the 39 GiB, 1.25 GiB and room for at le
 needs 19.5 GiB a card and the same. The engine refuses a card on which another program holds more than 1.5 GiB unless
 `--share-cards`.
 
+**The host tier's cap.** `--host-gib` is at most 26 and the engine page-locks at most 30 GiB in all (the rule of the
+machine it was tested on). `DS4_ERGO_HOST_MAX_GIB=G` raises the cap to G (and the total to G + 4) on a machine that
+may lock more; without it nothing changes. On two RTX PRO 6000 with 83 GiB of host memory, 6 December: the 2-bit
+variant with the 8-bit spine and the drafter read 0.96 GiB a generated token with `--host-gib 52` against 1.22 with
+24 (1,566 host slabs against 722; 3,912 experts came from host memory without a read on the test chat's two passes,
+against 1,971). `ergo-copy-test` measures the link it uses: 52.9 GiB/s from page-locked memory to each card, 105.8
+to both at once.
+
 **The drafter.** `--draft` loads `Amazon-FMR/Ergo-dspark` (from `Ergo-dspark` beside the model's directory, or
 `--drafter FILE` for its `model.safetensors`; 5.9 GiB on the card with more room) and checks its 8 proposed tokens with the model in one pass.
 The model's own choice after each position decides; the result is exactly plain greedy decoding (the same tokens and
