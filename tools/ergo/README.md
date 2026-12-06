@@ -403,9 +403,65 @@ sequence and the plain prose, 5,070 positions) against the release, as the 2-bit
 The cost is not the size of what is changed but where: anything in 8 bits early in the model (even layer 0's MLP, a
 quarter of a percent of the spine) costs what the whole spine costs, the KL of a changed choice of experts in every
 layer after it ("How the quality is measured" above); the head and the last layers' matrices, with few or no routers
-after them, cost next to nothing. Layers 56-63 (attention and shared experts) and the head together, 3.9 GiB saved:
-KL 0.0011 on the first 2,545 positions of the quick set, where all of the spine gives 0.113 and one cold 2-bit
-expert 0.036 (a run cut short by a pause of the cards).
+after them, cost next to nothing.
+
+**The yardstick: no 8 bits at all.** `DS4_ERGO_BF16_REVERSE` (testing only) keeps the spine in bfloat16 and changes
+nothing but the order in which each product adds its 256-element chunks (descending instead of ascending): exact
+products, another rounding of their sums, as another engine or card would have. On the same quick set:
+
+| | Mean KL | Same top token | KL, positions the model writes | Prose perplexity (4.904) |
+|---|---|---|---|---|
+| all of the spine in 8 bits | 0.0852 | 93.29 % | 0.0583 | 4.935 |
+| all of the spine in bfloat16, additions in another order | 0.0877 | 93.12 % | 0.0631 | 4.891 |
+| layer 0's MLP in 8 bits | 0.0818 | 93.43 % | 0.0580 | 4.904 |
+| layer 0's MLP in bfloat16, additions in another order | 0.0833 | 93.33 % | 0.0587 | 4.932 |
+
+So what the 8-bit spine costs on this measure is what any change of the arithmetic's rounding costs this model: the
+KL is the router's sensitivity, not damage that the 8 bits do. The prose perplexity moves by +0.6 % with the 8 bits
+and by -0.3 % with the other order: noise of that size.
+
+**Where it starts.** The spine in 8 bits from layer L to 63 (attention and shared experts) and the head, the rest as
+released (`--spine-use attn:L-63,shared:L-63,head`), quick set:
+
+| From layer | Saves | Mean KL | Same top token | KL, positions the model writes | Prose perplexity |
+|---|---|---|---|---|---|
+| head only | 1.88 GiB | 0.0001 | 99.68 % | 0.0001 | 4.910 |
+| 56 | 3.87 GiB | 0.0007 | 99.19 % | 0.0005 | 4.908 |
+| 48 | 5.86 GiB | 0.0028 | 98.68 % | 0.0019 | 4.911 |
+| 40 | 7.85 GiB | 0.0060 | 97.81 % | 0.0044 | 4.905 |
+| **32** | **9.84 GiB** | **0.0134** | **96.94 %** | **0.0099** | **4.910** |
+| 16 | 13.83 GiB | 0.0539 | 94.14 % | 0.0382 | 4.911 |
+| 0 (all) | 18.16 GiB | 0.0852 | 93.29 % | 0.0583 | 4.935 |
+
+There is no sharp knee: the KL grows 2 to 4 times for every 8 layers further forward, up to the level any change of
+the rounding gives. From layer 32 on (the "mixed" spine below: `--spine-keep attn:0-31,shared:0-31,mlp0`) it stays
+under half of the floor of one cold expert in 2 bits (0.032) with 54 % of the memory saved.
+
+**The finalists on the whole held-out set** (12,435 positions; 11,913 the model writes itself), as the 2-bit
+variants were measured. "Other order" is the yardstick above (no 8 bits) on the whole set.
+
+| Against the release | Spine on the cards | Mean KL | Same top token | KL, positions the model writes | Same top token there | Prose perplexity (4.904) |
+|---|---|---|---|---|---|---|
+| release + all of the spine | 20.6 GiB | 0.0855 | 93.62 % | 0.0625 | 94.45 % | 4.935 |
+| release + mixed spine (layers 32-63, head) | 28.9 GiB | 0.0104 | 97.47 % | 0.0076 | 97.83 % | 4.910 |
+| release, other order | 38.75 GiB | 0.0851 | 93.70 % | 0.0623 | 94.53 % | 4.891 |
+| release, one cold expert in 2 bits (the floor of any change) | 38.75 GiB | 0.0407 | 96.33 % | 0.0280 | 97.00 % | 4.903 |
+| 2-bit (most used 20 % kept) | 38.75 GiB | 0.1868 | 88.65 % | 0.1578 | 89.44 % | 5.183 |
+| **2-bit + all of the spine** | 20.6 GiB | **0.1903** | **88.83 %** | **0.1625** | **89.55 %** | 5.203 |
+| 2-bit + mixed spine | 28.9 GiB | 0.1885 | 88.74 % | 0.1583 | 89.50 % | 5.187 |
+| 2-bit, other order | 38.75 GiB | 0.1859 | 88.97 % | 0.1578 | 89.68 % | 5.247 |
+
+| Against the 2-bit variant itself | Mean KL | Same top token | KL, positions the model writes | Prose perplexity (5.183) |
+|---|---|---|---|---|
+| 2-bit + all of the spine | 0.0786 | 94.30 % | 0.0598 | 5.203 |
+| 2-bit + mixed spine | 0.0102 | 97.55 % | 0.0072 | 5.187 |
+| 2-bit, other order | 0.0761 | 94.23 % | 0.0578 | 5.247 |
+
+On the release, all of the spine in 8 bits moves the results exactly as far as another order of additions does
+(0.0855 against 0.0851). On the 2-bit variant it hardly moves them further from the release (0.1903 against 0.1868;
+another order: 0.1859): the variant has already changed the routers' choices everywhere, and the spine's changes
+fall inside that. The prose perplexity moves by -0.3 % (release) and +1.2 % (2-bit) under the yardstick; the 8
+bits' +0.6 % and +0.4 % lie inside that range.
 
 **Checks** (5 December):
 - With the switch off, the release's and the 2-bit variant's stream hashes are the published ones (chat1:
