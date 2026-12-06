@@ -359,7 +359,7 @@ grows by what that frees, without being told: 2,491 released experts a card inst
 73.6), 165.4 GiB over two cards instead of 147; for the 2-bit variant 4,518 slabs a card instead of 4,022 (with the
 drafter on it, 4,191 instead of 3,695).
 
-**Speed** (5 December, measured as the gate of this work). The chat of the figures above (65-token prompt, 47
+**Speed** (5 December, the first measurement). The chat of the figures above (65-token prompt, 47
 generated), each run a fresh process and its second pass (`--repeat 2`), the spine off and on with the same build,
 interleaved, two rounds (the second in reverse order); the RAID read 20.3 GiB/s before and 20.4 after
 (`ergo_read_test`, 12 readers of 4 MiB). "2-bit" is the variant with the most used 20 % kept (the published one's
@@ -496,11 +496,11 @@ The spine changes the reply: with all of it the 48 tokens part from the released
 (2-bit), with the mixed one after 11 (release) and not at all (2-bit), so the runs do not read quite the same
 experts. The drafter's runs also differ in passes: the 2-bit variant with the mixed spine needed 13 passes of the
 model for the 47 tokens instead of 12 (34 of 42 drafts kept against 35 of 35), which is why that one cold run is
-slower. The cold gain with the drafter was +12 % in the session of the gate (10.81 -> 12.13) and +8 % here
+slower. The cold gain with the drafter was +12 % in the first measurement (10.81 -> 12.13, 5 December) and +8 % here
 (11.24 -> 12.19).
 
-Not measured: upstream's hosted benchmark with the spine (postponed; `run/hosted.sh` of the measurement, the
-same settings as the table "Against the hosted model").
+Not measured yet: upstream's hosted benchmark with the spine (it will use the settings of the table "Against the
+hosted model").
 
 **What it is for.** The 2-bit variant is already a change of the model's results; all of the spine in 8 bits moves
 them no further from the release than another order of additions does, and makes it 8-24 % faster in every mode.
