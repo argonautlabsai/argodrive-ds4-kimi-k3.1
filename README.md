@@ -31,11 +31,10 @@ start, 13.0 repeated, on the same two cards, and **3.1 / 3.3 tok/s on the M5 Max
 2.4) ([Hugging Face](https://huggingface.co/argonautlabsai/Ergo-2bit-Argodrive),
 [how it is made and measured](tools/ergo/README.md#the-2-bit-variant), [on Apple Metal](tools/ergo/README.md#on-apple-metal)).
 To try it: `./download_model.sh ergo-2bit` fetches it and prints the command to run it ([quick start](tools/ergo/README.md#quick-start)).
-**6 December: an optional 8-bit spine** (`--spine q8`, labelled not exact, off by default): the 39 GiB the model
-reads for every token (attention, shared experts, output head) held in 8 bits, so more experts fit on the cards. The
-2-bit variant then generates **12.2 tok/s from a cold start and 15.4 repeated** on the two cards with the drafter
-(11.2 / 12.9 without the option, same session) and 4.5 on one card (3.7); on our quality test it moves the results
-no further than changing the order of additions does ([details](tools/ergo/README.md#an-8-bit-spine-optional-not-exact)).
+**6 December: the fastest setting.** The 2-bit variant with an optional 8-bit spine (`--spine q8`, labelled not
+exact), the drafter, 52 GiB of host memory for experts and a second drive: **14.9 tok/s from a cold start, 18.7
+repeated and 16.1 over a 2,000-token reply** on two RTX PRO 6000 (7.4 on one card); a 2,947-token prompt is read at
+74.5 tok/s ([the fastest setting](tools/ergo/README.md#the-fastest-setting)).
 
 ## Results
 
@@ -46,7 +45,8 @@ in every run.**
 |---|---|---|---|---|
 | **2× RTX PRO 6000** (192 GB, CUDA), both cards on every token, a RAID 0 of three NVMe drives and a fourth drive | Chat, 65-token prompt, 47 output; drafter with its confidence cut; cold start / the same request repeated | 8.3 / 10.7 | **6.1 / 7.0** | [3 Dec](tools/ergo/README.md#measured-two-rtx-pro-6000-blackwell-max-q-the-model-on-a-raid-0-of-three-pcie-5-nvme-drives) |
 | 2× RTX PRO 6000, the RAID only, no drafter | Same | 6.7 / 8.5 | 5.3 / 6.0 | [3 Dec](tools/ergo/README.md#measured-two-rtx-pro-6000-blackwell-max-q-the-model-on-a-raid-0-of-three-pcie-5-nvme-drives) |
-| **2× RTX PRO 6000, the 2-bit variant with the 8-bit spine** (option, not exact), drafter, the RAID only | Same chat, cold / repeated | – | **12.2 / 15.4** | [6 Dec](tools/ergo/README.md#an-8-bit-spine-optional-not-exact) |
+| **2× RTX PRO 6000, the 2-bit variant, the fastest setting** (8-bit spine, drafter, 52 GiB host tier, two drives) | Chat, cold / repeated; a 2,000-token reply | 10.4 (2,947-token prompt: 74.5) | **14.9 / 18.7; 16.1** | [6 Dec](tools/ergo/README.md#the-fastest-setting) |
+| 1× RTX PRO 6000, the same setting | Chat, cold / repeated | 10.3 (2,947-token prompt: 51.0) | 7.4 / 7.5 | [6 Dec](tools/ergo/README.md#the-fastest-setting) |
 | 2× RTX PRO 6000 | Long prompt, 2,947 tokens | **76.0** | – | [3 Dec](tools/ergo/README.md#measured-two-rtx-pro-6000-blackwell-max-q-the-model-on-a-raid-0-of-three-pcie-5-nvme-drives) |
 | 1× RTX PRO 6000 (96 GB, CUDA) | Chat as above, cold / repeated; long prompt, 2,947 tokens | 6.7 / 7.0; 51.5 | 2.9 / 3.1 | [3 Dec](tools/ergo/README.md#measured-two-rtx-pro-6000-blackwell-max-q-the-model-on-a-raid-0-of-three-pcie-5-nvme-drives) |
 | **MacBook Pro M5 Max** (128 GB, Metal), internal SSD and two Thunderbolt NVMe drives | Chat, 65-token prompt, 47 output, from a cold start; 60 GiB of experts in memory | 4.1 | **2.40–2.41** | [3 Dec](tools/ergo/README.md#measured-macbook-pro-m5-max-128-gb) |
