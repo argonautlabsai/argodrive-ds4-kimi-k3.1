@@ -274,11 +274,14 @@ static uint8_t *g_stage;                                        /* the staging s
 static int g_n_stage;
 static int g_upload_whole;                                      /* DS4_ERGO_UPLOAD_WHOLE=1: an expert goes to its card when it is all read, not piece by piece */
 
-/* The second tier (--host-gib): slabs in page-locked host memory for experts that gave up their slab on a card. */
+/* The second tier (--host-gib): slabs in page-locked host memory for experts that gave up their slab on a card. A
+ * host slab is a card's slab (g_unit bytes): with the 2-bit variant an expert takes one, or an aligned pair (2 u,
+ * 2 u + 1) if it is larger, as on the cards; with the released model every expert takes one. */
 static uint8_t **g_host_chunk;                                  /* SLABS_PER_CHUNK host slabs to a piece */
 static int g_n_host;
-static int32_t g_host_of[N_LAYER][N_EXPERT];                    /* host slab + 1; 0: not there */
-static int32_t *g_host_owner;                                   /* layer * N_EXPERT + expert; -1: free */
+static int32_t g_host_of[N_LAYER][N_EXPERT];                    /* its first host slab + 1; 0: not there */
+static int32_t *g_host_owner;                                   /* layer * N_EXPERT + expert (on each slab of a pair); -1: free */
+static uint8_t *g_host_units;                                   /* of an entry's first slab: its slabs (1 or 2); of the second of two: 0; free: 1 */
 static uint64_t *g_host_tick, *g_host_claimed;                  /* the owner's last use; the tick at which the slab last changed hands */
 static uint64_t *g_host_wanted;                                 /* the tick of the list that asks for the slab's expert */
 static uint64_t g_host_hits, g_host_kept;
@@ -383,7 +386,7 @@ static uint8_t *slab_at(const card *c, int slab) {
 }
 
 static uint8_t *host_at(int slab) {
-    return g_host_chunk[slab / SLABS_PER_CHUNK] + (size_t)(slab % SLABS_PER_CHUNK) * EXPERT_BYTES;
+    return g_host_chunk[slab / SLABS_PER_CHUNK] + (size_t)(slab % SLABS_PER_CHUNK) * g_unit;
 }
 
 /* a job that is ready for its copy to the card that takes it, or with --tp-experts both to every card (g_rd.mu held) */
@@ -778,6 +781,71 @@ static float slab_score(const card *ci, int s) {
         : sqrtf((float)g_uses[ci->slab_owner[s] / N_EXPERT][ci->slab_owner[s] % N_EXPERT]) / (1.0f + age / (4.0f * (N_LAYER - 1)));
 }
 
+/* the worth of the host tier's entry whose first slab is s, by the rule of the cards' slabs */
+static float host_score(int s) {
+    const float age = (float)(g_tick - g_host_tick[s]);
+    return sqrtf((float)g_uses[g_host_owner[s] / N_EXPERT][g_host_owner[s] % N_EXPERT]) / (1.0f + age / (4.0f * (N_LAYER - 1)));
+}
+
+/* A place in the host tier for an expert of `units` slabs (an aligned pair for 2) worth `least`: the first place
+ * that is free, else the one whose entries are worth least (for a pair: the larger worth of the two), if that is
+ * less than `least`; never a slab that changed hands this tick, nor (unless DS4_ERGO_HOST_PROTECT=0) one whose entry
+ * the list being planned asks for. -1 if there is none. With every expert one slab this is the rule as it was. */
+static int host_place(int units, float least) {
+    int hs = -1, hs_any = -1, any_wanted = 0;
+    float hs_least = least, any_least = least;
+    for (int s = 0; s + units <= g_n_host && !g_cache_lru; s += units) {
+        float cost = -INFINITY;
+        int ok = 1, wanted = 0, free_all = 1;
+        for (int u = 0; u < units && ok; u++) {
+            const int su = s + u;
+            if (g_host_claimed[su] == g_tick) { ok = 0; break; }
+            if (g_host_owner[su] < 0) continue;
+            const int first = g_host_units[su] ? su : su - 1;
+            if (g_host_claimed[first] == g_tick) { ok = 0; break; }
+            free_all = 0;
+            wanted |= g_host_wanted[first] == g_tick;
+            const float score = host_score(first);
+            if (score > cost) cost = score;
+        }
+        if (!ok) continue;
+        if (free_all) { hs = hs_any = s; any_wanted = 0; break; }
+        if (cost < any_least) { any_least = cost; hs_any = s; any_wanted = wanted; }
+        /* an entry this list asks for and has not taken yet would be read again from the drive if it went */
+        if (wanted && g_host_protect) continue;
+        if (cost < hs_least) { hs_least = cost; hs = s; }
+    }
+    if (hs_any >= 0 && any_wanted) g_dx.host_victims++;
+    if (!g_host_protect) hs = hs_any;
+    return hs;
+}
+
+/* the entries in host slabs [hs, hs + units) give them up, and expert `owner` takes them */
+static void host_take(int hs, int units, int32_t owner) {
+    for (int u = 0; u < units; u++) {
+        const int su = hs + u;
+        if (g_host_owner[su] < 0) continue;
+        const int first = g_host_units[su] ? su : su - 1, n = g_host_units[first];
+        const int32_t o = g_host_owner[first];
+        g_host_of[o / N_EXPERT][o % N_EXPERT] = 0;
+        for (int k = 0; k < n; k++) { g_host_owner[first + k] = -1; g_host_units[first + k] = 1; }
+    }
+    for (int u = 0; u < units; u++) {
+        g_host_owner[hs + u] = owner;
+        g_host_units[hs + u] = u ? 0 : (uint8_t)units;
+        g_host_claimed[hs + u] = g_tick;
+    }
+    g_host_of[owner / N_EXPERT][owner % N_EXPERT] = hs + 1;
+}
+
+/* host slabs [hs, hs + units of its entry) are free from the next tick on (their bytes went to a card) */
+static void host_release(int hs) {
+    const int n = g_host_units[hs];
+    const int32_t o = g_host_owner[hs];
+    g_host_of[o / N_EXPERT][o % N_EXPERT] = 0;
+    for (int k = 0; k < n; k++) { g_host_owner[hs + k] = -1; g_host_units[hs + k] = 1; g_host_claimed[hs + k] = g_tick; }
+}
+
 /* The expert whose first slab is `slab` of card c gives it up (and its second, if it has two). The second tier:
  * it takes a free host slab, or that of the host slab's expert worth least by the same rule, if that one is worth
  * less than `least` (its own worth). A host slab changes hands once a tick. Returns the job that copies it to host
@@ -788,26 +856,11 @@ static int slab_free(card *c, int slab, float least, int *n_jobs) {
     int out = -1;
     g_slab_of[old / N_EXPERT][old % N_EXPERT] = 0;
     g_evictions++;
-    int hs = -1, hs_any = -1;
-    float hs_least = least, any_least = least;
-    for (int s = 0; s < g_n_host && !g_cache_lru; s++) {
-        if (g_host_claimed[s] == g_tick) continue;
-        if (g_host_owner[s] < 0) { hs = hs_any = s; break; }
-        const float age = (float)(g_tick - g_host_tick[s]);
-        const float score = sqrtf((float)g_uses[g_host_owner[s] / N_EXPERT][g_host_owner[s] % N_EXPERT]) / (1.0f + age / (4.0f * (N_LAYER - 1)));
-        if (score < any_least) { any_least = score; hs_any = s; }
-        /* an entry this list asks for and has not taken yet would be read again from the drive if it went */
-        if (g_host_wanted[s] == g_tick && g_host_protect) continue;
-        if (score < hs_least) { hs_least = score; hs = s; }
-    }
-    if (hs_any >= 0 && g_host_wanted[hs_any] == g_tick) g_dx.host_victims++;
-    if (!g_host_protect) hs = hs_any;
+    const int hu = g_x[old / N_EXPERT][old % N_EXPERT].units;
+    const int hs = host_place(hu, least);
     if (hs >= 0) {
-        if (g_host_owner[hs] >= 0) g_host_of[g_host_owner[hs] / N_EXPERT][g_host_owner[hs] % N_EXPERT] = 0;
-        g_host_owner[hs] = old;
-        g_host_of[old / N_EXPERT][old % N_EXPERT] = hs + 1;
-        g_host_tick[hs] = c->slab_tick[slab];
-        g_host_claimed[hs] = g_tick;
+        host_take(hs, hu, old);
+        for (int u = 0; u < hu; u++) g_host_tick[hs + u] = c->slab_tick[slab];
         g_host_kept++;
         job *d = &g_rd.jobs[out = (*n_jobs)++];
         d->c = c;
@@ -979,9 +1032,7 @@ static int experts_begin(const layer_w *L, int il, const int *pick, int n_pick, 
             j->kind = J_FROM_HOST;
             j->stage = hs;
             j->state = 1;
-            g_host_of[il][e] = 0;
-            g_host_owner[hs] = -1;
-            g_host_claimed[hs] = g_tick;                    /* free from the next tick on, when its bytes are on the card */
+            host_release(hs);                               /* free from the next tick on, when its bytes are on the card */
             g_host_hits++;
             g_hits++;
             continue;
@@ -1694,12 +1745,12 @@ static void pool_load(const model *m, const char *path) {
     }
     fclose(f);
     qsort(all, (size_t)n, sizeof(pool_entry), pool_most_used);
-    int taken[MAX_CARDS] = {0}, n_to[3] = {0, 0, 0};
+    int taken[MAX_CARDS] = {0}, n_to[3] = {0, 0, 0}, host_units = 0;
     for (int i = 0; i < n; i++) {
         const int set = g_tp ? 0 : (int)(g_card_of[all[i].il] - g_card);
         const int units = g_x[all[i].il][all[i].e].units;
         if (taken[set] + units <= experts_room(all[i].il)) { taken[set] += units; all[i].to = 1; }
-        else if (n_to[2] < g_n_host) all[i].to = 2;
+        else if (host_units + units <= g_n_host) { host_units += units; all[i].to = 2; }
         n_to[all[i].to]++;
     }
     const double t0 = now_s();
@@ -2854,18 +2905,20 @@ int main(int argc, char **argv) {
     g_stage = locked_alloc((size_t)g_n_stage * STAGE_BYTES);
     g_rd.free_stage = xmalloc((size_t)g_n_stage * sizeof(int));
     for (int i = 0; i < g_n_stage; i++) g_rd.free_stage[g_rd.n_free_stage++] = i;
-    g_n_host = (int)(host_gib * GIB / (double)EXPERT_BYTES);
+    g_n_host = (int)(host_gib * GIB / (double)g_unit);
+    if (g_q2) g_n_host &= ~1;                                       /* an even number: the last pair is whole */
     if (g_n_host) {
         const int n_chunks = (g_n_host + SLABS_PER_CHUNK - 1) / SLABS_PER_CHUNK;
         g_host_chunk = xmalloc((size_t)n_chunks * sizeof(uint8_t *));
         for (int i = 0; i < n_chunks; i++)
-            g_host_chunk[i] = locked_alloc((size_t)(i + 1 < n_chunks ? SLABS_PER_CHUNK : g_n_host - i * SLABS_PER_CHUNK) * EXPERT_BYTES);
+            g_host_chunk[i] = locked_alloc((size_t)(i + 1 < n_chunks ? SLABS_PER_CHUNK : g_n_host - i * SLABS_PER_CHUNK) * g_unit);
         g_host_owner = xmalloc((size_t)g_n_host * sizeof(int32_t));
         g_host_tick = calloc((size_t)g_n_host, sizeof(uint64_t));
         g_host_claimed = calloc((size_t)g_n_host, sizeof(uint64_t));
         g_host_wanted = calloc((size_t)g_n_host, sizeof(uint64_t));
-        if (!g_host_tick || !g_host_claimed) die("out of memory");
-        for (int i = 0; i < g_n_host; i++) g_host_owner[i] = -1;
+        g_host_units = xmalloc((size_t)g_n_host);
+        if (!g_host_tick || !g_host_claimed || !g_host_wanted) die("out of memory");
+        for (int i = 0; i < g_n_host; i++) { g_host_owner[i] = -1; g_host_units[i] = 1; }
     }
     for (int i = 0; i < g_n_cards; i++) {
         /* The engine takes all the memory that is free on its cards: it does not start beside another program. */
@@ -2937,7 +2990,8 @@ int main(int argc, char **argv) {
     }
     fprintf(stderr, "ds4-ergo: %d shards mapped and %d card%s ready in %.1f s; %.2f GiB of host memory page-locked", g_n_shards, g_n_cards,
             g_n_cards > 1 ? "s" : "", now_s() - t0, (double)g_locked / GIB);
-    if (g_n_host) fprintf(stderr, ", room in it for %d experts that fall out of the cards' memory (%.1f GiB)", g_n_host, (double)g_n_host * EXPERT_BYTES / GIB);
+    if (g_n_host && !g_q2) fprintf(stderr, ", room in it for %d experts that fall out of the cards' memory (%.1f GiB)", g_n_host, (double)g_n_host * g_unit / GIB);
+    if (g_n_host && g_q2) fprintf(stderr, ", room in it for %d slabs of experts that fall out of the cards' memory (%.1f GiB; a slab as on the cards)", g_n_host, (double)g_n_host * g_unit / GIB);
     fputc('\n', stderr);
 
     state st = {0};
@@ -3230,8 +3284,12 @@ int main(int argc, char **argv) {
     fprintf(stderr, "ds4-ergo: %d different experts used (%.1f GiB); %llu read from disk, %llu gave up their slab\n", distinct,
             distinct_bytes / GIB, (unsigned long long)g_misses, (unsigned long long)g_evictions);
     if (g_n_host)
-        fprintf(stderr, "ds4-ergo: host memory: %llu experts copied back to it from the cards, %llu came from it without a read\n",
-                (unsigned long long)g_host_kept, (unsigned long long)g_host_hits);
+    {
+        int entries = 0, used = 0;
+        for (int i = 0; i < g_n_host; i++) if (g_host_owner[i] >= 0) { used++; entries += g_host_units[i] != 0; }
+        fprintf(stderr, "ds4-ergo: host memory: %llu experts copied back to it from the cards, %llu came from it without a read; at the end it held %d experts in %d of its %d slabs\n",
+                (unsigned long long)g_host_kept, (unsigned long long)g_host_hits, entries, used, g_n_host);
+    }
     if (g_rd.read_s > 0) {
         if (getenv("DS4_ERGO_READ_STATS"))
             fprintf(stderr, "ds4-ergo: reads: %llu lists; a list's last expert was on its card %.2f ms after its last read; the readers were %.1f s in reads and %.1f s giving pieces to the cards; pieces of %zu KiB, a read of %d on the first drive\n",

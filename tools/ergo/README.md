@@ -287,13 +287,9 @@ as one card does. Memory: one card needs the 39 GiB, 1.25 GiB and room for at le
 needs 19.5 GiB a card and the same. The engine refuses a card on which another program holds more than 1.5 GiB unless
 `--share-cards`.
 
-**The host tier's cap.** `--host-gib` is at most 26 and the engine page-locks at most 30 GiB in all (the rule of the
-machine it was tested on). `DS4_ERGO_HOST_MAX_GIB=G` raises the cap to G (and the total to G + 4) on a machine that
-may lock more; without it nothing changes. On two RTX PRO 6000 with 83 GiB of host memory, 6 December: the 2-bit
-variant with the 8-bit spine and the drafter read 0.96 GiB a generated token with `--host-gib 52` against 1.22 with
-24 (1,566 host slabs against 722; 3,912 experts came from host memory without a read on the test chat's two passes,
-against 1,971). `ergo-copy-test` measures the link it uses: 52.9 GiB/s from page-locked memory to each card, 105.8
-to both at once.
+**The host tier.** `--host-gib` is at most 26 and the engine page-locks at most 30 GiB in all;
+`DS4_ERGO_HOST_MAX_GIB=G` raises the cap to G (and the total to G + 4) on a machine that may lock more. Its slabs are
+the cards' slabs: with the 2-bit variant a 2-bit expert takes one (18.75 MiB) and an MXFP4 expert an aligned pair.
 
 **The drafter.** `--draft` loads `Amazon-FMR/Ergo-dspark` (from `Ergo-dspark` beside the model's directory, or
 `--drafter FILE` for its `model.safetensors`; 5.9 GiB on the card with more room) and checks its 8 proposed tokens with the model in one pass.
@@ -515,6 +511,35 @@ them no further from the release than another order of additions does, and makes
 For the release, all of the spine costs what a change of the arithmetic's rounding costs this model (the same KL as
 another engine would show) for +6 to +17 %; the mixed spine costs about a quarter of the floor of any change of one
 expert (KL 0.010 against 0.041) for about half of that gain.
+
+### The fastest setting
+
+The 2-bit variant (the most used 20 % as released) with all of the spine in 8 bits, the drafter, a 52 GiB host tier
+and a second copy of the 2-bit expert files on a second drive. Two RTX PRO 6000 Blackwell Max-Q, 83 GiB of host
+memory, the model on a RAID 0 of three PCIe 5 NVMe drives and the copy on one PCIe 5 NVMe drive. The chat is the one
+of the tables above (each figure the mean of two runs; "repeat" is the same request again in the same process):
+
+| | Prefill: 65-token chat prompt (cold) | Prefill: 2,947-token prompt | Decode: the chat, cold / repeat | Decode: a 2,000-token reply |
+|---|---|---|---|---|
+| one card | 10.3 tok/s | 51.0 tok/s | 7.4 / 7.5 tok/s | - |
+| two cards (`--tp --tp-dense own`) | 10.4 tok/s | 74.5 tok/s | **14.9 / 18.7 tok/s** | **16.1 tok/s** |
+
+The 8-bit spine frees 9 GiB a card for experts; the host tier, now in the cards' 18.75 MiB slabs, holds about 2,400
+experts in 52 GiB; the second drive reads beside the first. What a generated token still waits for is the latency of
+each layer's few reads, not the drives' bandwidth. The output is the 2-bit variant's with the 8-bit spine: a labelled
+option, not the released model's results (above); every run gives the same tokens.
+
+```
+make ds4-ergo-cuda ergo-spine8
+M=gguf/Ergo-2bit-Argodrive
+./ergo-spine8 $M                                   # once: $M/ergo-spine-q8.bin, 20.6 GiB
+DS4_ERGO_HOST_MAX_GIB=56 ./ds4-ergo-cuda $M --tp --tp-dense own --spine q8 --draft --draft-n conf \
+    --drafter /path/to/Ergo-dspark/model.safetensors --host-gib 52 --mirror /second/drive/Ergo-2bit-Argodrive \
+    --ids "$IDS" --gen 2000
+```
+
+`--mirror` names a directory whose `experts/` holds a copy of the expert files; one card: `--gpu 0` in place of
+`--tp --tp-dense own`. With `--host-gib 52` the engine page-locks about 53 GiB, 56 with a 2,947-token prompt.
 
 ## Checks
 
@@ -954,8 +979,8 @@ model in brackets):
 A card's slabs hold 1.8 times as many 2-bit experts, and a 2-bit expert is read in 55 % of the time: the bytes read
 a generated token fall 2.1 to 4.6 times, and generation is 1.5 to 2.3 times as fast plainly, 2 to 2.6 times with the
 drafter. (`--draft-n conf` gives the model more drafts when its passes are cheaper; about 87 % of the drafts are
-kept in every row.) The host tier's slabs are still one size, 34 MiB: a 2-bit expert there leaves 45 % of its slab
-empty. The cards' time was about 1 s for the 47 tokens in every row. An earlier session with the 2-bit files on a
+kept in every row.) These figures were measured with host slabs of one size, 34 MiB, in which a 2-bit expert left
+45 % empty; the host tier's slabs are now the cards' (18.75 MiB, an MXFP4 expert an aligned pair). The cards' time was about 1 s for the 47 tokens in every row. An earlier session with the 2-bit files on a
 second drive of 5.6 GiB/s gave 7.72 / 5.89 / 5.13 tok/s cold for the three variants: what a token waits for is reads.
 
 A conversation's worth: one `--serve` process, the eight test chats (chat1, chat2, mix1-6) and then the same eight
