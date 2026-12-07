@@ -96,7 +96,7 @@ All runs, switches and older results: [DeepSeek README](tools/deepseek-v41/READM
 [DeepSeek V4.1 Flash at 111 tokens per second on two GPUs](https://argonautlabs.ai/research/deepseek-v41-two-gpus.html).
 
 **Qwen 4 (Qwen4-35B-A3B, llama.cpp's 37 GB Q4_K_M file, weights resident). `--exact`; the same output in every card
-mode and with every drafter.**
+mode and with every drafter (tested on RTX PRO 6000 and M5 Max).**
 
 | Hardware | Workload | Prefill tok/s | Decode tok/s | Date |
 |---|---|---|---|---|
