@@ -2970,6 +2970,32 @@ static bool ds4_gpu_qwen4_legacy_tuning(void) {
     return ds4_metal_device_name_uses_qwen_legacy_tuning(g_metal_device_name);
 }
 
+/* Qwen 4 (Qwen4-35B-A3B Q4_K_M) decode defaults measured on M1 Max (24-core GPU), 12 Dec 2026, every one giving
+ * the same output bytes: the specialized Q4_K expert-down rows, gate/up on one row per simdgroup in four-group
+ * threadgroups, the vector indexer scorer, the wide attention merge, BF16 GEMVs on one simdgroup and four/eight-row
+ * Q8 tiles (qwen4_rows4_shape). Greedy decode 34.2 -> 41.8 tok/s on a 3K code prompt. */
+static bool ds4_gpu_is_m1_max(void) {
+    return strcmp(g_metal_device_name, "Apple M1 Max") == 0;
+}
+
+/* Qwen 4 (2048 wide) Q8 projections and its vocabulary head on four-row tiles (kernel_mul_mv_q8_0_f32_nr4: the
+ * same K walk and reduction per row); M1 Max, 12 Dec 2026. DS4_QWEN4_Q8_ROWS4=0 keeps two-row tiles. */
+static bool qwen4_rows4_shape(uint64_t in_dim, uint64_t out_dim) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DS4_QWEN4_Q8_ROWS4"); on = !e || e[0] != '0'; }
+    return on && (out_dim % 8u) == 0 &&
+           ((in_dim == 2048u && (out_dim == 4096u || out_dim == 8192u || out_dim == 248320u)) ||
+            (in_dim == 4096u && out_dim == 2048u));
+}
+
+/* rows per threadgroup for qwen4_rows4_shape on M1 Max: eight for the vocabulary head (3.47 -> ~2.3 ms a token
+ * with the rest), four for the projections (eight is slower there). DS4_QWEN4_Q8_HEAD_ROWS / DS4_QWEN4_Q8_ROWS: 4 or 8 */
+static uint32_t qwen4_q8_rows(uint64_t out_dim) {
+    const bool head = out_dim > 65536u;
+    const char *e = getenv(head ? "DS4_QWEN4_Q8_HEAD_ROWS" : "DS4_QWEN4_Q8_ROWS");
+    return e ? (atoi(e) == 8 ? 8u : 4u) : head ? 8u : 4u;
+}
+
 /* M3 Ultra already has dedicated routed-expert geometry and specialization.
  * Keep that policy ahead of the M1-derived MoE choices. */
 static bool ds4_gpu_qwen4_legacy_moe_tuning(void) {
@@ -21522,12 +21548,13 @@ static int ds4_gpu_matmul_q8_0_legacy_tensor(
              * retain their existing dispatch. */
             const bool wide_qwen =
                 (in_dim == 2560u && (out_dim == 6144u || out_dim == 10240u || out_dim == 12288u)) ||
-                (in_dim == 6144u && out_dim == 2560u);
-            if (qwen_rows4 && !round_bf16 && wide_qwen && mv_dispatch.nsg == 4 &&
+                (in_dim == 6144u && out_dim == 2560u) || qwen4_rows4_shape(in_dim, out_dim);
+            if (qwen_rows4 && !round_bf16 && wide_qwen && (mv_dispatch.nsg == 4 || mv_dispatch.nsg == 8) &&
                 !ds4_gpu_tp_world_is_two() && ds4_gpu_qwen4_legacy_tuning()) {
-                mv_dispatch.function_name = "kernel_mul_mv_q8_0_f32_nr4";
-                mv_dispatch.nr0 = 4;
-                mv_dispatch.smem = 32u * 4u * sizeof(float);
+                const uint32_t nr = qwen4_rows4_shape(in_dim, out_dim) ? qwen4_q8_rows(out_dim) : 4u;
+                mv_dispatch.function_name = nr == 8u ? "kernel_mul_mv_q8_0_f32_nr8" : "kernel_mul_mv_q8_0_f32_nr4";
+                mv_dispatch.nr0 = (int32_t)nr;
+                mv_dispatch.smem = 32u * nr * sizeof(float);
             }
             mv_args.nr0 = mv_dispatch.nr0;
             const char *mv_fn = mv_dispatch.function_name;
@@ -53105,7 +53132,7 @@ static bool qwen4_moe_mv_specialize(uint32_t type) {
         ((type == 16u || type == 10u || type == 39u) &&
         (ds4_gpu_device_name_contains("M3 Ultra") || ds4_gpu_device_is_m5_apple_silicon())) ||
         (type == 39u && ds4_gpu_device_is_m5_or_m6_apple_silicon()) ||
-        ((type == 12u || type == 14u) && ds4_gpu_device_is_m5_apple_silicon());
+        ((type == 12u || type == 14u) && (ds4_gpu_device_is_m5_apple_silicon() || ds4_gpu_is_m1_max()));
 }
 
 static uint32_t qwen4_moe_mv_rows(uint32_t type) {
@@ -54036,7 +54063,7 @@ int ds4_gpu_qwen4_idx_score_tensor(
      * Other devices keep the scalar scorer. */
     const int vec_override = ds4_gpu_env_bool("DS4_QWEN4_IDX_SCORE_VEC");
     const bool vec = tile_max && n_idx_head * idx_dim <= 512u && (idx_dim & 3u) == 0u &&
-        (vec_override >= 0 ? vec_override != 0 : ds4_gpu_device_is_m5_or_m6_apple_silicon());
+        (vec_override >= 0 ? vec_override != 0 : ds4_gpu_device_is_m5_or_m6_apple_silicon() || ds4_gpu_is_m1_max());
     if (vec) {
         if (!qwen4_bind_tensor(&b[3], tile_max, (uint64_t)n_tokens * ((n_blocks + 7u) / 8u) * sizeof(uint32_t),
                                "indexer tile maxima")) return 0;
@@ -54064,7 +54091,8 @@ int ds4_gpu_qwen4_idx_select_tensor(
     /* Scalar/MM scorers do not populate tile maxima. An independent
      * scorer override must also disable their consumer. */
     const int vec_override = ds4_gpu_env_bool("DS4_QWEN4_IDX_SCORE_VEC");
-    const bool vec = vec_override >= 0 ? vec_override != 0 : ds4_gpu_device_is_m5_or_m6_apple_silicon();
+    const bool vec = vec_override >= 0 ? vec_override != 0 :
+        ds4_gpu_device_is_m5_or_m6_apple_silicon() || ds4_gpu_is_m1_max();
     const bool pre = tile_max && vec && n_tokens <= 2u && n_blocks > 8u * top_k &&
         (pre_override >= 0 ? pre_override != 0 : ds4_gpu_device_is_m5_or_m6_apple_silicon());
     if (pre) {
@@ -54177,7 +54205,7 @@ static int qwen4_attn_tensor_impl(
      * simdgroup merge. */
     const int wide_override = ds4_gpu_env_bool("DS4_QWEN4_ATTN_MERGE_WIDE");
     const bool wide = head_dim >= 128u &&
-        (wide_override >= 0 ? wide_override != 0 : ds4_gpu_device_is_m5_or_m6_apple_silicon());
+        (wide_override >= 0 ? wide_override != 0 : ds4_gpu_device_is_m5_or_m6_apple_silicon() || ds4_gpu_is_m1_max());
     if (wide) {
         return qwen4_dispatch(head_dim == 256u ? QWEN4_K_ATTN_MERGE_WIDE_NPT8 : QWEN4_K_ATTN_MERGE_WIDE_NPT4,
                               &args, sizeof(args), mb, 3,
@@ -54472,14 +54500,15 @@ int ds4_gpu_qwen4_moe_mid_tensor(
      * the two-row MTP passes with four. */
     const bool m5_m6_single = q4k && (n_tokens <= 2u || (n_tokens == 3u && g_qwen4_verify_rows_exact)) &&
         ds4_gpu_device_is_m5_or_m6_apple_silicon();
-    const uint32_t default_nr = (m3_ultra && n_tokens <= 2u) || m5_m6_single ? 1u : 2u;
+    const bool m1_max_single = q4k && n_tokens <= 2u && ds4_gpu_is_m1_max();
+    const uint32_t default_nr = (m3_ultra && n_tokens <= 2u) || m5_m6_single || m1_max_single ? 1u : 2u;
     const bool specialize = !q4k && qwen4_moe_mv_specialize(weight_type);
     const uint64_t nr_env = q4k ?
         ds4_gpu_env_u64("DS4_QWEN4_Q4K_MID_NR", default_nr, 1u, UINT64_MAX) :
         (specialize ? qwen4_moe_mv_rows(weight_type) : 2u);
     const uint32_t nr = nr_env >= 1u && nr_env <= (q4k ? 2u : 4u) ? (uint32_t)nr_env : default_nr;
     /* NR2 without an NSG override restores the former ordered dispatch. */
-    const uint32_t default_nsg = nr != 1u ? 2u : m3_ultra ? 8u : m5_m6_single ? 4u : 2u;
+    const uint32_t default_nsg = nr != 1u ? 2u : m3_ultra ? 8u : m5_m6_single || m1_max_single ? 4u : 2u;
     const uint32_t nsg = q4k ?
         (uint32_t)ds4_gpu_env_u64("DS4_QWEN4_Q4K_MID_NSG", default_nsg, 1u, 8u) :
         (specialize ? qwen4_moe_mv_groups(weight_type) : 4u);
@@ -55915,7 +55944,7 @@ int ds4_gpu_qwen4_multi_gemv_tensor(
     static int bf16_gemv = -1, bf16_nsg = 0;
     if (bf16_gemv < 0) {
         bf16_gemv = ds4_gpu_env_bool("DS4_QWEN4_BF16_GEMV") != 0;
-        bf16_nsg = (int)ds4_gpu_env_u64("DS4_QWEN4_BF16_GEMV_NSG", 2u, 1u, 8u);
+        bf16_nsg = (int)ds4_gpu_env_u64("DS4_QWEN4_BF16_GEMV_NSG", ds4_gpu_is_m1_max() ? 1u : 2u, 1u, 8u);
     }
     /* Q6_K rows only: one row per simdgroup, code bytes read as words (kernel_qwen4_gemv_q6k).
      * DS4_QWEN4_Q6K_GEMV=0 keeps the generic kernel; DS4_QWEN4_Q6K_GEMV_NSG: simdgroups per threadgroup. */

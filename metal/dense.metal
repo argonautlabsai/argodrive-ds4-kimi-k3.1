@@ -874,6 +874,21 @@ kernel void kernel_mul_mv_q8_0_f32_nr4(
     kernel_mul_mv_q8_0_f32_plain_impl<4, constant ds4_metal_args_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
+// Eight output rows on the same plain K walk and reduction (see the four-row variant above); needs
+// 8*32*sizeof(float) scratch and complete eight-row tiles.
+[[host_name("kernel_mul_mv_q8_0_f32_nr8")]]
+kernel void kernel_mul_mv_q8_0_f32_nr8(
+        constant ds4_metal_args_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    kernel_mul_mv_q8_0_f32_plain_impl<8, constant ds4_metal_args_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+}
+
 [[host_name("kernel_mul_mv_q8_0_f32_bf16")]]
 kernel void kernel_mul_mv_q8_0_f32_bf16(
         constant ds4_metal_args_mul_mv & args,

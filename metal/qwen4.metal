@@ -3681,6 +3681,40 @@ kernel void kernel_qwen4_moe_down(
     const uint expert = shared ? 0u : (uint)selected[(uint64_t)tok * args.n_slots + slot];
     device const char *db = shared ? sh_down : qwen4_expert_base(down_base, expert, args.expert_bytes);
     device const float *m = mid + pair * args.in_dim;
+    if (type == 12u && nr <= 4u) {
+        /* q4_K rows side by side: qwen4_row_dot's lane mapping, block order and expression for every row, the
+         * stores after all rows' loads (a store between rows keeps the next row's loads behind it) */
+        const uint nb = dim / 256;
+        const uint group = tiisg / 4, l = (tiisg % 4) * 8;
+        const uint shift = (group & 1u) * 4u;
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint ib = 0; ib < nb; ib++) {
+            device const float *yp = m + ib * 256 + group * 32 + l;
+            float y[8];
+            for (uint i = 0; i < 8; i++) y[i] = yp[i];   /* once per block for all the rows */
+            for (uint k = 0; k < 4u; k++) {
+                if (k >= nr || row0 + k >= args.out_rows) break;
+                device const uchar *blk = (device const uchar *)(db + (uint64_t)(row0 + k) * row_bytes + (uint64_t)ib * 144);
+                const float d = (float)(*(device const half *)blk);
+                const float dmin = (float)(*(device const half *)(blk + 2));
+                device const uchar *sc = blk + 4;
+                uint s, mn;
+                if (group < 4) { s = sc[group] & 63u; mn = sc[group + 4] & 63u; }
+                else { s = (sc[group + 4] & 0xFu) | ((sc[group - 4] & 0xC0u) >> 2); mn = (sc[group + 4] >> 4) | ((sc[group] & 0xC0u) >> 2); }
+                const float ds = d * (float)s, dm = dmin * (float)mn;
+                device const uchar *qs = blk + 16 + (group >> 1) * 32 + l;
+                float a = acc[k];
+                for (uint i = 0; i < 8; i++) a += (ds * (float)((qs[i] >> shift) & 0xFu) - dm) * y[i];
+                acc[k] = a;
+            }
+        }
+        for (uint k = 0; k < 4u; k++) {
+            if (k >= nr || row0 + k >= args.out_rows) break;
+            const float v = simd_sum(acc[k]);
+            if (tiisg == 0) part[pair * args.out_rows + row0 + k] = v;
+        }
+        return;
+    }
     for (uint r = row0; r < row0 + nr && r < args.out_rows; r++) {
         const float v = qwen4_row_dot(db + (uint64_t)r * row_bytes, m, type, dim, tiisg);
         if (tiisg == 0) part[pair * args.out_rows + r] = v;
