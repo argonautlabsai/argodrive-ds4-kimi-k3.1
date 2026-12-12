@@ -415,6 +415,61 @@ kernel void kernel_qwen4_hc_gate_mix_f16_reuse(
 /* kernel_qwen4_hc_gate_mix_f16_reuse for BF16 rows (llama.cpp's Qwen 4 files): x and sigmoid(x) of the low-rank
  * inputs once per threadgroup instead of once per (stream, row) term, the plain kernel's lane map and its
  * (x * w) * sigmoid(x) term added without contraction, as the F16 kernels pin it. */
+/* Q8_0 rows of the gate/mix with x = lo/hc and sigmoid(x) once per threadgroup, and each row's 8 blocks (scale and
+ * the lane's 4 codes of each) loaded before the sum. Every row keeps the plain kernel's lane walk r = lane, lane+8, ...
+ * and its reductions; on M1 Max the plain kernel<qwen4_w_q8> compiles to acc + ((d*q)*x)*sigmoid(x), unfused, which
+ * is pinned here, so the two agree bit for bit (rank 256). */
+kernel void kernel_qwen4_hc_gate_mix_q8_reuse(
+        constant ds4_metal_args_qwen4_hc_gate_mix & args,
+        device const float *xn,
+        device const float *lo,
+        device const char  *w_up,
+        device float       *mixed,
+        threadgroup float2 *act [[threadgroup(0)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint hc = args.n_hc, E = args.n_embd, rank = args.n_rank;
+    const uint d = tgpig.x * (ntg.x / 32) + sgitg;
+    const uint tok = tgpig.y;
+    if (tok >= args.n_tokens) return;
+    device const float *l = lo + (uint64_t)tok * rank;
+    for (uint r = tid; r < rank; r += ntg.x) {
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+        const float x = l[r] / (float)hc;
+        act[r] = float2(x, qwen4_sigmoid(x));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d >= E) return;
+    const uint s = tiisg / 8, lane = tiisg % 8;
+    device const char *wr = w_up + (uint64_t)(s * E + d) * 8u * 34u;
+    float dq[8], q[32];
+    for (uint b = 0; b < 8u; b++) {
+        device const char *p = wr + b * 34u;
+        dq[b] = (float)(*(device const half *)p);
+        for (uint j = 0; j < 4; j++) q[b * 4 + j] = (float)p[2 + lane + 8u * j];
+    }
+    float acc = 0.0f;
+    for (uint b = 0; b < 8u; b++) {
+        for (uint j = 0; j < 4; j++) {
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+            const float2 a = act[b * 32u + lane + 8u * j];
+            acc = acc + (((dq[b] * q[b * 4 + j]) * a.x) * a.y);
+        }
+    }
+    acc += simd_shuffle_xor(acc, 1);
+    acc += simd_shuffle_xor(acc, 2);
+    acc += simd_shuffle_xor(acc, 4);
+    float g = qwen4_sigmoid(acc) * xn[(uint64_t)tok * E * hc + s * E + d];
+    g += simd_shuffle_xor(g, 8);
+    g += simd_shuffle_xor(g, 16);
+    if (tiisg == 0) mixed[(uint64_t)tok * E + d] = g / (float)hc;
+}
+
 kernel void kernel_qwen4_hc_gate_mix_bf16_reuse(
         constant ds4_metal_args_qwen4_hc_gate_mix & args,
         device const float *xn,

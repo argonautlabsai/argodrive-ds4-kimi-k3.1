@@ -52881,6 +52881,7 @@ enum {
     QWEN4_K_HC_GATE_MIX_PAIR_BF16,
     QWEN4_K_GEMV_BF16,             /* Mac decode tuning (4 Dec 2026) */
     QWEN4_K_HC_GATE_MIX_BF16_REUSE,
+    QWEN4_K_HC_GATE_MIX_Q8_REUSE,
     QWEN4_K_GEMV_Q6K,
     QWEN4_K_GEMV_Q6K_T2,
     QWEN4_K_GEMV_Q6K_T4,
@@ -53023,6 +53024,7 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_hc_gate_mix_pair_bf16",
     "kernel_qwen4_gemv_bf16",
     "kernel_qwen4_hc_gate_mix_bf16_reuse",
+    "kernel_qwen4_hc_gate_mix_q8_reuse",
     "kernel_qwen4_gemv_q6k",
     "kernel_qwen4_gemv_q6k_t2",
     "kernel_qwen4_gemv_q6k_t4",
@@ -53452,6 +53454,21 @@ int ds4_gpu_qwen4_hc_gate_mix_tensor(
     if (!pair && weight_type == 30u && bf16_reuse) {
         const uint32_t nsg = (uint32_t)bf16_reuse_nsg;
         return qwen4_dispatch(QWEN4_K_HC_GATE_MIX_BF16_REUSE, &args, sizeof(args), b, 4,
+                              MTLSizeMake((n_embd + nsg - 1u) / nsg, n_tokens, 1), MTLSizeMake(nsg * 32u, 1, 1),
+                              (NSUInteger)n_rank * 2u * sizeof(float));
+    }
+    /* Q8 rows: x and sigmoid(x) once per threadgroup, the row's blocks loaded ahead (kernel_qwen4_hc_gate_mix_q8_reuse,
+     * the plain kernel's rounding as M1 Max compiles it, so on by default there only). DS4_QWEN4_HC_MIX_Q8_REUSE=0/1
+     * forces it off/on; _NSG: rows per threadgroup. */
+    static int q8_reuse = -2, q8_reuse_nsg = 8;
+    if (q8_reuse == -2) {
+        q8_reuse = ds4_gpu_env_bool("DS4_QWEN4_HC_MIX_Q8_REUSE");
+        if (q8_reuse < 0) q8_reuse = ds4_gpu_is_m1_max();
+        q8_reuse_nsg = (int)ds4_gpu_env_u64("DS4_QWEN4_HC_MIX_Q8_REUSE_NSG", 8u, 1u, 32u);
+    }
+    if (!pair && weight_type == 8u && q8_reuse > 0 && n_rank == 256u) {
+        const uint32_t nsg = (uint32_t)q8_reuse_nsg;
+        return qwen4_dispatch(QWEN4_K_HC_GATE_MIX_Q8_REUSE, &args, sizeof(args), b, 4,
                               MTLSizeMake((n_embd + nsg - 1u) / nsg, n_tokens, 1), MTLSizeMake(nsg * 32u, 1, 1),
                               (NSUInteger)n_rank * 2u * sizeof(float));
     }
