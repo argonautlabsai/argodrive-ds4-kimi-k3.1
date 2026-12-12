@@ -177,6 +177,10 @@ def main() -> None:
     n_layer = int(main_r.kv["qwen4exp.block_count"])
     if NGRAM not in main_r.tensors:
         sys.exit("the model has no n-gram table")
+    if main_r.tensors[NGRAM][0] not in (T_BF16, T_Q5_0, 24):   # the n-gram rows the engine reads: BF16, Q5_0, 8-bit rows
+        sys.exit(f"the model's n-gram table is GGUF type {main_r.tensors[NGRAM][0]}, which the engine does not read "
+                 "(BF16, Q5_0 or 8-bit rows); make a BF16 one from the original weights with "
+                 "gguf-tools/qwen4_native_ngrams.py first (tools/qwen4/README.md, 'Getting the model ready')")
     plan = plan_file(main_r, args.model, None, {NGRAM})
     kv = {k: (main_r.kv_types[k], v) for k, v in main_r.kv.items()}
     mtp_r = None

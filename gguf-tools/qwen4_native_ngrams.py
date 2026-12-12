@@ -142,7 +142,7 @@ def copy_hash(src, dst, size):
     return digest.hexdigest()
 
 
-def repack(template, source, output, revision):
+def repack(template, source, output, revision, repository='Qwen/Qwen3.8-Flash-Next'):
     if not re.fullmatch('[0-9a-f]{40}', revision):
         raise ValueError('Source revision must be an immutable 40-character commit SHA')
     pending = Path(str(output) + '.incomplete')
@@ -166,7 +166,7 @@ def repack(template, source, output, revision):
                 native.f.close()
         metadata = {k: (model.kv_types[k], v) for k, v in model.kv.items()}
         metadata['ds4.qwen4.ngram.source_revision'] = (8, revision)
-        metadata['ds4.qwen4.ngram.source_repository'] = (8, 'Qwen/Qwen3.8-Flash-Next')
+        metadata['ds4.qwen4.ngram.source_repository'] = (8, repository)
         alignment = model.kv.get('general.alignment', 32)
         if alignment < 1 or alignment & (alignment - 1):
             raise ValueError('Invalid GGUF alignment')
@@ -248,9 +248,12 @@ def main():
                         help='original HF checkpoint directory or a verified native n-gram GGUF')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--source-revision', required=True)
+    parser.add_argument('--source-repository', default='Qwen/Qwen3.8-Flash-Next',
+                        help='the Hugging Face repository of --source, written to the metadata '
+                             '(Qwen/Qwen4-35B-A3B for Qwen 4)')
     args = parser.parse_args()
     try:
-        repack(args.model, args.source, args.output, args.source_revision)
+        repack(args.model, args.source, args.output, args.source_revision, args.source_repository)
     except (OSError, ValueError, KeyError) as error:
         parser.exit(1, str(error)+'\n')
 

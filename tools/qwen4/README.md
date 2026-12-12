@@ -7,17 +7,37 @@ prediction (MTP) block and a 1M-token context. It is the architecture of Qwen3.8
 widths, so it runs on the same DS4 path: the [Qwen3.8 README](../qwen38/README.md) describes the engine, the two-card
 modes and the drafters, and this page what is new for Qwen 4 and what was measured.
 
-We run llama.cpp's 4-bit file, [ggml-org/Qwen4-35B-A3B-GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF)
-`Qwen4-35B-A3B-Q4_K_M.gguf` (36.0 GB) with its MTP file `mtp-Qwen4-35B-A3B-Q4_K_M.gguf` (1.29 GB), revision
-`13973011`. Its values are the reference: nothing is re-quantized.
+We run llama.cpp's 4-bit file from [ggml-org/Qwen4-35B-A3B-GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF).
+Its values are the reference: nothing is re-quantized.
 
 ## Getting the model ready
 
+**ggml-org replaced its files on 7 December** (revision `a13293c9`): the Q4_K_M model now comes in three parts, the
+MTP block only in Q4_0, Q8_0 or BF16, and the n-gram table is stored in IQ4_NL, which the engine does not read
+(`qwen4_gguf_repack.py` now says so instead of stopping with `KeyError: 20`). So take the n-gram table from Qwen's
+original BF16 weights. These steps were reported and tested on an Apple M1 Max in
+[Discussion #10](https://github.com/argonautlabsai/argodrive-ds4-kimi-k3.1/discussions/10):
+
 ```sh
-hf download ggml-org/Qwen4-35B-A3B-GGUF Qwen4-35B-A3B-Q4_K_M.gguf mtp-Qwen4-35B-A3B-Q4_K_M.gguf --local-dir qwen4
-python3 gguf-tools/qwen4_gguf_repack.py --model qwen4/Qwen4-35B-A3B-Q4_K_M.gguf \
-    --mtp qwen4/mtp-Qwen4-35B-A3B-Q4_K_M.gguf --out qwen4/Qwen4-35B-A3B-Q4_K_M-ds4.gguf --bf16 keep
+hf download ggml-org/Qwen4-35B-A3B-GGUF Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf \
+    Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf mtp-Qwen4-35B-A3B-Q8_0.gguf --local-dir qwen4
+llama-gguf-split --merge qwen4/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf qwen4/Qwen4-35B-A3B-Q4_K_M.gguf
+# the n-gram rows in BF16: shards 1-11 and 33 of Qwen/Qwen4-35B-A3B and its index (about 13 GB)
+hf download Qwen/Qwen4-35B-A3B --revision c93e56b88723044caa5fb44d752795e41f7a0cc8 --local-dir qwen4/hf-src \
+    --include "model.safetensors.index.json" "model-0000[1-9]-of-00033.safetensors" "model-0001[01]-of-00033.safetensors" \
+    "model-00033-of-00033.safetensors"
+python3 gguf-tools/qwen4_native_ngrams.py --model qwen4/Qwen4-35B-A3B-Q4_K_M.gguf --source qwen4/hf-src \
+    --output qwen4/Qwen4-35B-A3B-Q4_K_M-bf16ngram.gguf --source-revision c93e56b88723044caa5fb44d752795e41f7a0cc8 \
+    --source-repository Qwen/Qwen4-35B-A3B
+python3 gguf-tools/qwen4_gguf_repack.py --model qwen4/Qwen4-35B-A3B-Q4_K_M-bf16ngram.gguf \
+    --mtp qwen4/mtp-Qwen4-35B-A3B-Q8_0.gguf --out qwen4/Qwen4-35B-A3B-Q4_K_M-ds4.gguf --bf16 keep
 ```
+
+The result is a 63.3 GB file (the n-gram table in BF16 is the larger part; the engine reads its rows from the drive).
+The figures on this page were measured with ggml-org's earlier single file, `Qwen4-35B-A3B-Q4_K_M.gguf` (36.0 GB, its
+n-gram table in Q5_0, which the engine reads as it is) with `mtp-Qwen4-35B-A3B-Q4_K_M.gguf` (1.29 GB), revision
+`13973011`, which ggml-org no longer serves. With today's files the n-gram rows are Qwen's own BF16 values and the MTP
+block is Q8_0, so speeds may differ a little; `--exact` still gives plain decoding's output for the file you run.
 
 `qwen4_gguf_repack.py` changes the layout, not the numbers: every quantized tensor is copied byte for byte,
 llama.cpp's merged projections (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`) are split back into their
