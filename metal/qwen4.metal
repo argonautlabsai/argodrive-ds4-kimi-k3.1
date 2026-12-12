@@ -3408,6 +3408,27 @@ QWEN4_MOE_MID_IQ2_INSTANCE(1, "kernel_qwen4_moe_mid_iq2_nr1")
  * and accumulation order.  Each lane still visits every block in order and
  * adds its eight elements individually; only independent rows/projections
  * are interleaved.  NR output rows per SIMD group. */
+/* One lane's share of a q4_K block (qwen4_row_dot's lane mapping: group = lane/4, codes l..l+7): the group's scale
+ * and min, decoded without a branch on the lane (both halves of a simdgroup would run both arms), and its eight code
+ * bytes as one word pair. Both are exact floats (an 11-bit half times a 6-bit integer), and so is ds*q, so
+ * fma(fma(ds, q, -dm), y, acc) rounds as the byte-wise loops' contracted form, bit for bit. */
+static inline uint2 qwen4_q4k_lane(device const uchar *blk, uint group, uint l, thread float &ds, thread float &dm) {
+    const half2 dd = *(device const half2 *)blk;
+    const uint j = group & 3u;
+    const bool hi = group >= 4u;
+    const uint a = blk[4 + j], b = blk[8 + j], c = blk[12 + j];
+    const uint s = (hi ? (c & 0xFu) | ((a & 0xC0u) >> 2) : a & 63u);
+    const uint mn = (hi ? (c >> 4) | ((b & 0xC0u) >> 2) : b & 63u);
+    ds = (float)dd.x * (float)s;
+    dm = (float)dd.y * (float)mn;
+    return *(device const uint2 *)(blk + 16 + (group >> 1) * 32 + l);
+}
+
+/* code i (0..7) of a lane's word pair, at nibble `shift` of its byte */
+static inline float qwen4_q4k_code(uint2 q, uint i, uint shift) {
+    return (float)extract_bits(i < 4u ? q.x : q.y, (i & 3u) * 8u + shift, 4u);
+}
+
 template <uint NR>
 kernel void kernel_qwen4_moe_mid_q4k(
         constant ds4_metal_args_qwen4_moe & args,
@@ -3462,33 +3483,12 @@ kernel void kernel_qwen4_moe_mid_q4k(
         const float y[8] = {y0.x, y0.y, y0.z, y0.w, y1.x, y1.y, y1.z, y1.w};
         for (uint r = 0; r < NR && row0 + r < args.out_rows; r++) {
             const uint64_t off = (uint64_t)(row0 + r) * args.row_bytes + (uint64_t)ib * 144;
-            device const uchar *bg = (device const uchar *)(gb + off);
-            device const uchar *bu = (device const uchar *)(ub + off);
-            const packed_half2 scales_g = *(device const packed_half2 *)bg;
-            const packed_half2 scales_u = *(device const packed_half2 *)bu;
-            const float dg = (float)scales_g.x, dmg = (float)scales_g.y;
-            const float du = (float)scales_u.x, dmu = (float)scales_u.y;
-            device const uchar *scg = bg + 4;
-            device const uchar *scu = bu + 4;
-            uint sg, mg, su, mu;
-            if (group < 4) {
-                sg = scg[group] & 63u; mg = scg[group + 4] & 63u;
-                su = scu[group] & 63u; mu = scu[group + 4] & 63u;
-            } else {
-                sg = (scg[group + 4] & 0xFu) | ((scg[group - 4] & 0xC0u) >> 2);
-                mg = (scg[group + 4] >> 4) | ((scg[group] & 0xC0u) >> 2);
-                su = (scu[group + 4] & 0xFu) | ((scu[group - 4] & 0xC0u) >> 2);
-                mu = (scu[group + 4] >> 4) | ((scu[group] & 0xC0u) >> 2);
-            }
-            const float dsg = dg * (float)sg, dmin_g = dmg * (float)mg;
-            const float dsu = du * (float)su, dmin_u = dmu * (float)mu;
-            /* Packed code loads change fast-math contraction on M1 Max.
-             * Keep scalar bytes to match the original dot bit for bit. */
-            device const uchar *qg = bg + 16 + (group >> 1) * 32 + l;
-            device const uchar *qu = bu + 16 + (group >> 1) * 32 + l;
+            float dsg, dmin_g, dsu, dmin_u;
+            const uint2 qg = qwen4_q4k_lane((device const uchar *)(gb + off), group, l, dsg, dmin_g);
+            const uint2 qu = qwen4_q4k_lane((device const uchar *)(ub + off), group, l, dsu, dmin_u);
             for (uint i = 0; i < 8; i++) {
-                sumg[r] += (dsg * (float)((qg[i] >> shift) & 0xFu) - dmin_g) * y[i];
-                sumu[r] += (dsu * (float)((qu[i] >> shift) & 0xFu) - dmin_u) * y[i];
+                sumg[r] = fma(fma(dsg, qwen4_q4k_code(qg, i, shift), -dmin_g), y[i], sumg[r]);
+                sumu[r] = fma(fma(dsu, qwen4_q4k_code(qu, i, shift), -dmin_u), y[i], sumu[r]);
             }
         }
     }
@@ -3694,17 +3694,11 @@ kernel void kernel_qwen4_moe_down(
             for (uint i = 0; i < 8; i++) y[i] = yp[i];   /* once per block for all the rows */
             for (uint k = 0; k < 4u; k++) {
                 if (k >= nr || row0 + k >= args.out_rows) break;
-                device const uchar *blk = (device const uchar *)(db + (uint64_t)(row0 + k) * row_bytes + (uint64_t)ib * 144);
-                const float d = (float)(*(device const half *)blk);
-                const float dmin = (float)(*(device const half *)(blk + 2));
-                device const uchar *sc = blk + 4;
-                uint s, mn;
-                if (group < 4) { s = sc[group] & 63u; mn = sc[group + 4] & 63u; }
-                else { s = (sc[group + 4] & 0xFu) | ((sc[group - 4] & 0xC0u) >> 2); mn = (sc[group + 4] >> 4) | ((sc[group] & 0xC0u) >> 2); }
-                const float ds = d * (float)s, dm = dmin * (float)mn;
-                device const uchar *qs = blk + 16 + (group >> 1) * 32 + l;
+                float ds, dm;
+                const uint2 q = qwen4_q4k_lane((device const uchar *)(db + (uint64_t)(row0 + k) * row_bytes + (uint64_t)ib * 144),
+                                               group, l, ds, dm);
                 float a = acc[k];
-                for (uint i = 0; i < 8; i++) a += (ds * (float)((qs[i] >> shift) & 0xFu) - dm) * y[i];
+                for (uint i = 0; i < 8; i++) a = fma(fma(ds, qwen4_q4k_code(q, i, shift), -dm), y[i], a);
                 acc[k] = a;
             }
         }

@@ -54500,7 +54500,7 @@ int ds4_gpu_qwen4_moe_mid_tensor(
      * the two-row MTP passes with four. */
     const bool m5_m6_single = q4k && (n_tokens <= 2u || (n_tokens == 3u && g_qwen4_verify_rows_exact)) &&
         ds4_gpu_device_is_m5_or_m6_apple_silicon();
-    const bool m1_max_single = q4k && n_tokens <= 2u && ds4_gpu_is_m1_max();
+    const bool m1_max_single = q4k && n_tokens <= 3u && ds4_gpu_is_m1_max();
     const uint32_t default_nr = (m3_ultra && n_tokens <= 2u) || m5_m6_single || m1_max_single ? 1u : 2u;
     const bool specialize = !q4k && qwen4_moe_mv_specialize(weight_type);
     const uint64_t nr_env = q4k ?
