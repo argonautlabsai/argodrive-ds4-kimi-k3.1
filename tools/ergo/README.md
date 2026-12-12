@@ -96,7 +96,8 @@ python3 tools/ergo/ergo_tok.py $M decode "$(cat out.ids)"
 `ds4-ergo` options: `--gen N`, `--experts-gib G` (memory for experts; by default the machine's memory less 72 GiB, 56 at most), `--repeat N` (the same run N
 times; from the second pass its experts are in memory), `--mirror DIR` (another copy of the shards on another drive, up to three
 of them), `--routes FILE`, `--stream`, `--serve` with `--ctx N` (below), `--dump PREFIX`, `--check PREFIX` (compare the stream
-after every layer with a reference run's dump). `ergo-ref` options: `--gen N`, `--score` (how the model rated each prompt
+after every layer with a reference run's dump), `--spine q8` (NOT exact, off by default:
+[an 8-bit spine](#an-8-bit-spine-optional-not-exact)). `ergo-ref` options: `--gen N`, `--score` (how the model rated each prompt
 token's successor), `--dump PREFIX`.
 
 The first run of `ds4-ergo` writes `ergo-transposed.bin` (16 GiB, once, about a minute) next to the model: the
@@ -511,6 +512,38 @@ them no further from the release than another order of additions does, and makes
 For the release, all of the spine costs what a change of the arithmetic's rounding costs this model (the same KL as
 another engine would show) for +6 to +17 %; the mixed spine costs about a quarter of the floor of any change of one
 expert (KL 0.010 against 0.041) for about half of that gain.
+
+**On Apple Metal** (6 December). `ds4-ergo` takes the same option and the same file; `ergo-spine8` now builds on
+macOS too (uncached reads with `F_NOCACHE`, as macOS has no `O_DIRECT`):
+
+```
+make ergo-spine8 ds4-ergo
+./ergo-spine8 $M [--out FILE] [--keep LIST]     # once: MODEL_DIR/ergo-spine-q8.bin by default, 20.6 GiB
+./ds4-ergo $M --spine q8 [--spine-file FILE] [--spine-keep LIST] [--spine-use LIST] --ids "$IDS" --gen 64
+```
+
+- A labelled option, NOT exact and off by default, as on the cards: without it every result is the released
+  model's, to the bit.
+- The products: `ds4_ergo_q8_metal.h`, in the order `ds4_ergo_q8.h` documents (a simdgroup a row, lane l the blocks
+  32 c + l, explicit fma, the lane sums as the documented tree). `make ergo-q8-metal-test` compares every result,
+  one vector and 1 to 8 at once, three flag settings, the spine's shapes, with `q8_row()` on the CPU: all 8.3
+  million equal to the bit on the M5 Max. The CUDA kernels give the same bits (`make ergo-q8-test`), so the quality
+  figures above apply.
+- Memory: 20.8 GiB of weights are kept in memory instead of 39.0. The default `--experts-gib` grows by the 18.2 GiB
+  that frees; the pool of the 2-bit variant's slabs may now pass 75 GiB.
+
+Measured on the M5 Max (128 GB): the 2-bit variant, the test chat (65-token prompt, 47 generated), the internal SSD
+and a copy of the expert files on one NVMe drive (`--mirror`), a fresh process and then the same request again:
+
+| | Experts in memory | Decode, cold | Decode, repeat | GiB read a generated token (cold) |
+|---|---|---|---|---|
+| spine as released | 60 GiB | 2.71 tok/s | 2.83 tok/s | 4.26 |
+| `--spine q8` | 78 GiB | **3.32 tok/s (+23 %)** | **3.50 tok/s (+24 %)** | 3.63 |
+
+The 18 GiB the spine frees went to the experts (`--experts-gib 60` against 78). Of the 3.2 s the cold run saved
+on its 47 tokens, 1.8 s were reads and 1.4 s the GPU (3.8 s -> 2.4 s). Without the option the run prints the
+variant's stream hash (7a7e013d5e9cd992); with it the hash is d34ebf3be484466b in every run, and the reply parts
+from the released spine's after 7 tokens.
 
 ### The fastest setting
 

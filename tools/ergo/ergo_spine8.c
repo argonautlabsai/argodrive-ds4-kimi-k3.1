@@ -107,8 +107,13 @@ int main(int argc, char **argv) {
     load_model(&m);
     g_fd = xmalloc((size_t)g_n_shards * sizeof(int));
     for (int i = 0; i < g_n_shards; i++) {
+#ifdef __APPLE__
+        g_fd[i] = open(g_shards[i].path, O_RDONLY);            /* macOS has no O_DIRECT: F_NOCACHE is its uncached read */
+        if (g_fd[i] >= 0) fcntl(g_fd[i], F_NOCACHE, 1);
+#else
         g_fd[i] = open(g_shards[i].path, O_RDONLY | O_DIRECT);
         if (g_fd[i] < 0) g_fd[i] = open(g_shards[i].path, O_RDONLY);
+#endif
         if (g_fd[i] < 0) die("cannot open %s: %s", g_shards[i].path, strerror(errno));
     }
 

@@ -33,6 +33,13 @@
  * --routes FILE  write every token's experts and weights per layer
  * --dump P       write P.hidden.f32: for every position its embedding and its stream after each of the 64 layers
  *                (65 records of 8192 float32, the form tools/ergo/ergo_ref.c --dump writes)
+ * --spine q8     NOT EXACT, a labelled option, off by default (--spine bf16): the big matrices of the spine (attention,
+ *                shared experts, layer 0's MLP, output head) in 8 bits (Q8_0, ds4_ergo_q8.h, ds4_ergo_q8_metal.h) from
+ *                the file tools/ergo/ergo_spine8.c writes (MODEL_DIR/ergo-spine-q8.bin, or --spine-file F); their
+ *                bfloat16 originals are no longer kept in memory and the memory that frees goes to the experts (the
+ *                default --experts-gib grows by it). --spine-keep LIST: these at released precision as well;
+ *                --spine-use LIST: only these in 8 bits (groups qkv wo attn sup sdown shared up0 down0 mlp0 head all,
+ *                each with an optional :L or :A-B). Without it every result is the released model's, to the bit.
  * --stream       print each generated id on its own line as soon as it is known (tools/ergo/ergo_chat.py reads them)
  * --serve        stay up: every line "gen N ids 1,2,3" on standard input is a request (the whole conversation so
  *                far); what an earlier request already computed is kept. --ctx N: positions held (default 4096)
@@ -46,6 +53,8 @@
 #include "ds4_ergo.h"
 #include "ds4_ergo_q2.h"
 #include "ds4_ergo_q2_metal.h"
+#include "ds4_ergo_q8.h"
+#include "ds4_ergo_q8_metal.h"
 
 static NSString *const kKernels = @
 "#include <metal_stdlib>\n"
@@ -249,7 +258,7 @@ static const uint16_t *g_side_map;
 /* the expert cache: slabs of one expert each (its four planes) in Metal buffers that the CPU reads the shards into */
 enum {
     EXPERT_BYTES = UP_NIB_BYTES + UP_SCALE_BYTES + DOWN_NIB_BYTES + DOWN_SCALE_BYTES,
-    SLABS_PER_BUFFER = 32, MAX_SLAB_BUFFERS = 128
+    SLABS_PER_BUFFER = 32, MAX_SLAB_BUFFERS = 192
 };
 static const size_t PLANE_BYTES[4] = {UP_NIB_BYTES, UP_SCALE_BYTES, DOWN_NIB_BYTES, DOWN_SCALE_BYTES};
 static id<MTLBuffer> g_slab_buf[MAX_SLAB_BUFFERS];
@@ -927,6 +936,100 @@ static void enc_bf16(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> w, NSUInteg
     enc_bf16_in(enc, w, w_off, g_s, (size_t)x, (size_t)y, n_out, n_in, flags);
 }
 
+/* --spine q8 (a labelled NON-EXACT option, off by default; ds4_ergo_q8.h): the matrices of the spine file used in 8
+ * bits, by kind and layer (NULL: released bfloat16), each a buffer laid over the mapped file (codes, then scales).
+ * Without the switch every entry is NULL and every product below is the released model's. */
+static int g_spine;
+static const sp_entry *g_sp[SP_KINDS][N_LAYER];
+static id<MTLBuffer> g_spb[SP_KINDS][N_LAYER];
+static NSUInteger g_spo[SP_KINDS][N_LAYER];
+static uint8_t *g_sp_map;
+static double g_sp_freed;                                       /* bytes of bfloat16 no longer kept in memory, less the 8-bit ones */
+
+/* opens the spine file, checks that it was made from this model's weights (every matrix's name, shape and the hash
+ * of its source bytes), and picks the matrices to use in 8 bits: those of the file, only those of `use_text` if it is
+ * given, less those of `keep_text` (the lists' syntax: sp_parse_list). As the CUDA engine's spine_open. */
+static void spine_open(const model *m, const char *path, const char *use_text, const char *keep_text) {
+    static uint8_t use[SP_KINDS][SP_LAYERS], keep[SP_KINDS][SP_LAYERS];
+    char err[200];
+    if (use_text && sp_parse_list(use_text, use, err, sizeof(err))) die("--spine-use: %s", err);
+    if (keep_text && sp_parse_list(keep_text, keep, err, sizeof(err))) die("--spine-keep: %s", err);
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0) die("--spine q8: cannot open %s (%s); make it with ergo-spine8 MODEL_DIR [--out FILE]", path, strerror(errno));
+    struct stat st;
+    if (fstat(fd, &st) != 0) die("--spine q8: cannot read %s", path);
+    g_sp_map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (g_sp_map == MAP_FAILED) die("--spine q8: cannot map %s: %s", path, strerror(errno));
+    uint32_t hv[4];
+    uint64_t size;
+    memcpy(hv, g_sp_map + 8, sizeof(hv));
+    memcpy(&size, g_sp_map + 24, 8);
+    if ((uint64_t)st.st_size < SP_TABLE || memcmp(g_sp_map, "ERGOSPN1", 8) || hv[0] != 1 || hv[2] != SP_BLOCK || hv[3] != SP_ENTRY ||
+        size != (uint64_t)st.st_size || !hv[1] || hv[1] > 4096 || SP_TABLE + (uint64_t)hv[1] * SP_ENTRY > size)
+        die("--spine q8: %s is not a whole spine file of version 1 (ergo-spine8 writes it)", path);
+    const int n = (int)hv[1];
+    const sp_entry *ent = (const sp_entry *)(g_sp_map + SP_TABLE);
+    int used = 0, by_kind[SP_KINDS] = {0};
+    double q_bytes = 0, bf_bytes = 0;
+    for (int i = 0; i < n; i++) {
+        const sp_entry *e = &ent[i];
+        const int k = e->kind, il = e->layer;
+        if (k >= SP_KINDS || k == SP_GATE || il >= N_LAYER || e->type != 1) die("--spine q8: %s: entry %d is of no kind this engine knows", path, i);
+        if ((k == SP_UP0 || k == SP_DOWN0 || k == SP_HEAD) && il != 0) die("--spine q8: %s: entry %d has a layer", path, i);
+        char want[160];
+        const void *src = NULL;
+        uint32_t n_out = 0, n_in = 0, turned = 0;
+        const layer_w *L = &m->layers[il];
+        switch (k) {
+        case SP_WQKV: snprintf(want, sizeof(want), "layers.%d.attention.wqkv.weight", il); src = L->wqkv; n_out = QKV_OUT; n_in = HID; break;
+        case SP_WO: snprintf(want, sizeof(want), "layers.%d.attention.wo.weight", il); src = L->wo; n_out = HID; n_in = HID; break;
+        case SP_SUP: snprintf(want, sizeof(want), "layers.%d.feed_forward.shared_up_proj", il); src = L->shared_up; n_out = SHARED_FF; n_in = HID; turned = 1; break;
+        case SP_SDOWN: snprintf(want, sizeof(want), "layers.%d.feed_forward.shared_down_proj", il); src = L->shared_down; n_out = HID; n_in = SHARED_FF; turned = 1; break;
+        case SP_UP0: snprintf(want, sizeof(want), "layers.0.feed_forward.up.weight"); src = m->layers[0].up; n_out = DENSE_FF; n_in = HID; break;
+        case SP_DOWN0: snprintf(want, sizeof(want), "layers.0.feed_forward.down.weight"); src = m->layers[0].down; n_out = HID; n_in = DENSE_FF; break;
+        default: snprintf(want, sizeof(want), "output.weight"); src = m->head; n_out = VOCAB; n_in = HID; break;
+        }
+        if (!src || strncmp(e->name, want, sizeof(e->name)) || e->n_out != n_out || e->n_in != n_in || e->transposed != turned)
+            die("--spine q8: %s: entry %d (%.80s) is not %s of %u x %u", path, i, e->name, want, n_out, n_in);
+        const uint64_t bytes = sp_codes_bytes(n_out, n_in) + sp_scale_bytes(n_out, n_in);
+        if ((e->offset & (SP_ALIGN - 1)) || e->offset + bytes > size) die("--spine q8: %s: %s lies outside the file", path, want);
+        if (sp_hash(src, (uint64_t)n_out * n_in * 2) != e->src_hash)
+            die("--spine q8: %s was not made from this model's %s (its bytes differ): make it again with ergo-spine8", path, want);
+        if (g_sp[k][il]) die("--spine q8: %s holds %s twice", path, want);
+        if ((use_text && !use[k][il]) || keep[k][il]) continue;
+        g_sp[k][il] = e;
+        used++;
+        by_kind[k]++;
+        q_bytes += (double)bytes;
+        bf_bytes += (double)n_out * n_in * 2;
+    }
+    g_sp_freed = bf_bytes - q_bytes;
+    fprintf(stderr, "ds4-ergo: --spine q8, NOT the released weights' results: %d of the %d matrices of %s in 8 bits (", used, n, path);
+    for (int k = 0, first = 1; k < SP_KINDS; k++)
+        if (by_kind[k]) { fprintf(stderr, "%s%s %d", first ? "" : ", ", SP_KIND_NAME[k], by_kind[k]); first = 0; }
+    fprintf(stderr, "), %.2f GiB in place of %.2f GiB\n", q_bytes / 1073741824.0, bf_bytes / 1073741824.0);
+}
+
+/* --spine q8: a buffer over each matrix used in 8 bits (once the Metal device exists) */
+static void spine_buffers(void) {
+    for (int k = 0; k < SP_KINDS; k++)
+        for (int il = 0; il < N_LAYER; il++) {
+            const sp_entry *e = g_sp[k][il];
+            if (e) g_spb[k][il] = buffer_over(g_sp_map + e->offset, (size_t)(sp_codes_bytes(e->n_out, e->n_in) + sp_scale_bytes(e->n_out, e->n_in)), &g_spo[k][il]);
+        }
+}
+
+/* a product of the spine in the token-at-a-time scratch buffer: with --spine q8 for a matrix of the spine file the
+ * 8-bit kernel, else the released bfloat16 one (w at w_off) */
+static void enc_spine(id<MTLComputeCommandEncoder> enc, int kind, int il, id<MTLBuffer> w, NSUInteger w_off, int x, int y,
+                      uint32_t n_out, uint32_t n_in, uint32_t flags) {
+    if (g_sp[kind][il])
+        q8m_enc(enc, g_spb[kind][il], g_spo[kind][il], g_spb[kind][il], g_spo[kind][il] + (NSUInteger)sp_codes_bytes(n_out, n_in),
+                g_s, (size_t)x, (size_t)y, n_out, n_in, flags);
+    else enc_bf16(enc, w, w_off, x, y, n_out, n_in, flags);
+}
+
 /* where expert e of layer il is in memory: its buffer, and where its up and its down matrix begin there */
 static id<MTLBuffer> expert_in_memory(int il, int e, NSUInteger *up_at, NSUInteger *down_at) {
     const int slab = g_slab_of[il][e] - 1;
@@ -1097,14 +1200,14 @@ static void layer_metal(const model *m, state *st, int il, int pos, float *h) {
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [g_queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        enc_bf16(enc, g_wqkv[il], g_wqkv_off[il], S_X, S_QKV, QKV_OUT, HID, F_ROUND);
+        enc_spine(enc, SP_WQKV, il, g_wqkv[il], g_wqkv_off[il], S_X, S_QKV, QKV_OUT, HID, F_ROUND);
         run(cb, enc, W_QKV);
     }
     attn_mix(L, st, il, pos, S + S_QKV, S + S_MIX);
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [g_queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        enc_bf16(enc, g_wo[il], g_wo_off[il], S_MIX, S_PROJ, HID, HID, F_ROUND);
+        enc_spine(enc, SP_WO, il, g_wo[il], g_wo_off[il], S_MIX, S_PROJ, HID, HID, F_ROUND);
         run(cb, enc, W_OUT);
     }
     attn_finish(L, S + S_PROJ, h);
@@ -1115,8 +1218,8 @@ static void layer_metal(const model *m, state *st, int il, int pos, float *h) {
         @autoreleasepool {
             id<MTLCommandBuffer> cb = [g_queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            enc_bf16(enc, g_up0, g_up0_off, S_X, S_DMID, DENSE_FF, HID, F_ROUND | F_RELU2);
-            enc_bf16(enc, g_down0, g_down0_off, S_DMID, S_PROJ, HID, DENSE_FF, F_ROUND);
+            enc_spine(enc, SP_UP0, 0, g_up0, g_up0_off, S_X, S_DMID, DENSE_FF, HID, F_ROUND | F_RELU2);
+            enc_spine(enc, SP_DOWN0, 0, g_down0, g_down0_off, S_DMID, S_PROJ, HID, DENSE_FF, F_ROUND);
             run(cb, enc, W_FFN);
         }
         memcpy(branch, S + S_PROJ, sizeof(branch));
@@ -1141,8 +1244,8 @@ static void layer_metal(const model *m, state *st, int il, int pos, float *h) {
             const NSUInteger side0 = (NSUInteger)((const uint8_t *)side_shared_up(il) - (const uint8_t *)g_side_map);
             for (int k = 0; k < TOP_K; k++)
                 if (was_in[k]) enc_expert(enc, il, pick[k], k);
-            enc_bf16(enc, g_side, side0, S_X, S_SMID, SHARED_FF, HID, F_ROUND | F_RELU2);
-            enc_bf16(enc, g_side, side0 + SIDE_SQUARE, S_SMID, S_SH, HID, SHARED_FF, F_ROUND);
+            enc_spine(enc, SP_SUP, il, g_side, side0, S_X, S_SMID, SHARED_FF, HID, F_ROUND | F_RELU2);
+            enc_spine(enc, SP_SDOWN, il, g_side, side0 + SIDE_SQUARE, S_SMID, S_SH, HID, SHARED_FF, F_ROUND);
             send(cb, enc);
             if (n_miss && waves) {
                 double last_gap = 0, last_whole = 0;
@@ -1273,6 +1376,15 @@ static void prompt_by_layer(const model *m, state *st, const int *prompt, int po
                 FOR_ALL_TOKENS(x, y, \
                     if (g_prompt_tok > 1) enc_bf16_tok(enc, w, w_off, g_p, &where, n_tok, n_out, n_in, flags); \
                     else enc_bf16_in(enc, w, w_off, g_p, AT(t, x), AT(t, y), n_out, n_in, flags);)
+            /* the same for a product of the spine: with --spine q8 for a matrix of the spine file the 8-bit kernels */
+            #define SPINE_ALL(kind, sl, w, w_off, x, y, n_out, n_in, flags) \
+                if (g_sp[kind][sl]) { \
+                    id<MTLBuffer> qb_ = g_spb[kind][sl]; \
+                    const NSUInteger qo_ = g_spo[kind][sl], so_ = qo_ + (NSUInteger)sp_codes_bytes(n_out, n_in); \
+                    FOR_ALL_TOKENS(x, y, \
+                        if (g_prompt_tok > 1) q8m_enc_tok(enc, qb_, qo_, qb_, so_, g_p, where.at, n_tok, n_out, n_in, flags); \
+                        else q8m_enc(enc, qb_, qo_, qb_, so_, g_p, AT(t, x), AT(t, y), n_out, n_in, flags);) \
+                } else { BF16_ALL(w, w_off, x, y, n_out, n_in, flags) }
             uint8_t guessed[N_EXPERT] = {0};
             if (g_look < 0) g_look = getenv("DS4_ERGO_LOOKAHEAD_STATS") != NULL;
             const double t_layer = now_s();
@@ -1289,13 +1401,13 @@ static void prompt_by_layer(const model *m, state *st, const int *prompt, int po
             #define HOST(kind) do { const double t_now = now_s(); g_t_host[kind] += t_now - th; th = t_now; } while (0)
             for (int t = 0; t < wn; t++) attn_input(L, H + (size_t)(w0 + t) * HID, P + AT(t, P_X));
             HOST(H_INPUT);
-            BF16_ALL(g_wqkv[il], g_wqkv_off[il], P_X, P_QKV, QKV_OUT, HID, F_ROUND)
+            SPINE_ALL(SP_WQKV, il, g_wqkv[il], g_wqkv_off[il], P_X, P_QKV, QKV_OUT, HID, F_ROUND)
             HOST(H_ENCODE);
             sent_wait(W_QKV);
             th = now_s();
             for (int t = 0; t < wn; t++) attn_mix(L, st, il, pos0 + w0 + t, P + AT(t, P_QKV), P + AT(t, P_MIX));
             HOST(H_MIX);
-            BF16_ALL(g_wo[il], g_wo_off[il], P_MIX, P_PROJ, HID, HID, F_ROUND)
+            SPINE_ALL(SP_WO, il, g_wo[il], g_wo_off[il], P_MIX, P_PROJ, HID, HID, F_ROUND)
             HOST(H_ENCODE);
             sent_wait(W_OUT);
             th = now_s();
@@ -1306,8 +1418,8 @@ static void prompt_by_layer(const model *m, state *st, const int *prompt, int po
             }
             HOST(H_FINISH);
             if (L->dense) {
-                BF16_ALL(g_up0, g_up0_off, P_X, P_MID, DENSE_FF, HID, F_ROUND | F_RELU2)
-                BF16_ALL(g_down0, g_down0_off, P_MID, P_PROJ, HID, DENSE_FF, F_ROUND)
+                SPINE_ALL(SP_UP0, 0, g_up0, g_up0_off, P_X, P_MID, DENSE_FF, HID, F_ROUND | F_RELU2)
+                SPINE_ALL(SP_DOWN0, 0, g_down0, g_down0_off, P_MID, P_PROJ, HID, DENSE_FF, F_ROUND)
                 sent_wait(W_FFN);
                 for (int t = 0; t < wn; t++) ffn_finish(L, P + AT(t, P_PROJ), H + (size_t)(w0 + t) * HID);
                 continue;
@@ -1344,8 +1456,8 @@ static void prompt_by_layer(const model *m, state *st, const int *prompt, int po
             experts_begin(L, il, all, n_all, was_in);       /* the reads start */
             HOST(H_PLAN);
             const NSUInteger side0 = (NSUInteger)((const uint8_t *)side_shared_up(il) - (const uint8_t *)g_side_map);
-            BF16_ALL(g_side, side0, P_X, P_SMID, SHARED_FF, HID, F_ROUND | F_RELU2)
-            BF16_ALL(g_side, side0 + SIDE_SQUARE, P_SMID, P_SH, HID, SHARED_FF, F_ROUND)
+            SPINE_ALL(SP_SUP, il, g_side, side0, P_X, P_SMID, SHARED_FF, HID, F_ROUND | F_RELU2)
+            SPINE_ALL(SP_SDOWN, il, g_side, side0 + SIDE_SQUARE, P_SMID, P_SH, HID, SHARED_FF, F_ROUND)
             for (int pass = 0; pass < 2; pass++)            /* the experts in memory first, then each as it arrives */
                 for (int j = 0; j < n_all; j++) {
                     if (was_in[j] != (pass == 0)) continue;
@@ -1415,6 +1527,7 @@ int main(int argc, char **argv) {
         int n_mirror = 0;
         int n_gen = 16, n_repeat = 1, stream = 0, serve = 0, ctx = 4096;
         double experts_gib = 0;                             /* 0: from the machine's memory, below */
+        const char *spine_file = NULL, *spine_use = NULL, *spine_keep = NULL;
         for (int i = 1; i < argc; i++) {
             if (!strcmp(argv[i], "--ids") && i + 1 < argc) ids_text = argv[++i];
             else if (!strcmp(argv[i], "--gen") && i + 1 < argc) n_gen = atoi(argv[++i]);
@@ -1430,12 +1543,23 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[i], "--check") && i + 1 < argc) check = argv[++i];
             else if (!strcmp(argv[i], "--routes") && i + 1 < argc) routes = argv[++i];
             else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
+            else if (!strcmp(argv[i], "--spine") && i + 1 < argc) {
+                const char *v = argv[++i];
+                if (!strcmp(v, "q8")) g_spine = 1;
+                else if (!strcmp(v, "bf16")) g_spine = 0;
+                else die("--spine is bf16 (as released, the default) or q8");
+            }
+            else if (!strcmp(argv[i], "--spine-file") && i + 1 < argc) spine_file = argv[++i];
+            else if (!strcmp(argv[i], "--spine-use") && i + 1 < argc) spine_use = argv[++i];
+            else if (!strcmp(argv[i], "--spine-keep") && i + 1 < argc) spine_keep = argv[++i];
             else if (argv[i][0] != '-' && !dir) dir = argv[i];
             else die("unknown argument %s", argv[i]);
         }
         if (!dir || (!ids_text && !serve)) die("usage: ds4-ergo MODEL_DIR --ids 1,2,3 [--gen N] [--experts-gib G] [--repeat N] [--mirror DIR] [--check PREFIX] [--routes FILE] | --serve [--ctx N]");
         if (n_gen < 1 || experts_gib < 0 || n_repeat < 1) die("--gen and --repeat are at least 1");
         if (dump && (serve || n_repeat != 1)) die("--dump is for one run: no --serve or --repeat");
+        if ((spine_file || spine_use || spine_keep) && !g_spine) die("--spine-file, --spine-use and --spine-keep go with --spine q8");
+        const int experts_gib_default = experts_gib == 0;
         if (serve && (ids_text || check || n_repeat != 1 || ctx < 2)) die("--serve takes its prompts from standard input: no --ids, --check or --repeat; --ctx is at least 2");
         if (experts_gib == 0) {
             /* what the machine has, less the 39 GiB every token needs and about 33 GiB for the system and other
@@ -1463,6 +1587,12 @@ int main(int argc, char **argv) {
         static model m;
         load_model(&m);
         experts_setup(&m, dir);
+        if (g_spine) {
+            char path[1400];
+            snprintf(path, sizeof(path), "%s/ergo-spine-q8.bin", dir);
+            spine_open(&m, spine_file ? spine_file : path, spine_use, spine_keep);
+            if (experts_gib_default) experts_gib += g_sp_freed / 1073741824.0;   /* the memory the 8-bit spine frees */
+        }
         {                                                   /* a descriptor for every file on every drive: the 2-bit variant may have a few hundred */
             struct rlimit rl;
             if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < 4096) {
@@ -1527,6 +1657,7 @@ int main(int argc, char **argv) {
             g_bf16.maxTotalThreadsPerThreadgroup < ROWS_PER_GROUP * SIMD_WIDTH)
             die("this GPU runs %lu threads a simdgroup; the kernels are written for %d", (unsigned long)g_bf16.threadExecutionWidth, SIMD_WIDTH);
         if (g_q2) q2m_init(g_dev, opt);                     /* the 2-bit kernels (ds4_ergo_q2_metal.h), in the same safe mode */
+        if (g_spine) q8m_init(g_dev, opt);                  /* --spine q8: the 8-bit kernels (ds4_ergo_q8_metal.h) */
         g_s = [g_dev newBufferWithLength:(NSUInteger)S_TOTAL * sizeof(float) options:MTLResourceStorageModeShared];
         if (!g_s) die("Metal refused the scratch buffer");
         for (int il = 0; il < N_LAYER; il++) {
@@ -1536,16 +1667,30 @@ int main(int argc, char **argv) {
         g_up0 = buffer_over(m.layers[0].up, (size_t)DENSE_FF * HID * 2, &g_up0_off);
         g_down0 = buffer_over(m.layers[0].down, (size_t)HID * DENSE_FF * 2, &g_down0_off);
         g_head = buffer_over(m.head, (size_t)VOCAB * HID * 2, &g_head_off);
+        if (g_spine) spine_buffers();
         open_side_file(dir, &m);
         const double t_pin = now_s();
         for (int il = 0; il < N_LAYER; il++) {
-            pin(m.layers[il].wqkv, (size_t)QKV_OUT * HID * 2);
-            pin(m.layers[il].wo, (size_t)HID * HID * 2);
+            if (!g_sp[SP_WQKV][il]) pin(m.layers[il].wqkv, (size_t)QKV_OUT * HID * 2);
+            if (!g_sp[SP_WO][il]) pin(m.layers[il].wo, (size_t)HID * HID * 2);
         }
-        pin(m.layers[0].up, (size_t)DENSE_FF * HID * 2);
-        pin(m.layers[0].down, (size_t)HID * DENSE_FF * 2);
-        pin(m.head, (size_t)VOCAB * HID * 2);
-        pin(g_side_map, SIDE_HEADER + (size_t)(N_LAYER - 1) * SIDE_LAYER);
+        if (!g_sp[SP_UP0][0]) pin(m.layers[0].up, (size_t)DENSE_FF * HID * 2);
+        if (!g_sp[SP_DOWN0][0]) pin(m.layers[0].down, (size_t)HID * DENSE_FF * 2);
+        if (!g_sp[SP_HEAD][0]) pin(m.head, (size_t)VOCAB * HID * 2);
+        if (!g_spine) pin(g_side_map, SIDE_HEADER + (size_t)(N_LAYER - 1) * SIDE_LAYER);
+        else {                                              /* the side file: the routers always, a shared expert's matrices unless in 8 bits */
+            pin(g_side_map, SIDE_HEADER);
+            for (int il = 1; il < N_LAYER; il++) {
+                if (!g_sp[SP_SUP][il]) pin(side_shared_up(il), SIDE_SQUARE);
+                if (!g_sp[SP_SDOWN][il]) pin((const uint8_t *)side_shared_up(il) + SIDE_SQUARE, SIDE_SQUARE);
+                pin(side_gate(il), SIDE_GATE);
+            }
+            for (int k = 0; k < SP_KINDS; k++)                 /* the 8-bit matrices in use */
+                for (int il = 0; il < N_LAYER; il++) {
+                    const sp_entry *e = g_sp[k][il];
+                    if (e) pin(g_sp_map + e->offset, (size_t)(sp_codes_bytes(e->n_out, e->n_in) + sp_scale_bytes(e->n_out, e->n_in)));
+                }
+        }
         fprintf(stderr, "ds4-ergo: %.1f GiB of weights that every token needs brought into memory and kept there in %.1f s\n",
                 (double)g_pinned / 1073741824.0, now_s() - t_pin);
         g_n_slabs = (int)(experts_gib * 1073741824.0 / (double)g_unit);
@@ -1677,7 +1822,7 @@ int main(int argc, char **argv) {
                     @autoreleasepool {
                         id<MTLCommandBuffer> cb = [g_queue commandBuffer];
                         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                        enc_bf16(enc, g_head, g_head_off, S_X, S_LOGITS, VOCAB, HID, 0);
+                        enc_spine(enc, SP_HEAD, 0, g_head, g_head_off, S_X, S_LOGITS, VOCAB, HID, 0);
                         run(cb, enc, W_HEAD);
                     }
                     const float *logits = S + S_LOGITS;

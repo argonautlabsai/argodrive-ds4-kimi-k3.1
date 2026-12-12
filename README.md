@@ -52,6 +52,7 @@ in every run.**
 | **MacBook Pro M5 Max** (128 GB, Metal), internal SSD and two Thunderbolt NVMe drives | Chat, 65-token prompt, 47 output, from a cold start; 60 GiB of experts in memory | 4.1 | **2.40–2.41** | [3 Dec](tools/ergo/README.md#measured-macbook-pro-m5-max-128-gb) |
 | MacBook Pro M5 Max, the same three drives | Same; 56 GiB of experts in memory (the default) | 4.1 | 2.32–2.33 | [3 Dec](tools/ergo/README.md#measured-macbook-pro-m5-max-128-gb) |
 | MacBook Pro M5 Max, three drives, **the 2-bit variant** (391 GiB, [Hugging Face](https://huggingface.co/argonautlabsai/Ergo-2bit-Argodrive)) | Same chat, cold / repeated; 60 GiB of experts | 4.9 / 6.1 | **3.14 / 3.27** | [4 Dec](tools/ergo/README.md#on-apple-metal) |
+| MacBook Pro M5 Max, internal SSD and one NVMe drive, the 2-bit variant **with the 8-bit spine** (option, not exact) | Same chat, cold / repeated; 78 GiB of experts (60 without the spine: 2.71 / 2.83) | 4.6 / 6.3 | **3.32 / 3.50** | [6 Dec](tools/ergo/README.md#an-8-bit-spine-optional-not-exact) |
 | MacBook Pro M5 Max, internal SSD and one Thunderbolt NVMe drive | Same; 56 GiB | 3.3 | 1.90–1.91 | [3 Dec](tools/ergo/README.md#measured-macbook-pro-m5-max-128-gb) |
 | MacBook Pro M5 Max, internal SSD only | Same; 56 GiB | 2.5 | 1.40 | [3 Dec](tools/ergo/README.md#measured-macbook-pro-m5-max-128-gb) |
 | MacBook Pro M5 Max | A token whose experts are already in memory | – | 5.4 | [3 Dec](tools/ergo/README.md#measured-macbook-pro-m5-max-128-gb) |
