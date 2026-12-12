@@ -53140,7 +53140,8 @@ static bool qwen4_moe_mv_specialize(uint32_t type) {
 static uint32_t qwen4_moe_mv_rows(uint32_t type) {
     char name[40];
     snprintf(name, sizeof(name), "DS4_QWEN4_MOE_MV_NR_%u", type);
-    const uint64_t def = (type == 12u || type == 14u) ? 2u : 1u;   /* Qwen 4's K-quant down rows: two */
+    /* Qwen 4's K-quant down rows: two; four for Q4_K on M1 Max, where they share each block's activations */
+    const uint64_t def = type == 12u && ds4_gpu_is_m1_max() ? 4u : (type == 12u || type == 14u) ? 2u : 1u;
     return (uint32_t)ds4_gpu_env_u64(name, ds4_gpu_env_u64("DS4_QWEN4_MOE_MV_NR", def, 1u, 4u), 1u, 4u);
 }
 

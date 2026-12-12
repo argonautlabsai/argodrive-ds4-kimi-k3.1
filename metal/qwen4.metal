@@ -3484,6 +3484,16 @@ static inline float qwen4_q4k_code(uint2 q, uint i, uint shift) {
     return (float)extract_bits(i < 4u ? q.x : q.y, (i & 3u) * 8u + shift, 4u);
 }
 
+/* A lane's eight 4-bit codes (nibble `shift` of each byte of q), as half bit patterns: the subnormals q * 2^-24,
+ * exact, and two of them per mask. With the scale times 2^24 (exact too), fma(ds * 2^24, q * 2^-24, -dm) is
+ * fma(ds, q, -dm) to the bit, minus the integer conversions. */
+static inline void qwen4_q4k_codes_sub(uint2 q, uint shift, thread half c[8]) {
+    const half2 a02 = as_type<half2>((q.x >> shift) & 0x000F000Fu), a13 = as_type<half2>((q.x >> (shift + 8u)) & 0x000F000Fu);
+    const half2 b02 = as_type<half2>((q.y >> shift) & 0x000F000Fu), b13 = as_type<half2>((q.y >> (shift + 8u)) & 0x000F000Fu);
+    c[0] = a02.x; c[1] = a13.x; c[2] = a02.y; c[3] = a13.y;
+    c[4] = b02.x; c[5] = b13.x; c[6] = b02.y; c[7] = b13.y;
+}
+
 template <uint NR>
 kernel void kernel_qwen4_moe_mid_q4k(
         constant ds4_metal_args_qwen4_moe & args,
@@ -3541,9 +3551,13 @@ kernel void kernel_qwen4_moe_mid_q4k(
             float dsg, dmin_g, dsu, dmin_u;
             const uint2 qg = qwen4_q4k_lane((device const uchar *)(gb + off), group, l, dsg, dmin_g);
             const uint2 qu = qwen4_q4k_lane((device const uchar *)(ub + off), group, l, dsu, dmin_u);
+            const float dsg24 = dsg * 16777216.0f, dsu24 = dsu * 16777216.0f;
+            half cg[8], cu[8];
+            qwen4_q4k_codes_sub(qg, shift, cg);
+            qwen4_q4k_codes_sub(qu, shift, cu);
             for (uint i = 0; i < 8; i++) {
-                sumg[r] = fma(fma(dsg, qwen4_q4k_code(qg, i, shift), -dmin_g), y[i], sumg[r]);
-                sumu[r] = fma(fma(dsu, qwen4_q4k_code(qu, i, shift), -dmin_u), y[i], sumu[r]);
+                sumg[r] = fma(fma(dsg24, (float)cg[i], -dmin_g), y[i], sumg[r]);
+                sumu[r] = fma(fma(dsu24, (float)cu[i], -dmin_u), y[i], sumu[r]);
             }
         }
     }
@@ -3752,8 +3766,11 @@ kernel void kernel_qwen4_moe_down(
                 float ds, dm;
                 const uint2 q = qwen4_q4k_lane((device const uchar *)(db + (uint64_t)(row0 + k) * row_bytes + (uint64_t)ib * 144),
                                                group, l, ds, dm);
+                const float ds24 = ds * 16777216.0f;
+                half c[8];
+                qwen4_q4k_codes_sub(q, shift, c);
                 float a = acc[k];
-                for (uint i = 0; i < 8; i++) a = fma(fma(ds, qwen4_q4k_code(q, i, shift), -dm), y[i], a);
+                for (uint i = 0; i < 8; i++) a = fma(fma(ds24, (float)c[i], -dm), y[i], a);
                 acc[k] = a;
             }
         }
