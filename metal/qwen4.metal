@@ -415,6 +415,61 @@ kernel void kernel_qwen4_hc_gate_mix_f16_reuse(
 /* kernel_qwen4_hc_gate_mix_f16_reuse for BF16 rows (llama.cpp's Qwen 4 files): x and sigmoid(x) of the low-rank
  * inputs once per threadgroup instead of once per (stream, row) term, the plain kernel's lane map and its
  * (x * w) * sigmoid(x) term added without contraction, as the F16 kernels pin it. */
+/* Q8_0 rows of the gate/mix with x = lo/hc and sigmoid(x) once per threadgroup, and each row's 8 blocks (scale and
+ * the lane's 4 codes of each) loaded before the sum. Every row keeps the plain kernel's lane walk r = lane, lane+8, ...
+ * and its reductions; on M1 Max the plain kernel<qwen4_w_q8> compiles to acc + ((d*q)*x)*sigmoid(x), unfused, which
+ * is pinned here, so the two agree bit for bit (rank 256). */
+kernel void kernel_qwen4_hc_gate_mix_q8_reuse(
+        constant ds4_metal_args_qwen4_hc_gate_mix & args,
+        device const float *xn,
+        device const float *lo,
+        device const char  *w_up,
+        device float       *mixed,
+        threadgroup float2 *act [[threadgroup(0)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint hc = args.n_hc, E = args.n_embd, rank = args.n_rank;
+    const uint d = tgpig.x * (ntg.x / 32) + sgitg;
+    const uint tok = tgpig.y;
+    if (tok >= args.n_tokens) return;
+    device const float *l = lo + (uint64_t)tok * rank;
+    for (uint r = tid; r < rank; r += ntg.x) {
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+        const float x = l[r] / (float)hc;
+        act[r] = float2(x, qwen4_sigmoid(x));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d >= E) return;
+    const uint s = tiisg / 8, lane = tiisg % 8;
+    device const char *wr = w_up + (uint64_t)(s * E + d) * 8u * 34u;
+    float dq[8], q[32];
+    for (uint b = 0; b < 8u; b++) {
+        device const char *p = wr + b * 34u;
+        dq[b] = (float)(*(device const half *)p);
+        for (uint j = 0; j < 4; j++) q[b * 4 + j] = (float)p[2 + lane + 8u * j];
+    }
+    float acc = 0.0f;
+    for (uint b = 0; b < 8u; b++) {
+        for (uint j = 0; j < 4; j++) {
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+            const float2 a = act[b * 32u + lane + 8u * j];
+            acc = acc + (((dq[b] * q[b * 4 + j]) * a.x) * a.y);
+        }
+    }
+    acc += simd_shuffle_xor(acc, 1);
+    acc += simd_shuffle_xor(acc, 2);
+    acc += simd_shuffle_xor(acc, 4);
+    float g = qwen4_sigmoid(acc) * xn[(uint64_t)tok * E * hc + s * E + d];
+    g += simd_shuffle_xor(g, 8);
+    g += simd_shuffle_xor(g, 16);
+    if (tiisg == 0) mixed[(uint64_t)tok * E + d] = g / (float)hc;
+}
+
 kernel void kernel_qwen4_hc_gate_mix_bf16_reuse(
         constant ds4_metal_args_qwen4_hc_gate_mix & args,
         device const float *xn,
@@ -3408,6 +3463,37 @@ QWEN4_MOE_MID_IQ2_INSTANCE(1, "kernel_qwen4_moe_mid_iq2_nr1")
  * and accumulation order.  Each lane still visits every block in order and
  * adds its eight elements individually; only independent rows/projections
  * are interleaved.  NR output rows per SIMD group. */
+/* One lane's share of a q4_K block (qwen4_row_dot's lane mapping: group = lane/4, codes l..l+7): the group's scale
+ * and min, decoded without a branch on the lane (both halves of a simdgroup would run both arms), and its eight code
+ * bytes as one word pair. Both are exact floats (an 11-bit half times a 6-bit integer), and so is ds*q, so
+ * fma(fma(ds, q, -dm), y, acc) rounds as the byte-wise loops' contracted form, bit for bit. */
+static inline uint2 qwen4_q4k_lane(device const uchar *blk, uint group, uint l, thread float &ds, thread float &dm) {
+    const half2 dd = *(device const half2 *)blk;
+    const uint j = group & 3u;
+    const bool hi = group >= 4u;
+    const uint a = blk[4 + j], b = blk[8 + j], c = blk[12 + j];
+    const uint s = (hi ? (c & 0xFu) | ((a & 0xC0u) >> 2) : a & 63u);
+    const uint mn = (hi ? (c >> 4) | ((b & 0xC0u) >> 2) : b & 63u);
+    ds = (float)dd.x * (float)s;
+    dm = (float)dd.y * (float)mn;
+    return *(device const uint2 *)(blk + 16 + (group >> 1) * 32 + l);
+}
+
+/* code i (0..7) of a lane's word pair, at nibble `shift` of its byte */
+static inline float qwen4_q4k_code(uint2 q, uint i, uint shift) {
+    return (float)extract_bits(i < 4u ? q.x : q.y, (i & 3u) * 8u + shift, 4u);
+}
+
+/* A lane's eight 4-bit codes (nibble `shift` of each byte of q), as half bit patterns: the subnormals q * 2^-24,
+ * exact, and two of them per mask. With the scale times 2^24 (exact too), fma(ds * 2^24, q * 2^-24, -dm) is
+ * fma(ds, q, -dm) to the bit, minus the integer conversions. */
+static inline void qwen4_q4k_codes_sub(uint2 q, uint shift, thread half c[8]) {
+    const half2 a02 = as_type<half2>((q.x >> shift) & 0x000F000Fu), a13 = as_type<half2>((q.x >> (shift + 8u)) & 0x000F000Fu);
+    const half2 b02 = as_type<half2>((q.y >> shift) & 0x000F000Fu), b13 = as_type<half2>((q.y >> (shift + 8u)) & 0x000F000Fu);
+    c[0] = a02.x; c[1] = a13.x; c[2] = a02.y; c[3] = a13.y;
+    c[4] = b02.x; c[5] = b13.x; c[6] = b02.y; c[7] = b13.y;
+}
+
 template <uint NR>
 kernel void kernel_qwen4_moe_mid_q4k(
         constant ds4_metal_args_qwen4_moe & args,
@@ -3462,33 +3548,16 @@ kernel void kernel_qwen4_moe_mid_q4k(
         const float y[8] = {y0.x, y0.y, y0.z, y0.w, y1.x, y1.y, y1.z, y1.w};
         for (uint r = 0; r < NR && row0 + r < args.out_rows; r++) {
             const uint64_t off = (uint64_t)(row0 + r) * args.row_bytes + (uint64_t)ib * 144;
-            device const uchar *bg = (device const uchar *)(gb + off);
-            device const uchar *bu = (device const uchar *)(ub + off);
-            const packed_half2 scales_g = *(device const packed_half2 *)bg;
-            const packed_half2 scales_u = *(device const packed_half2 *)bu;
-            const float dg = (float)scales_g.x, dmg = (float)scales_g.y;
-            const float du = (float)scales_u.x, dmu = (float)scales_u.y;
-            device const uchar *scg = bg + 4;
-            device const uchar *scu = bu + 4;
-            uint sg, mg, su, mu;
-            if (group < 4) {
-                sg = scg[group] & 63u; mg = scg[group + 4] & 63u;
-                su = scu[group] & 63u; mu = scu[group + 4] & 63u;
-            } else {
-                sg = (scg[group + 4] & 0xFu) | ((scg[group - 4] & 0xC0u) >> 2);
-                mg = (scg[group + 4] >> 4) | ((scg[group] & 0xC0u) >> 2);
-                su = (scu[group + 4] & 0xFu) | ((scu[group - 4] & 0xC0u) >> 2);
-                mu = (scu[group + 4] >> 4) | ((scu[group] & 0xC0u) >> 2);
-            }
-            const float dsg = dg * (float)sg, dmin_g = dmg * (float)mg;
-            const float dsu = du * (float)su, dmin_u = dmu * (float)mu;
-            /* Packed code loads change fast-math contraction on M1 Max.
-             * Keep scalar bytes to match the original dot bit for bit. */
-            device const uchar *qg = bg + 16 + (group >> 1) * 32 + l;
-            device const uchar *qu = bu + 16 + (group >> 1) * 32 + l;
+            float dsg, dmin_g, dsu, dmin_u;
+            const uint2 qg = qwen4_q4k_lane((device const uchar *)(gb + off), group, l, dsg, dmin_g);
+            const uint2 qu = qwen4_q4k_lane((device const uchar *)(ub + off), group, l, dsu, dmin_u);
+            const float dsg24 = dsg * 16777216.0f, dsu24 = dsu * 16777216.0f;
+            half cg[8], cu[8];
+            qwen4_q4k_codes_sub(qg, shift, cg);
+            qwen4_q4k_codes_sub(qu, shift, cu);
             for (uint i = 0; i < 8; i++) {
-                sumg[r] += (dsg * (float)((qg[i] >> shift) & 0xFu) - dmin_g) * y[i];
-                sumu[r] += (dsu * (float)((qu[i] >> shift) & 0xFu) - dmin_u) * y[i];
+                sumg[r] = fma(fma(dsg24, (float)cg[i], -dmin_g), y[i], sumg[r]);
+                sumu[r] = fma(fma(dsu24, (float)cu[i], -dmin_u), y[i], sumu[r]);
             }
         }
     }
@@ -3681,6 +3750,37 @@ kernel void kernel_qwen4_moe_down(
     const uint expert = shared ? 0u : (uint)selected[(uint64_t)tok * args.n_slots + slot];
     device const char *db = shared ? sh_down : qwen4_expert_base(down_base, expert, args.expert_bytes);
     device const float *m = mid + pair * args.in_dim;
+    if (type == 12u && nr <= 4u) {
+        /* q4_K rows side by side: qwen4_row_dot's lane mapping, block order and expression for every row, the
+         * stores after all rows' loads (a store between rows keeps the next row's loads behind it) */
+        const uint nb = dim / 256;
+        const uint group = tiisg / 4, l = (tiisg % 4) * 8;
+        const uint shift = (group & 1u) * 4u;
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint ib = 0; ib < nb; ib++) {
+            device const float *yp = m + ib * 256 + group * 32 + l;
+            float y[8];
+            for (uint i = 0; i < 8; i++) y[i] = yp[i];   /* once per block for all the rows */
+            for (uint k = 0; k < 4u; k++) {
+                if (k >= nr || row0 + k >= args.out_rows) break;
+                float ds, dm;
+                const uint2 q = qwen4_q4k_lane((device const uchar *)(db + (uint64_t)(row0 + k) * row_bytes + (uint64_t)ib * 144),
+                                               group, l, ds, dm);
+                const float ds24 = ds * 16777216.0f;
+                half c[8];
+                qwen4_q4k_codes_sub(q, shift, c);
+                float a = acc[k];
+                for (uint i = 0; i < 8; i++) a = fma(fma(ds24, (float)c[i], -dm), y[i], a);
+                acc[k] = a;
+            }
+        }
+        for (uint k = 0; k < 4u; k++) {
+            if (k >= nr || row0 + k >= args.out_rows) break;
+            const float v = simd_sum(acc[k]);
+            if (tiisg == 0) part[pair * args.out_rows + row0 + k] = v;
+        }
+        return;
+    }
     for (uint r = row0; r < row0 + nr && r < args.out_rows; r++) {
         const float v = qwen4_row_dot(db + (uint64_t)r * row_bytes, m, type, dim, tiisg);
         if (tiisg == 0) part[pair * args.out_rows + r] = v;
