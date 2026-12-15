@@ -43889,6 +43889,12 @@ static bool ds41_moe_partial(ds41_gpu_graph *g, const ds4_model *m,
         ds4_gpu_tp_full_expert_bind(1);
     }
 #endif
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (g->streaming && g->scalar_decode && g->tp_world == 1 && !g->quality && !g->imatrix &&
+        bias->type == DS4_TENSOR_F32)
+        ds4_gpu_stream_cache_route_hint(g->route_probs, (const float *)((const char *)m->map + bias->abs_offset),
+                                        DS4_N_EXPERT, DS4_EXPERT_WEIGHT_SCALE);
+#endif
     routed_ok = ds4_gpu_routed_moe_one_tensor(routed, g->gate, g->up, g->mid, g->experts,
             m->map, m->size, l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
             l->ffn_down_exps->abs_offset, l->ffn_gate_exps->type, l->ffn_down_exps->type,
@@ -43899,6 +43905,21 @@ static bool ds41_moe_partial(ds41_gpu_graph *g, const ds4_model *m,
 #ifdef __APPLE__
     if (balanced) ds4_gpu_tp_full_expert_bind(0);
 #endif
+    {   /* DS4_RECORD_ROUTE_PROBS=<file> (research trace): after the routed step has read the
+         * ids, append this layer's 384 router probabilities (float32) to the file. */
+        static FILE *route_fp; static int route_init;
+        if (!route_init) {
+            route_init = 1;
+            const char *path = getenv("DS4_RECORD_ROUTE_PROBS");
+            if (path && path[0]) route_fp = fopen(path, "wb");
+        }
+        if (route_fp && routed_ok && g->scalar_decode) {
+            float probs[DS4_N_EXPERT];
+            if (ds4_gpu_tensor_read(g->route_probs, 0, probs, sizeof(probs)))
+                fwrite(probs, sizeof(probs), 1, route_fp);
+            fflush(route_fp);
+        }
+    }
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     if (shared_queued && !ds4_gpu_dsv41_shared_join()) return false;
     if (shared_queued && !shared_owner) g->shared_done = routed_ok;   /* DS4_CUDA_SHARED_ASYNC */
