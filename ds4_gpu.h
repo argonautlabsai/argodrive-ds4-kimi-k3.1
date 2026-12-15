@@ -4488,6 +4488,9 @@ void ds4_gpu_argodrive_keepalive_token(int active, uint32_t position);
 int ds4_gpu_argodrive_decode_pipeline(void);
 int ds4_gpu_argodrive_ids_publish(const ds4_gpu_tensor *selected, uint32_t n_selected, uint32_t layer);
 int ds4_gpu_argodrive_ids_verify(void);
+/* DS4_METAL_STREAM_CACHE_ROUTE: the router probabilities and bias of the next routed one-token step. */
+void ds4_gpu_stream_cache_route_hint(const ds4_gpu_tensor *probs, const float *bias,
+                                     uint32_t n_expert, float scale);
 #endif
 
 #endif

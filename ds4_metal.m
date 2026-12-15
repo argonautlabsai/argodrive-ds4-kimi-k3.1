@@ -43903,6 +43903,141 @@ static bool ds4_gpu_mxfp4_moe_decode_nsg1_enabled(uint32_t n_tokens) {
            getenv("DS4_METAL_DISABLE_PRE_M5_MXFP4_MOE_DECODE_NSG1") == NULL;
 }
 
+/* DS4_METAL_STREAM_CACHE_ROUTE=swap|drop (V4.1 streamed one-token decode; CHANGES THE OUTPUT, off by
+ * default): once the expert cache is full, a selected expert that is not cached and whose share of the
+ * router weight is below DS4_METAL_STREAM_CACHE_ROUTE_WEIGHT (default 0.13) is not read from the SSD.
+ *   swap: the best cached expert within the router's top DS4_METAL_STREAM_CACHE_ROUTE_RANK (default 48,
+ *         by the router's own score, probability + bias) takes its place; without one it is loaded.
+ *   drop: its slot gets weight 0.
+ * The weights are then normalised again over the experts that remain, as the router does. */
+static struct {
+    const ds4_gpu_tensor *probs;
+    const float *bias;
+    uint32_t n_expert;
+    float scale;
+    int armed;
+} g_cache_route_hint;
+static uint64_t g_cache_route_steps, g_cache_route_miss, g_cache_route_swapped, g_cache_route_dropped;
+static double g_cache_route_moved;
+
+static int ds4_gpu_cache_route_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("DS4_METAL_STREAM_CACHE_ROUTE");
+        mode = !e ? 0 : !strcmp(e, "swap") ? 1 : !strcmp(e, "drop") ? 2 : 0;
+        if (e && e[0] && strcmp(e, "0") && !mode)
+            fprintf(stderr, "ds4: DS4_METAL_STREAM_CACHE_ROUTE=%s is not swap or drop; ignored\n", e);
+    }
+    return mode;
+}
+
+static void ds4_gpu_cache_route_report(void) {
+    if (!g_cache_route_steps) return;
+    fprintf(stderr, "ds4: cache-aware routing: %llu layer steps, %llu uncached experts chosen, "
+            "%llu swapped, %llu dropped, %.2f%% of router weight moved\n",
+            (unsigned long long)g_cache_route_steps, (unsigned long long)g_cache_route_miss,
+            (unsigned long long)g_cache_route_swapped, (unsigned long long)g_cache_route_dropped,
+            100.0 * g_cache_route_moved / (double)g_cache_route_steps);
+}
+
+void ds4_gpu_stream_cache_route_hint(const ds4_gpu_tensor *probs, const float *bias,
+                                     uint32_t n_expert, float scale) {
+    g_cache_route_hint.armed = 0;
+    if (!ds4_gpu_cache_route_mode() || !probs || !bias || n_expert > DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT) return;
+    g_cache_route_hint.probs = probs;
+    g_cache_route_hint.bias = bias;
+    g_cache_route_hint.n_expert = n_expert;
+    g_cache_route_hint.scale = scale;
+    g_cache_route_hint.armed = 1;
+}
+
+/* The command buffer holding the router has completed and nothing after it has read the weights.
+ * Fills active[i] = 0 for slots whose weight is now 0. Returns 0 on a failed tensor access. */
+static int ds4_gpu_cache_route_apply(
+        const void *model_map, uint64_t model_size, uint32_t layer, uint32_t n_total_expert,
+        uint64_t gate_offset, uint64_t up_offset, uint64_t down_offset,
+        uint64_t gate_bytes, uint64_t down_bytes,
+        const ds4_gpu_tensor *selected, const ds4_gpu_tensor *weights,
+        int32_t *ids, uint32_t n, uint8_t *active) {
+    static int init;
+    static float limit;
+    static uint32_t max_rank;
+    if (!init) {
+        init = 1;
+        const char *e = getenv("DS4_METAL_STREAM_CACHE_ROUTE_WEIGHT");
+        limit = e ? (float)atof(e) : 0.13f;
+        max_rank = (uint32_t)ds4_gpu_env_u64("DS4_METAL_STREAM_CACHE_ROUTE_RANK", 48u, 1u, 384u);
+        fprintf(stderr, "ds4: cache-aware routing on (%s, weight < %.3f, rank %u): output differs from the exact model\n",
+                ds4_gpu_cache_route_mode() == 1 ? "swap" : "drop", limit, max_rank);
+        atexit(ds4_gpu_cache_route_report);
+    }
+    const uint32_t budget = ds4_gpu_stream_expert_cache_configured_budget();
+    if (n > 8u || layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
+        n_total_expert != g_cache_route_hint.n_expert ||
+        budget == 0 || g_stream_expert_cache_entry_count < budget) return 1;
+    g_cache_route_steps++;
+
+#define CACHE_ROUTE_HAS(x) ds4_gpu_stream_expert_cache_entry_matches(&g_stream_expert_cache[layer][(x)], \
+        model_map, model_size, gate_offset + (uint64_t)(x) * gate_bytes, up_offset + (uint64_t)(x) * gate_bytes, \
+        down_offset + (uint64_t)(x) * down_bytes, gate_bytes, down_bytes)
+    uint32_t missing = 0;
+    for (uint32_t i = 0; i < n; i++) if (!CACHE_ROUTE_HAS(ids[i])) missing |= 1u << i;
+    if (!missing) return 1;
+    g_cache_route_miss += (uint64_t)__builtin_popcount(missing);
+
+    float prob[DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT], w[8], total = 0.0f;
+    if (!ds4_gpu_tensor_read(g_cache_route_hint.probs, 0, prob, (uint64_t)n_total_expert * sizeof(float))) return 0;
+    for (uint32_t i = 0; i < n; i++) total += w[i] = prob[ids[i]];
+    if (!(total > 0.0f)) return 1;
+
+    /* Cached experts outside the selection, best router score first, with their rank. */
+    const uint32_t want = n;
+    int32_t cand[8];
+    uint32_t n_cand = 0;
+    uint8_t seen[DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT] = {0};
+    for (uint32_t i = 0; i < n; i++) seen[ids[i]] = 1;
+    for (uint32_t rank = n; rank < n_total_expert && n_cand < want; rank++) {
+        if (ds4_gpu_cache_route_mode() == 1 && rank >= max_rank) break;
+        int32_t best = -1;
+        float best_score = -INFINITY;
+        for (uint32_t x = 0; x < n_total_expert; x++) {
+            const float score = prob[x] + g_cache_route_hint.bias[x];
+            if (!seen[x] && score > best_score) { best_score = score; best = (int32_t)x; }
+        }
+        if (best < 0) break;
+        seen[best] = 1;
+        if (CACHE_ROUTE_HAS(best)) cand[n_cand++] = best;
+    }
+
+    uint32_t next = 0, changed = 0, kept = n;
+    for (uint32_t i = 0; i < n && next < n_cand; i++) {
+        const float share = w[i] / total;
+        if (!(missing & (1u << i)) || share >= limit) continue;
+        if (ds4_gpu_cache_route_mode() == 2) {
+            if (kept == 1) break;
+            kept--;
+            active[i] = 0;
+            ids[i] = cand[next++];   /* a cached buffer to bind; weight 0 */
+            w[i] = 0.0f;
+            g_cache_route_dropped++;
+        } else {
+            ids[i] = cand[next++];
+            w[i] = prob[ids[i]];
+            g_cache_route_swapped++;
+        }
+        g_cache_route_moved += share;
+        changed = 1;
+    }
+#undef CACHE_ROUTE_HAS
+    if (!changed) return 1;
+    total = 0.0f;
+    for (uint32_t i = 0; i < n; i++) total += w[i];
+    if (total < 6.103515625e-5f) total = 6.103515625e-5f;
+    for (uint32_t i = 0; i < n; i++) w[i] = w[i] / total * g_cache_route_hint.scale;
+    return ds4_gpu_tensor_write((ds4_gpu_tensor *)selected, 0, ids, (uint64_t)n * sizeof(ids[0])) &&
+           ds4_gpu_tensor_write((ds4_gpu_tensor *)weights, 0, w, (uint64_t)n * sizeof(w[0]));
+}
+
 int ds4_gpu_routed_moe_one_tensor(
         ds4_gpu_tensor       *out,
         ds4_gpu_tensor       *gate,
@@ -45175,8 +45310,21 @@ int ds4_gpu_routed_moe_one_tensor(
                         return 0;
                     }
                 }
+                int32_t hot_ids[DS4_METAL_MAX_ROUTED_EXPERT_USED];
+                memcpy(hot_ids, selected_ids, sizeof(hot_ids));
+                if (g_cache_route_hint.armed) {
+                    g_cache_route_hint.armed = 0;
+                    uint8_t active[DS4_METAL_MAX_ROUTED_EXPERT_USED];
+                    memset(active, 1, sizeof(active));
+                    if (use_stream_expert_cache && !strcmp(selected_id_source, "readback") &&
+                        !ds4_gpu_cache_route_apply(model_map, model_size, layer_index, n_total_expert,
+                                                   gate_offset, up_offset, down_offset,
+                                                   gate_expert_bytes, down_expert_bytes,
+                                                   selected, weights, selected_ids, n_expert, active)) return 0;
+                    for (uint32_t i = 0; i < n_expert; i++) hot_ids[i] = active[i] ? selected_ids[i] : -1;
+                }
                 ds4_gpu_stream_expert_cache_note_selected_hotness(layer_index,
-                                                                  selected_ids,
+                                                                  hot_ids,
                                                                   n_expert);
                 if (!ds4_gpu_moe_selected_trace_record(selected_ids, n_expert) ||
                     !ds4_gpu_moe_selected_hotlist_record(layer_index,

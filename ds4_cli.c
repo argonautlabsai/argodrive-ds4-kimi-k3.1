@@ -1157,6 +1157,14 @@ static int run_perplexity_file(ds4_engine *engine, const cli_config *cfg) {
     }
     ds4_tokens_free(&prefix);
 
+    /* DS4_PERPLEXITY_LOGITS=<file>: the float32 logits of every scored position, to compare two runs. */
+    const char *logits_path = getenv("DS4_PERPLEXITY_LOGITS");
+    const int n_vocab = ds4_engine_vocab_size(engine);
+    FILE *logits_fp = logits_path && logits_path[0] ? fopen(logits_path, "wb") : NULL;
+    float *logits_buf = logits_fp ? malloc((size_t)n_vocab * sizeof(float)) : NULL;
+    if (logits_fp && !logits_buf) { fclose(logits_fp); logits_fp = NULL; }
+    const double score_t0 = cli_now_sec();
+
     double nll = 0.0;
     for (int j = 0; j < scored; j++) {
         const int i = prefix_len + j;
@@ -1168,6 +1176,11 @@ static int run_perplexity_file(ds4_engine *engine, const cli_config *cfg) {
             return 1;
         }
         nll -= (double)score.logprob;
+        if (logits_fp) {
+            if (ds4_session_copy_logits(session, logits_buf, n_vocab) != n_vocab ||
+                fwrite(logits_buf, sizeof(float), (size_t)n_vocab, logits_fp) != (size_t)n_vocab)
+                fprintf(stderr, "ds4: DS4_PERPLEXITY_LOGITS: cannot write position %d\n", j);
+        }
 
         if (((j + 1) % 256) == 0 || j + 1 == scored) {
             fprintf(stderr, "ds4: perplexity scored %d/%d\r", j + 1, scored);
@@ -1183,6 +1196,9 @@ static int run_perplexity_file(ds4_engine *engine, const cli_config *cfg) {
     }
     fputc('\n', stderr);
 
+    fprintf(stderr, "ds4: perplexity decode: %.2f t/s\n", (double)(scored - 1) / (cli_now_sec() - score_t0));
+    if (logits_fp) fclose(logits_fp);
+    free(logits_buf);
     const double avg_nll = nll / (double)scored;
     printf("tokens=%d scored=%d nll=%.9f avg_nll=%.9f ppl=%.9f\n",
            tokens.len, scored, nll, avg_nll, exp(avg_nll));

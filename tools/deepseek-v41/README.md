@@ -94,6 +94,7 @@ Reading (`argodrive_read.h`, the reader in `ds4_metal.m`):
 | `DS4_ARGODRIVE_PRIMARY_NOCACHE=cached` | the same reader on its own descriptor, page cache kept: the staged prompt pass without giving up the page cache in decode (the better choice on a 64 GB M1 Max, see `m1max-one-drive.env.example`) |
 | `DS4_METAL_STREAM_HOTNESS_DECAY_TOKENS=N` | decode tokens between halvings of the route hotness that picks the expert to evict (default 16); 64 is 7% faster decode on a 64 GB M1 Max |
 | `DS4_METAL_STREAM_WAKE_NUDGE=3` | while missing experts are read, commit a 4-byte fill every `DS4_METAL_STREAM_WAKE_NUDGE_MS` (default 1.0) so the GPU stays clocked up for the routed step; output unchanged, +3-6% decode on a 64 GB M1 Max |
+| `DS4_METAL_STREAM_CACHE_ROUTE=swap` | **changes the output**, off by default: a chosen expert that is not cached and has under `DS4_METAL_STREAM_CACHE_ROUTE_WEIGHT` (default 0.13) of the router weight is replaced by the best cached one in the router's top `DS4_METAL_STREAM_CACHE_ROUTE_RANK` (default 48) instead of being read; +34% decode on a 64 GB M1 Max at a mean KL of 0.029 from the exact model (measurements in `m1max-one-drive.env.example`) |
 | `DS4_ARGODRIVE_REPLICAS=/abs/path*W[,/abs/path*W]` | up to two byte-identical copies of the model file on other drives; every expert read is split across the drives in 256 KiB blocks in proportion to the weights |
 | `DS4_ARGODRIVE_PRIMARY_WEIGHT=W` | the first drive's weight (default 2) |
 | `DS4_ARGODRIVE_DECODE_WEIGHTS=a,b[,c]` | a different split for decode loads |

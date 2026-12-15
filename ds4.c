@@ -43889,6 +43889,12 @@ static bool ds41_moe_partial(ds41_gpu_graph *g, const ds4_model *m,
         ds4_gpu_tp_full_expert_bind(1);
     }
 #endif
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (g->streaming && g->scalar_decode && g->tp_world == 1 && !g->quality && !g->imatrix &&
+        bias->type == DS4_TENSOR_F32)
+        ds4_gpu_stream_cache_route_hint(g->route_probs, (const float *)((const char *)m->map + bias->abs_offset),
+                                        DS4_N_EXPERT, DS4_EXPERT_WEIGHT_SCALE);
+#endif
     routed_ok = ds4_gpu_routed_moe_one_tensor(routed, g->gate, g->up, g->mid, g->experts,
             m->map, m->size, l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
             l->ffn_down_exps->abs_offset, l->ffn_gate_exps->type, l->ffn_down_exps->type,
