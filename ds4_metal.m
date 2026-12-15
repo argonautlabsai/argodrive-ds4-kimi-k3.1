@@ -14689,7 +14689,8 @@ static int ds4_gpu_stream_expert_readahead_enabled(void) {
      * DS4_ARGODRIVE_PRIMARY_NOCACHE the expert bytes are read uncached through
      * the reader's descriptor instead, so the advice read every missing expert
      * a second time (21 ms of a 74 ms decode step on an M5 Max internal SSD). */
-    if (g_argodrive_reader.count && !g_argodrive_reader.invalid && g_argodrive_reader.owns_primary) return 0;
+    if (g_argodrive_reader.count && !g_argodrive_reader.invalid && g_argodrive_reader.owns_primary &&
+        !g_argodrive_reader.primary_cached) return 0;
     return g_ssd_streaming_mode &&
            getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_READAHEAD") == NULL;
 }

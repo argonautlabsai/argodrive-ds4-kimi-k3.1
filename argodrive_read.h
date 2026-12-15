@@ -26,7 +26,7 @@ static void ar_set_decode_phase(int on) { g_ar_decode_phase = on ? 1 : 0; }
 static unsigned ar_effective_weight(const ar_source *src) {
     return (g_ar_decode_phase && src->decode_weight) ? src->decode_weight : src->weight;
 }
-typedef struct { ar_source source[3]; unsigned count; int invalid; int owns_primary; uint64_t size; } ar_reader;
+typedef struct { ar_source source[3]; unsigned count; int invalid; int owns_primary; uint64_t size; int primary_cached; } ar_reader;
 typedef struct { uint64_t offset, length; } ar_piece;
 
 /* Optional per-component timing, written once after readers have quiesced.
@@ -93,6 +93,10 @@ static int ar_open(ar_reader *r, int primary, const char *paths, const char *wei
     ar_close(r);
     ar_read_time_init();
     const char *uncached_env = getenv("DS4_ARGODRIVE_PRIMARY_NOCACHE");
+    /* "cached": the reader opens its own descriptor but leaves the page cache
+     * on, so the staged prompt pass can run while decode keeps reading
+     * experts the cache still holds at memory speed. */
+    const int cached_reader = uncached_env && strcmp(uncached_env,"cached") == 0;
     const int uncached = uncached_env && strcmp(uncached_env,"0") != 0;
     if ((!paths || !*paths) && !uncached) return 1;
     struct stat st;
@@ -111,12 +115,13 @@ static int ar_open(ar_reader *r, int primary, const char *paths, const char *wei
         int expert_fd=open(primary_path,O_RDONLY|O_NONBLOCK);
         if (expert_fd<0) {ar_close(r);r->invalid=1;return 0;}
         if (fstat(expert_fd,&same) || same.st_dev!=st.st_dev || same.st_ino!=st.st_ino ||
-            same.st_size!=st.st_size || fcntl(expert_fd,F_NOCACHE,1)<0 ||
-            fcntl(expert_fd,F_RDAHEAD,0)<0) {
+            same.st_size!=st.st_size ||
+            (!cached_reader && (fcntl(expert_fd,F_NOCACHE,1)<0 || fcntl(expert_fd,F_RDAHEAD,0)<0))) {
             close(expert_fd);ar_close(r);r->invalid=1;return 0;
         }
-        r->source[0].fd=expert_fd;r->owns_primary=1;
-        fprintf(stderr,"ds4: Argodrive primary expert descriptor F_NOCACHE=1; mmap/Engram descriptor unchanged\n");
+        r->source[0].fd=expert_fd;r->owns_primary=1;r->primary_cached=cached_reader;
+        fprintf(stderr,"ds4: Argodrive primary expert descriptor F_NOCACHE=%d; mmap/Engram descriptor unchanged\n",
+                cached_reader?0:1);
 #else
         ar_close(r);r->invalid=1;return 0;
 #endif
