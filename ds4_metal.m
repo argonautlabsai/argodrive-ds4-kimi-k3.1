@@ -15784,6 +15784,19 @@ void ds4_gpu_stream_expert_cache_reset_route_hotness(void) {
         g_stream_expert_cache_decode_tokens;
 }
 
+/* DS4_METAL_STREAM_HOTNESS_DECAY_TOKENS: decode tokens between halvings of
+ * the route hotness that ranks eviction victims (default 16). */
+static uint64_t ds4_gpu_stream_hotness_decay_tokens(void) {
+    static uint64_t tokens;
+    if (tokens == 0) {
+        const char *e = getenv("DS4_METAL_STREAM_HOTNESS_DECAY_TOKENS");
+        const long v = e ? strtol(e, NULL, 10) : 0;
+        tokens = v >= 1 && v <= 4096 ? (uint64_t)v :
+                 (uint64_t)DS4_METAL_STREAM_EXPERT_HOTNESS_DECAY_TOKENS;
+    }
+    return tokens;
+}
+
 static void ds4_gpu_stream_expert_cache_maybe_decay_route_hotness(void) {
     if (g_stream_expert_cache_decode_tokens == 0) return;
     if (g_stream_expert_cache_hotness_decay_token == 0) {
@@ -15793,10 +15806,10 @@ static void ds4_gpu_stream_expert_cache_maybe_decay_route_hotness(void) {
     }
     while (g_stream_expert_cache_decode_tokens -
            g_stream_expert_cache_hotness_decay_token >=
-           DS4_METAL_STREAM_EXPERT_HOTNESS_DECAY_TOKENS) {
+           ds4_gpu_stream_hotness_decay_tokens()) {
         ds4_gpu_stream_expert_cache_decay_route_hotness();
         g_stream_expert_cache_hotness_decay_token +=
-            DS4_METAL_STREAM_EXPERT_HOTNESS_DECAY_TOKENS;
+            ds4_gpu_stream_hotness_decay_tokens();
     }
 }
 
